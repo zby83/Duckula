@@ -49,14 +49,29 @@ say $joined.names;                                            # city,kind,amount
 #   $df.join($cities, on => 'city' => 'name');    # 左 city 对右 name
 #   $df.join($cities, on => <city kind>);         # 两个同名键
 
-# 6. 也可以直接写 SQL，self 指当前 Frame
+# 6. 窗口 / 环比 / 排名 —— 窗口是表达式的一部分，入口是 with-column
+$df.with-column(col('amount').sum.over('city').alias('city_total'))
+   .with-column((col('amount') / col('city_total')).alias('share'))
+   .with-column(col('amount').diff.alias('dod'))
+   .with-column(col('amount').rank(:desc).alias('rk'));
+
+# 裸聚合会自动广播（等价 Polars 的 with_columns(pl.col('amount').sum())）
+say $df.with-column(col('amount').sum.alias('total')).rows.elems;   # 行数不变
+
+# 7. 切片
+$df.head(10);      # = $df.limit(10)
+$df.tail(10);      # 末 10 行
+$df.slice(5, 10);  # 从第 6 行起取 10 行
+$df.slice(-10);    # 倒数 10 行
+
+# 8. 也可以直接写 SQL，self 指当前 Frame
 my $top = $by-city.sql('select city, total from self where total > ?', 1000);
 
-# 7. 临时视图用完可回收（连接关闭时也会自动消失）
+# 9. 临时视图用完可回收（连接关闭时也会自动消失）
 $d.drop-views;
 ```
 
-`LazyFrame`、`limit` / `window` 与写入见路线图。
+`LazyFrame` 与写入见路线图。
 
 ## 设计原则
 
@@ -70,6 +85,10 @@ $d.drop-views;
 
 ## 状态
 
+- **v0.8.0**：窗口函数与切片——`Expr.over` / `cum-sum` / `cum-max` / `cum-min` /
+  `cum-count` / `shift` / `diff` / `rank` / `rolling-sum` / `rolling-mean`；
+  `with-column` 支持裸聚合广播、覆盖同名列、窗口后锚回行序；`with-columns` 一次加多列；
+  `Frame.limit` / `tail` / `slice`（含负 offset）。阶段 5 到此收尾。共 337 项回归测试。
 - **v0.7.0**：`join` —— `inner` / `left` / `right` / `full` / `semi` / `anti` / `cross`，
   同名键、多键、异名键（Pair）、自定义后缀；`Frame.names` 改走 `LIMIT 0` 只问 schema。
   共 271 项回归测试。
@@ -87,7 +106,7 @@ $d.drop-views;
   `Duckula::Guard`（单语句 / 只读 / 占位符校验 + 外部访问沙箱）。
 - **v0.1.0**：骨架（`META6.json` + 入口模块 + 加载测试）。
 
-`LazyFrame`、`limit` / `window` 与写入（Parquet / Appender）仍待实现。
+`LazyFrame` 与写入（Parquet / Appender）仍待实现。
 
 路线图见 [ARCHITECTURE.md](ARCHITECTURE.md#10-路线图)。
 

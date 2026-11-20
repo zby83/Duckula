@@ -1,0 +1,56 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+plan 23;
+
+my $d = duckula;
+
+# 7 行，方便看 head() 的默认值 5。
+my $t = $d.sql(q{select * from (values
+    (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), (6, 'f'), (7, 'g')
+) as t(id, tag)});
+
+sub ids($f) { $f.rows.map(*.[0]).Array }
+
+# ---------------------------------------------------------------- head / limit
+is-deeply ids($t.head(2)), [1, 2], 'head(2)：前两行';
+is-deeply ids($t.limit(2)), [1, 2], 'limit(2)：和 head(2) 等价（Polars 名字）';
+is $t.head.elems, 5, 'head()：默认 5 行';
+is $t.head(0).elems, 0, 'head(0)：空';
+is $t.head(99).elems, 7, 'head(99)：多于总行数时返回全部';
+dies-ok { $t.head(-1) }, 'head(-1)：报错';
+
+# ---------------------------------------------------------------- tail
+is-deeply ids($t.tail(2)), [6, 7], 'tail(2)：末尾两行，顺序保持';
+is-deeply ids($t.tail(99)), [1, 2, 3, 4, 5, 6, 7], 'tail(99)：多于总行数时返回全部且不乱序';
+is $t.tail(0).elems, 0, 'tail(0)：空';
+dies-ok { $t.tail(-1) }, 'tail(-1)：报错';
+is-deeply $t.tail(2).names.Array, <id tag>.Array, 'tail：列名不受辅助行号列影响';
+
+# 辅助列名撞上真实列名时不能覆盖用户数据
+my $clash = $d.sql(q{select * from (values (1, 10), (2, 20)) as t(__duckula_rn, x)});
+is-deeply $clash.tail(1).rows.map(*.Array).Array, [[2, 20],],
+    'tail：真实列名恰好叫 __duckula_rn 时数据不被吞掉';
+
+# ---------------------------------------------------------------- slice
+is-deeply ids($t.slice(1, 2)), [2, 3], 'slice(1, 2)：从第 2 行起取 2 行';
+is-deeply ids($t.slice(2)), [3, 4, 5, 6, 7], 'slice(2)：不传 length 取到末尾';
+is-deeply ids($t.slice(-2)), [6, 7], 'slice(-2)：负 offset 从末尾数';
+is-deeply ids($t.slice(-4, 2)), [4, 5], 'slice(-4, 2)：倒数第 4 行起取 2 行';
+is $t.slice(0, 0).elems, 0, 'slice(0, 0)：空';
+is $t.slice(99).elems, 0, 'slice(99)：越过末尾时为空，不报错';
+is-deeply ids($t.slice(-99)), [1, 2, 3, 4, 5, 6, 7],
+    'slice(-99)：负 offset 超过总行数时从头开始，不出现负 OFFSET';
+dies-ok { $t.slice(0, -2) }, 'slice(0, -2)：负 length 报错';
+
+# ---------------------------------------------------------------- 和别的算子组合
+is-deeply ids($t.sort-values('id', :desc).limit(3)), [7, 6, 5],
+    'sort-values + limit：先排序再截断';
+is-deeply ids($t.filter('id > 3').tail(2)), [6, 7],
+    'filter + tail：过滤后取末尾';
+is-deeply $t.slice(1, 2).with-column((col('id') * 10).alias('id10')).rows[0].Array,
+    [2, 'b', 20], 'slice 之后照样能加列（列没少）';
+
+$d.close;
+done-testing;

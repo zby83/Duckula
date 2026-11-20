@@ -152,6 +152,72 @@ class Duckula::Frame {
         );
     }
 
+    #| Polars 的名字，等价于 `head($n)`。
+    method limit(Int $n = 5 --> Duckula::Frame) { self.head($n) }
+
+    #| 取末尾 $n 行（Polars 的 `tail`）。
+    #|
+    #| 没有「行序」这回事的 SQL 里，末尾只能靠计数找。这里**只扫一遍**数据：
+    #| `row_number() OVER ()` 给每行编号、`count(*) OVER ()` 给总行数，
+    #| 外层筛 `rn > 总数 - n`。两个窗口函数共用同一次扫描，顺序沿用扫描顺序
+    #| （和 Polars 依赖 frame 行序一个意思），筛选后顺序不变。
+    #|
+    #| 备选写法是 `OFFSET (SELECT count(*)-n …)`，但那会让关系被算两遍，
+    #| 在 CSV/Parquet 上就是两次全表扫描。
+    method tail(Int $n = 5 --> Duckula::Frame) {
+        die Duckula::X::Frame.new(reason => "tail() needs a non-negative count, got $n")
+            if $n < 0;
+        return self.head(0) if $n == 0;
+
+        # 辅助列名要保证不撞上用户列名，撞了会静默覆盖掉一列真实数据。
+        my Set $known = self.names.Set;
+        my Str $rn = '__duckula_rn';
+        $rn ~= '_' while $rn ∈ $known;
+        my Str $cnt = $rn ~ '_n';
+
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql =>
+                'SELECT * EXCLUDE (' ~ quote-ident($rn) ~ ', ' ~ quote-ident($cnt) ~ ') '
+              ~ 'FROM (SELECT *, row_number() OVER () AS ' ~ quote-ident($rn)
+              ~ ', count(*) OVER () AS ' ~ quote-ident($cnt)
+              ~ " FROM ({$!relation-sql}) AS __duckula_tail_w) AS __duckula_tail "
+              ~ 'WHERE ' ~ quote-ident($rn) ~ ' > ' ~ quote-ident($cnt) ~ ' - ' ~ $n,
+        );
+    }
+
+    #| 切片，对应 Polars 的 `slice(offset, length)`：
+    #|
+    #|   $df.slice(2, 3);   # 第 3~5 行
+    #|   $df.slice(2);      # 从第 3 行到末尾
+    #|   $df.slice(-3);     # 末尾 3 行
+    #|   $df.slice(-5, 2);  # 倒数第 5 行起取 2 行
+    #|
+    #| 负 offset 从末尾算（和 Polars 一致），代价是一次 `count(*)` —— 因为
+    #| 「从末尾数第几行」在 SQL 里必须先知道总行数。
+    method slice(Int $offset, Int $length? --> Duckula::Frame) {
+        die Duckula::X::Frame.new(reason => "slice() needs a non-negative length, got $length")
+            if $length.defined && $length < 0;
+
+        my Str $lim = $length.defined ?? ' LIMIT ' ~ $length !! '';
+
+        return Duckula::Frame.new(
+            :$!session,
+            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_slice"
+                          ~ $lim ~ ' OFFSET ' ~ $offset,
+        ) if $offset >= 0;
+
+        # 负 offset：先数总行数，再跳过 (总数 + offset) 行。
+        # greatest(..., 0) 保证 offset 比总行数还长时跳过全部，不报负 OFFSET。
+        my Str $skip = 'greatest(count(*) - ' ~ $offset.abs ~ ', 0)';
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_slice"
+                          ~ $lim
+                          ~ " OFFSET (SELECT $skip FROM ({$!relation-sql}) AS __duckula_count)",
+        );
+    }
+
     #| 在当前 Frame 上执行一段 SQL，`self` 指代它自己。
     #| 绑定方式见 Session.sql-on-frame（临时视图，不是子查询）。
     method sql(Str:D $sql, *@args, *%named, Bool :$unsafe = False --> Duckula::Frame) {
@@ -263,6 +329,16 @@ class Duckula::Frame {
     #|
     #|   $df.with-column((col('amount') * 1.1).alias('amount_taxed'));
     #|   $df.with-column(col('city').upper, :name<city_up>);
+    #|   $df.with-column(col('amount').sum.over('dept').alias('dept_total'));
+    #|
+    #| 三种输入各走一条路：
+    #|   - 窗口表达式（`.over` / `.cum-sum` / `.rank` …）：原样拼上；
+    #|   - 裸聚合（`col('x').sum`）：补 `OVER ()` 变成逐行广播 —— 这是 Polars
+    #|     `with_columns(pl.col('x').sum())` 的语义，也是 pandas
+    #|     `df['t'] = df['x'].sum()` 的语义。不补的话 DuckDB 会按全表聚合处理，
+    #|     整个 frame 当场塌成一行；
+    #|   - 聚合混在算术里（`sum(x) / count(*)`）：补不了 OVER，因为 OVER 只能
+    #|     跟在一个函数调用后面，所以直接报错并告诉用户怎么写。
     multi method with-column(Duckula::Expr:D $e, Str :$name --> Duckula::Frame) {
         my $raw = $name // $e.as;
         die Duckula::X::Frame.new(
@@ -273,11 +349,74 @@ class Duckula::Frame {
 
         self!check-columns($e.columns, 'with-column');
 
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => "SELECT *, {$e.render} AS {quote-ident($n)} "
-                          ~ "FROM ({$!relation-sql}) AS __duckula_with",
-        );
+        my Str $expr = $e.render;
+
+        if $e.window.defined {
+            # 已经是窗口函数，自带 OVER (…)，不用再动。
+        } elsif $e.bare-agg {
+            $expr ~= ' OVER ()';
+        } elsif $e.is-aggregate {
+            die Duckula::X::Frame.new(
+                reason => "with-column can't use an aggregate inside a larger "
+                        ~ "expression ('$expr'); put .over() on each aggregate, "
+                        ~ "e.g. (col('x').sum.over / len().over)"
+            );
+        }
+
+        # 覆盖已有列时必须先把它 EXCLUDE 掉。`SELECT *, expr AS "v"` 会产出
+        # 两个同名的 v，之后 `$df.column('v')` 只拿得到第一个（旧值），
+        # 而 gist 里看起来"新值好像生效了"—— 这种静默错最难查。
+        my Set $known = self.names.Set;
+        my Str $head = ($n ∈ $known)
+            ?? 'SELECT * EXCLUDE (' ~ quote-ident($n) ~ '), '
+            !! 'SELECT *, ';
+
+        my Str $rn = '';
+        my Str $src;
+
+        if $e.window.defined {
+            # 窗口算子会**改变输出行序**：`rank() OVER (ORDER BY v DESC)` 之后
+            # DuckDB 直接按 v 降序吐行，`sum() OVER (PARTITION BY g)` 之后按组
+            # 聚拢。这违反了 with-column「只加一列、别动别的」的约定（五个
+            # 测试用例全挂在这上面）。所以先在内层给每行钉一个扫描序行号，
+            # 外层算完窗口再按它排回去。
+            $rn = '__duckula_ord';
+            $rn ~= '_' while $rn ∈ $known;
+            $src = 'FROM (SELECT *, row_number() OVER () AS ' ~ quote-ident($rn)
+                 ~ " FROM ({$!relation-sql}) AS __duckula_win_src) AS __duckula_win";
+        } else {
+            $src = "FROM ({$!relation-sql}) AS __duckula_with";
+        }
+
+        my Str $sql = $head ~ $expr ~ ' AS ' ~ quote-ident($n) ~ ' ' ~ $src;
+
+        if $e.window.defined {
+            $sql = 'SELECT * EXCLUDE (' ~ quote-ident($rn) ~ ') FROM (' ~ $sql
+                 ~ ') AS __duckula_win_out ORDER BY ' ~ quote-ident($rn);
+        }
+
+        Duckula::Frame.new(:$!session, relation-sql => $sql);
+    }
+
+    #| 一次加多列，等价于连续调用 `with-column`（Polars 的 `with_columns`）。
+    #|
+    #|   $df.with-columns(
+    #|       col('amount').sum.over('dept').alias('dept_total'),
+    #|       (col('amount') / col('dept_total')).alias('share'),
+    #|   );
+    #|
+    #| 后一个表达式能看到前一个刚加的列 —— 因为每一步都是「新的 SELECT 套在
+    #| 上一层外面」，不是同时投影。
+    multi method with-columns(*@exprs --> Duckula::Frame) {
+        my @flat = @exprs.elems == 1 && @exprs[0] ~~ Positional
+            ?? @exprs[0].List
+            !! @exprs.List;
+
+        my $f = self;
+        for @flat -> $e {
+            $f = $f.with-column($e);
+        }
+        $f;
     }
 
     #| 按列分组，返回中间对象，必须接 `.agg(...)` 或 `.count`：

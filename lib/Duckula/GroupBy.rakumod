@@ -81,6 +81,14 @@ class Duckula::GroupBy {
 
             my Duckula::Expr $e = $a;
 
+            # 窗口函数是逐行的，放进聚合里没有意义（DuckDB 会报「window
+            # functions are not allowed in GROUP BY」这类难懂的错）。
+            die Duckula::X::Frame.new(
+                reason => "agg() takes aggregates, but '{$e.render}' is a window "
+                        ~ "expression; drop .over() / .cum-* / .rank and use "
+                        ~ "with-column if you want it per row"
+            ) if $e.window.defined;
+
             die Duckula::X::Frame.new(
                 reason => "agg() needs aggregate expressions, but '{$e.render}' has no "
                         ~ "aggregate function; try col('x').sum / .mean / .min / .max / "

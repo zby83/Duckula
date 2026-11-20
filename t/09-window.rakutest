@@ -1,0 +1,178 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+plan 43;
+
+my $d = duckula;
+
+# ---------------------------------------------------------------- 测试数据
+# id 1..5，g 分 a/b，v 递增 —— 这样「行序」和「值序」一致，能一眼看出
+# 某个算子是把行重排了还是只加了一列。
+my $t = $d.sql(q{select * from (values
+    (1, 'a', 10), (2, 'a', 20), (3, 'b', 30), (4, 'b', 40), (5, 'a', 50)
+) as t(id, g, v)});
+
+# 有并列值，用来区分 rank / dense_rank；还有一个 NULL 用来测 cum-count。
+my $ties = $d.sql(q{select * from (values
+    (1, 10), (2, 20), (3, 20), (4, 30)
+) as t(id, v)});
+
+sub rows-of($f) { $f.rows.map(*.Array).Array }
+
+# ---------------------------------------------------------------- 聚合广播
+# Polars 语义：with_columns 里的裸聚合自动广播到每一行。
+my $total = $t.with-column(col('v').sum.alias('total'));
+
+is-deeply $total.names.Array, <id g v total>.Array, '裸聚合：追加一列，不改列数';
+is-deeply rows-of($total),
+    [[1, 'a', 10, 150], [2, 'a', 20, 150], [3, 'b', 30, 150],
+     [4, 'b', 40, 150], [5, 'a', 50, 150]],
+    '裸聚合自动补 OVER ()，每行都是全表总额而不是把表塌成一行';
+
+# len() 同样广播（count(*) OVER ()）
+is $t.with-column(len().alias('n')).rows[0][3], 5, 'len() 也走广播，得到行数 5';
+
+# ---------------------------------------------------------------- over(partition)
+my $by-g = $t.with-column(col('v').sum.over('g').alias('gt'));
+is-deeply $by-g.names.Array, <id g v gt>.Array, 'over(g)：列名正确';
+is-deeply rows-of($by-g),
+    [[1, 'a', 10, 80], [2, 'a', 20, 80], [3, 'b', 30, 70],
+     [4, 'b', 40, 70], [5, 'a', 50, 80]],
+    'over(g)：每个分区的和，且**行序不变**';
+is-deeply rows-of($by-g)[0], [1, 'a', 10, 80],
+    'over(g)：第一行结果 —— 分区后行序没被打乱';
+
+# 不带键就是全表窗口
+is $t.with-column(col('v').mean.over().alias('m')).rows[3][3], 30,
+    'over()：全表均值 30';
+
+# 窗口结果可以和别的列再算 —— 这是「占比」的标准写法
+my $share = $t.with-column((col('v') / col('v').sum.over()).alias('share'));
+is $share.rows[0][3].Rat, 10 / 150, 'over() 的结果能参与外层算术（占比）';
+
+# 带 order-by 的累计
+my $ord = $t.with-column(col('v').sum.over('g', :order-by<id>).alias('cs'));
+is-deeply rows-of($ord).map(*.[3]).Array, [10, 30, 30, 70, 80],
+    'over(g, :order-by<id>)：分区内按 id 累计';
+
+# ---------------------------------------------------------------- cum-*
+is-deeply $t.with-column(col('v').cum-sum.alias('c')).rows.map(*.[3]).Array,
+    [10, 30, 60, 100, 150], 'cum-sum：全局累计（按扫描顺序）';
+
+is-deeply $t.with-column(col('v').cum-max.alias('c')).rows.map(*.[3]).Array,
+    [10, 20, 30, 40, 50], 'cum-max：累计最大';
+
+is-deeply $t.with-column(col('v').cum-min.alias('c')).rows.map(*.[3]).Array,
+    [10, 10, 10, 10, 10], 'cum-min：累计最小';
+
+is-deeply $t.with-column(col('v').cum-count.alias('c')).rows.map(*.[3]).Array,
+    [1, 2, 3, 4, 5], 'cum-count：累计计数';
+
+my $nulls = $d.sql(q{select * from (values
+    (1, 10), (2, NULL), (3, 30)
+) as t(id, v)});
+is-deeply $nulls.with-column(col('v').cum-count.alias('c')).rows.map(*.[2]).Array,
+    [1, 1, 2], 'cum-count：不数 NULL（第 2 行累计仍是 1）';
+
+is-deeply $t.with-column(col('v').cum-sum('g', :order-by<id>).alias('c'))
+    .rows.map(*.Array).Array,
+    [[1, 'a', 10, 10], [2, 'a', 20, 30], [3, 'b', 30, 30],
+     [4, 'b', 40, 70], [5, 'a', 50, 80]],
+    'cum-sum(g, :order-by<id>)：分区累计，输出行序仍按原表';
+
+# ---------------------------------------------------------------- shift / diff
+is-deeply $t.with-column(col('v').shift.alias('p')).rows.map(*.[3]).Array,
+    [Any, 10, 20, 30, 40], 'shift：取前一行，首行 NULL';
+
+is-deeply $t.with-column(col('v').shift(-1).alias('n')).rows.map(*.[3]).Array,
+    [20, 30, 40, 50, Any], 'shift(-1)：取后一行，末行 NULL';
+
+is-deeply $t.with-column(col('v').shift(2).alias('p2')).rows.map(*.[3]).Array,
+    [Any, Any, 10, 20, 30], 'shift(2)：取前两行';
+
+is-deeply $t.with-column(col('v').diff.alias('d')).rows.map(*.[3]).Array,
+    [Any, 10, 10, 10, 10], 'diff：与前一行之差';
+
+is-deeply $t.with-column(col('v').diff(2).alias('d')).rows.map(*.[3]).Array,
+    [Any, Any, 20, 20, 20], 'diff(2)：与前两行之差';
+
+# ---------------------------------------------------------------- rank
+is-deeply $t.with-column(col('v').rank.alias('r')).rows.map(*.[3]).Array,
+    [1, 2, 3, 4, 5], 'rank：默认升序';
+
+# 这个用例同时守住「窗口算子不许重排行」——行 id 必须还是 1..5
+is-deeply $t.with-column(col('v').rank(:desc).alias('r')).rows.map(*.Array).Array,
+    [[1, 'a', 10, 5], [2, 'a', 20, 4], [3, 'b', 30, 3],
+     [4, 'b', 40, 2], [5, 'a', 50, 1]],
+    'rank(:desc)：名次反序，但输出行序保持原样';
+
+is-deeply $ties.with-column(col('v').rank.alias('r')).rows.map(*.[2]).Array,
+    [1, 2, 2, 4], 'rank(默认 min)：并列跳号 1,2,2,4';
+
+is-deeply $ties.with-column(col('v').rank(:method<dense>).alias('r')).rows.map(*.[2]).Array,
+    [1, 2, 2, 3], 'rank(:method<dense>)：并列不跳号 1,2,2,3';
+
+is-deeply $ties.with-column(col('v').rank(:method<ordinal>).alias('r')).rows.map(*.[2]).Array,
+    [1, 2, 3, 4], 'rank(:method<ordinal>)：不并列，等价 row_number';
+
+# ---------------------------------------------------------------- rolling
+is-deeply $t.with-column(col('v').rolling-sum(2).alias('r')).rows.map(*.[3]).Array,
+    [10, 30, 50, 70, 90], 'rolling-sum(2)：当前行 + 前 1 行';
+
+is-deeply $t.with-column(col('v').rolling-mean(2).alias('r')).rows.map(*.[3]).Array,
+    [10e0, 15e0, 25e0, 35e0, 45e0], 'rolling-mean(2)：两行均值，首行只有一行';
+
+is-deeply $t.with-column(col('v').rolling-sum(3, :order-by<id>).alias('r'))
+    .rows.map(*.[3]).Array,
+    [10, 30, 60, 90, 120], 'rolling-sum(3, :order-by<id>)：窗口长度 3';
+
+# ---------------------------------------------------------------- with-columns
+my $multi = $t.with-columns(
+    col('v').sum.over('g').alias('gt'),
+    (col('v') / col('gt')).alias('sh'),
+);
+is-deeply $multi.names.Array, <id g v gt sh>.Array,
+    'with-columns：后一个表达式能用前一个刚加的列';
+is $multi.rows[0][4].Rat, 10 / 80, 'with-columns：占比按分组总额算';
+
+# ---------------------------------------------------------------- 覆盖已有列
+my $over = $t.with-column((col('v') * 2).alias('v'));
+is-deeply $over.names.Array, <id g v>.Array,
+    'with-column 覆盖同名列：不会出现两个 v';
+is-deeply rows-of($over).map(*.[2]).Array, [20, 40, 60, 80, 100],
+    'with-column 覆盖同名列：取到的是新值';
+
+# 辅助列名撞上用户列名时不能覆盖用户数据
+my $clash = $d.sql(q{select * from (values (1, 2)) as t(__duckula_ord, x)})
+    .with-column(len().over().alias('n'));
+is-deeply $clash.names.Array, <__duckula_ord x n>.Array,
+    '辅助行号列撞名时自动改名，不吞掉用户列';
+
+# ---------------------------------------------------------------- 错误路径
+dies-ok { $t.with-column((col('v').sum / len()).alias('x')) },
+    'with-column：聚合混在算术里当场报错（OVER 补不上去）';
+dies-ok { $t.with-column(col('v').over('g').alias('x')) },
+    'over()：作用在裸列上当场报错，不生成非法 SQL';
+dies-ok { $t.with-column(col('v').sum.over().over('g').alias('x')) },
+    'over()：不能叠加两次';
+dies-ok { $t.group-by('g').agg(col('v').sum.over()) },
+    'agg()：拒绝窗口表达式';
+dies-ok { $t.with-column(col('v').sum.over('nope').alias('x')) },
+    'over()：分区键拼错（白名单拦下）';
+dies-ok { $t.with-column(col('v').shift(0).alias('x')) },
+    'shift(0)：报错';
+dies-ok { $t.with-column(col('v').rank(:method<bogus>).alias('x')) },
+    'rank：未知 method 报错';
+dies-ok { $t.with-column(col('v').rolling-sum(0).alias('x')) },
+    'rolling-sum(0)：窗口长度必须 >= 1';
+
+# ---------------------------------------------------------------- 窗口之后继续链式
+my $w = $t.with-column(col('v').sum.over('g').alias('gt'));
+is $w.filter(col('gt') > 70).elems, 3, '窗口列能直接拿去 filter';
+is-deeply $w.select('g', 'gt').rows.map(*.Array).Array,
+    [['a', 80], ['a', 80], ['b', 70], ['b', 70], ['a', 80]],
+    '窗口列能 select 出来';
+
+$d.close;
+done-testing;

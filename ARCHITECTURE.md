@@ -491,6 +491,100 @@ WHERE NOT EXISTS (SELECT 1 FROM (<右>) AS r WHERE l."dept_id" = r."dept_id")
 第四个尤其值得记：**`:` 开头的命名参数后面不要再跟 `=>`**。`:suffix('_x')` 是
 标准的「冒号对」写法，`suffix => '_x'` 也是，但两者混用会得到一个位置 Pair。
 
+### 8.9 窗口函数（v0.8.0）
+
+窗口是表达式的一部分，不是 Frame 的算子——它产出的是一列新值，所以入口是
+`with-column`（`with-columns` 可一次加多列）：
+
+```raku
+$df.with-column(col('amount').sum.over('dept').alias('dept_total'));
+$df.with-column((col('amount') / col('amount').sum.over()).alias('share'));
+$df.with-column(col('amount').cum-sum('dept', :order-by<day>).alias('running'));
+$df.with-column(col('amount').shift.alias('prev'));
+$df.with-column(col('amount').diff.alias('d_dod'));
+$df.with-column(col('amount').rank(:desc).alias('rk'));
+$df.with-column(col('amount').rolling-sum(7, :order-by<day>).alias('ma7'));
+```
+
+| 方法 | SQL | 备注 |
+|---|---|---|
+| `.over(*keys, :$order-by, :$desc)` | `f(x) OVER (PARTITION BY … ORDER BY …)` | 给聚合加窗口 |
+| `.cum-sum/-max/-min/-count` | `f(x) OVER (… ROWS UNBOUNDED PRECEDING)` | 按扫描顺序或 `:order-by` |
+| `.shift($n)` | `lag(x, n)` / `lead(x, -n)` | 正数往前、负数往后 |
+| `.diff($n)` | `x - lag(x, n) OVER (…)` | 环比 |
+| `.rank(:desc, :$method)` | `rank` / `dense_rank` / `row_number` | 默认 `min`（并列跳号） |
+| `.rolling-sum/-mean($w)` | `… ROWS BETWEEN w-1 PRECEDING AND CURRENT ROW` | 不满窗口按现有行算 |
+
+#### 裸聚合自动广播
+
+`with-column(col('x').sum.alias('t'))` 里的 `sum` 是**裸聚合**，会被补一个
+`OVER ()` 变成逐行广播：
+
+```sql
+SELECT *, sum("x") OVER () AS "t" FROM (…)
+```
+
+不补会得到 `SELECT *, sum("x") AS "t"` —— DuckDB 按全表聚合处理，整个 frame
+**当场塌成一行**。这与 Polars `with_columns(pl.col('x').sum())` 和 pandas
+`df['t'] = df['x'].sum()` 的语义一致，所以不是"魔法"，是对齐。
+
+补不上的情形（`(sum(x) / count(*))`）会明确报错而不是给个坏 SQL —— `OVER`
+只能跟在一个函数调用后面，补在算术表达式末尾是语法错误。写法是让每个聚合
+各自 `.over()`。
+
+#### 窗口会改变行序，必须用行号锚回去
+
+```raku
+$t.with-column(col('v').rank(:desc).alias('r')).rows
+# 期望：行序不变，只多一列
+```
+
+实测：`rank() OVER (ORDER BY v DESC)` 之后 DuckDB **直接按 v 降序吐行**，
+`sum() OVER (PARTITION BY g)` 之后按组聚拢。这就违反了 with-column「只加一列、
+别动别的」的约定（`t/09-window.rakutest` 里五个用例全挂在这上面）。
+
+修法：内层先钉一个扫描序行号，算完窗口再按它排回来。
+
+```sql
+SELECT * EXCLUDE ("__duckula_ord") FROM (
+  SELECT *, <窗口表达式> AS "r",
+         row_number() OVER () AS "__duckula_ord"
+  FROM (SELECT *, row_number() OVER () AS "__duckula_ord" FROM (…))
+) AS __duckula_win_out ORDER BY "__duckula_ord"
+```
+
+行号列名会和现有列对账后改名（`__duckula_ord_`、`__duckula_ord__`……），
+撞名时不会吞掉用户数据。**只对窗口表达式付这个代价**，普通 `with-column` 仍然是
+一层 `SELECT *`。
+
+#### 累积窗口为什么显式写 `ROWS`
+
+`sum(x) OVER (ORDER BY id)` 的默认帧是 `RANGE UNBOUNDED PRECEDING`，**同值的行
+被当成一个 peer group**，排序键有重复时多行拿到同一个累积值。显式写
+`ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` 才是严格按行推进，和 Polars
+的 `cum_sum()` 一致。
+
+### 8.10 切片（v0.8.0）
+
+```raku
+$df.head(10);   $df.limit(10);      # 前 10 行（两个名字等价）
+$df.tail(10);                       # 末 10 行
+$df.slice(5, 10);                   # 从第 6 行起取 10 行
+$df.slice(-10);                     # 倒数 10 行
+```
+
+`head` / `limit` / 非负 `slice` 都是纯 `LIMIT` / `OFFSET`，零成本。
+
+`tail` 和负 `slice` 麻烦一点：SQL 里没有"末尾"这个概念，必须先知道总行数。
+
+- **`tail`** 用 `row_number() OVER ()` + `count(*) OVER ()`，**只扫一遍**数据，
+  外层筛 `rn > 总数 - n`，顺序沿用扫描顺序（和 Polars 依赖 frame 行序一个意思）。
+- **负 `slice`** 用 `OFFSET (SELECT greatest(count(*) - k, 0) FROM (…))` ——
+  这会让关系被算两遍，但只多一次 `count(*)`，且 `greatest(…, 0)` 保证
+  offset 比总行数还长时跳过全部而不是报负 OFFSET。
+
+备选的「`tail` 也用 count 子查询」写法会让 CSV/Parquet 被完整扫两遍，所以没选。
+
 ---
 
 ## 9. SQL 入口与混合查询
@@ -696,14 +790,15 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 | 2 | 表达式系统 + `render` 成 SQL；`select` / `filter` / `with-column` | ✅ v0.5.0 完成 |
 | 3 | SQL 入口：`duckula.sql` / `Frame.sql`；占位符扫描器；临时视图管理；参数绑定 + 注入网关 | ✅ v0.3.0 完成 |
 | 4 | `LazyFrame` + 计划节点 + `collect`；谓词下推；`LazyFrame.sql` | 借鉴 `Planner` |
-| 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 ｜ `group-by`+`agg` ✅ v0.6.0；`join` ✅ v0.7.0；`limit` / `window` 待做 |
+| 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 ｜ 全部完成：`group-by`+`agg` ✅ v0.6.0；`join` ✅ v0.7.0；`limit` / `slice` / `tail` / `window` ✅ v0.8.0 |
 | 6 | Arrow C stream 导出，与 Python 的 pandas / Polars 交换 | 复用 `Arrow` |
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | 复用 `Appender` |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
 
-> v0.7.0 已完成阶段 0、1、2、3，以及阶段 5 的 `group-by` + `agg` + `count` + `join`。
-> 阶段 5 还差 `limit` / `window`（都是拼 SQL 的活，代价低）；
-> 阶段 4 的 `LazyFrame` + `collect` 是架构性改动，值得单独一轮。
+> v0.8.0 已完成阶段 0、1、2、3，以及阶段 5 的**全部内容**（`group-by` / `agg` /
+> `count` / `join` / `limit` / `slice` / `tail` / `window`）。
+> 阶段 4 的 `LazyFrame` + `collect` 是架构性改动（要把"每步立刻拼 SQL"改成
+> "攒计划树、collect 时一次成型"），值得单独一轮。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 
