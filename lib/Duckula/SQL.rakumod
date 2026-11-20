@@ -342,6 +342,30 @@ my constant %DANGEROUS = set <
     export import vacuum checkpoint
 >;
 
+#| 写操作动词。比 `%DANGEROUS` 窄得多：只留语句**类型**看不出来的那几个。
+#|
+#| `PRAGMA`、`CALL`、`COPY`、`ATTACH`、`INSTALL` 在类型里已经各归各类（SET、
+#| CALL、COPY、ATTACH、LOAD），不需要按词猜。但 `WITH d AS (DELETE FROM t
+#| RETURNING *) SELECT * FROM d` 在 DuckDB 眼里是 **SELECT** —— 写操作藏在
+#| CTE 里，类型层面完全看不出来，只能扫词。
+my constant %WRITE-VERB = set <
+    insert update delete drop create alter truncate
+>;
+
+#| 代码区里是否出现写操作动词（字符串与注释里的不算）。
+#|
+#| 与 `is-readonly-sql` 的分工：那个在没有解析器时**整体**判断，这个只做
+#| 「类型看不见的那一层」，由 `Duckula::Guard` 在有连接时叠加使用。
+#|
+#| 误拒的边界：列名与动词同形且没加引号时（`select delete_flag from t` 不会，
+#| 因为分词结果就是 `delete_flag`；但 `select x as delete from t` 会）。加引号
+#| 即可。
+our sub has-write-keyword(Str:D $sql --> Bool) is export {
+    my $words = code-only-text($sql).lc.comb(/ <[a..z 0..9 _]>+ /).Set;
+    so (%WRITE-VERB (&) $words).elems;
+}
+
+
 #| 粗判一条语句是否只读。
 #|
 #| 两道检查：

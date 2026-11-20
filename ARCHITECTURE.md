@@ -1053,11 +1053,14 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 
 | 闸 | 手段 | 实测结果 |
 |---|---|---|
-| 单语句 | 走 `prepare` 路径 | DuckDB 报 `Cannot prepare multiple statements at once!` ✓ |
-| 只读语义 | 前缀只放行 `SELECT` / `WITH` / `VALUES` / `FROM` | 挡住 `DROP` / `DELETE` / `INSERT` |
+| 单语句 | `duckdb_extract_statements` 的条数 | `SELECT 1; SELECT 2` → 2 条，拒绝 |
+| 只读语义 | `duckdb_prepared_statement_type` 白名单 + 写动词扫描 | `DROP` 判 DROP、`INSTALL` 判 LOAD、`PRAGMA enable_profiling` 判 SET ✓ |
+| 参数对齐 | `duckdb_nparams` | `SELECT $1` 认作 1 个参数（数问号会漏） |
 | 外部访问 | `SET enable_external_access=false` | 报 `Permission Error ... file system operations are disabled by configuration` ✓ |
 
 默认走安全模式；`duckula.sql($sql, :unsafe)` 才放开，并记一条日志。
+
+判定细节见 §9.5.6 —— v0.13.0 起这一层不再靠文本猜测。
 
 #### 9.5.5 DuckDB 特有的攻击面（重点）
 
@@ -1078,10 +1081,55 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 `Cannot enable external access while database is running` —— 一旦关掉就回不去。
 所以不要在同一个连接上「先放开一会儿再关上」：需要外部访问的事请在开沙箱之前做完。
 
-#### 9.5.6 严格模式（可选，阶段 8）
+#### 9.5.6 判定来自解析器，不是正则（v0.13.0）
 
-`duckdb_extract_statements` + `duckdb_statement_type` 拿 C API 的语句类型做精确判定，
-替代前缀启发式。DB::DuckDB 暂未暴露，需要补 Native 绑定。
+`Duckula::Guard.check-sql` 拿到连接时，判断句走 DuckDB 自己的解析器：
+
+```
+duckdb_extract_statements          拆成 N 条
+  └ duckdb_prepare_extracted_statement   逐条编译（不执行）
+      ├ duckdb_prepared_statement_type   它是什么
+      └ duckdb_nparams                   它要几个参数
+```
+
+编译不执行，所以可以当分类器。2000 次解析耗时为 0ms（毫秒级计数器读不出），
+不存在性能顾虑。
+
+**但只看类型会漏。** 两条实测：
+
+| SQL | `duckdb_statement_type` | 真实行为 |
+|---|---|---|
+| `WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d` | **SELECT** | 真的删 |
+| `EXPLAIN ANALYZE DELETE FROM t` | **EXPLAIN** | 真的删（ANALYZE 会执行） |
+
+所以守门是**两关，任一关判危险就拒**：
+
+1. **类型白名单**——只放行 `SELECT(1)` 与 `EXPLAIN(4)`。这一关拿下 `INSTALL`
+   （类型 LOAD）、`SET`、`COPY`、`CREATE`、`ATTACH`、多语句——都是解析器给的
+   答案，不需要猜。
+2. **写动词扫描**——`insert update delete drop create alter truncate` 六个词，
+   在代码区（去字符串、去注释）里出现即拒。这一关专治上面那两种「类型撒谎」。
+
+顺带的好处：`PRAGMA database_list` 类型是 SELECT、没有写动词，**放行**。正则时代
+它因为含 `pragma` 一词被误拒。这是真解析最实际的收益。
+
+**错误要分三种，不能混成一个「不安全」：**
+
+| 情况 | 抛什么 | 为什么 |
+|---|---|---|
+| 根本不是 SQL（`SELEC 1`） | `Duckula::X::Guard`，reason 带 `Parser Error` 原话 | 文本不是 SQL |
+| 是 SQL 但现在跑不了（表不存在） | 同上，reason 带 `Catalog Error` 原话 | 不能说成「被安全策略拦下」 |
+| 类型不在白名单 / 藏了写动词 | 同上，reason 写明解析出的类型 | 这才是真的拒绝 |
+
+`Session.classify($sql)` 是同一套设施的照镜子版本——只回答问题，不拦。
+
+**两个坑：**
+
+- `Frame.sql` 里 `self` 会替换成临时视图名。解析器要能看见那个视图，所以
+  **必须先 `CREATE TEMP VIEW` 再 check**，否则永远报「表不存在」。校验失败要把
+  视图拆掉，别留半成品。
+- 拿不到连接时（`check-sql` 不传 `:conn`）退回原来的文本启发式。那条路径仍然
+  可用，但 `PRAGMA database_list` 之类会被误拒——它的价值只剩「离线自查」。
 
 ### 9.6 惰性模式下怎么办（v0.9.0 落地）
 
@@ -1115,11 +1163,11 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 | 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 ｜ 全部完成：`group-by`+`agg` ✅ v0.6.0；`join` ✅ v0.7.0；`limit` / `slice` / `tail` / `window` ✅ v0.8.0 |
 | 6 | Arrow 导出，与 Python 的 pandas / Polars 交换 | ✅ 基本完成：schema + array ✅ v0.10.0（§8.12）；Arrow IPC 文件（file / stream）✅ v0.11.0（§8.13）。`ArrowArrayStream` 未做（同进程才有效，见 §8.12 末） |
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | ✅ v0.12.0 完成（§8.14）：`to-parquet` / `to-csv` / `to-table` / `append-to` + `Session.insert`（复用 `Appender`） |
-| 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
+| 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | ✅ v0.13.0 完成（§9.5.6）：解析器判定 + 写动词扫描两层；DB::DuckDB 1.2.0 提供 `DB::DuckDB::Parser` |
 
-> v0.12.0 已完成阶段 0–7。剩下的：阶段 8（严格 SQL 安全校验，要绑
-> `duckdb_extract_statements`），以及可选的 `ArrowArrayStream`（只为同进程
-> 零拷贝消费者存在，见 §8.12 末）。
+> v0.13.0 已完成阶段 0–8，主线计划走完。剩下的是可选项：`ArrowArrayStream`
+> （只为同进程零拷贝消费者存在，见 §8.12 末），以及 Arrow 反向读入（现在读别人的
+> Arrow 文件仍走 Parquet）。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 

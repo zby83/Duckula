@@ -392,7 +392,8 @@ class Duckula::LazyFrame {
         my Str $view = $!session.bind-view($body-sql);
         my Str $bound = replace-bare-ident($text, 'self', $view);
 
-        check-sql($bound, :params(@args.elems), :strict(!$unsafe && $!session.strict));
+        check-sql($bound, :params(@args.elems), :strict(!$unsafe && $!session.strict),
+                  :conn($!session.conn));
 
         self!derive(plan-source($bound, |@args));
     }

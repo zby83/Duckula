@@ -110,11 +110,25 @@ $df.append-to('clean_orders');                    # INSERT INTO ... SELECT
 # 反向：Raku 里的行写进已有表（走 Appender，单事务）
 $s.execute('CREATE TABLE t (i BIGINT, s VARCHAR)');
 $s.insert('t', ((1, 'a'), (2, Any)));             # Any -> NULL
+
+# 14. 想知道一条 SQL 会被判成什么？问 DuckDB 的解析器
+$s.classify('SELECT 1');                              # (SELECT)
+$s.classify('SELECT 1; CREATE TABLE t(a INT)');       # (SELECT CREATE)
+$s.classify('PRAGMA database_list');                  # (SELECT)
+$s.sql('INSTALL arrow');                              # 拒：DuckDB parsed it as LOAD
 ```
 
 Arrow IPC 的字节由 Duckula 自己编码（一个最小 FlatBuffers 构造器 + Arrow 的
 Message/Schema/File 布局），**不需要 DuckDB 的 `arrow` 扩展**。覆盖基本类型、
 decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 DictionaryBatch）。
+
+默认拒绝写操作，而且这个判定**来自 DuckDB 自己的解析器**，不是文本匹配：
+`duckdb_extract_statements` 拆语句、`duckdb_prepared_statement_type` 定类型、
+`duckdb_nparams` 数参数。所以 `PRAGMA database_list` 这种只读语句能放行（正则时代
+因为含 `pragma` 一词被误拒），而 `INSTALL` / `SET` / `COPY` / `ATTACH` 各按真实类型拦下。
+类型之外还有一层写动词扫描——因为 `WITH d AS (DELETE ... RETURNING *) SELECT ...`
+的类型是 **SELECT**、`EXPLAIN ANALYZE DELETE ...` 的类型是 **EXPLAIN**，两条都会真的
+改数据。`$s.sql(..., :unsafe)` 显式放开。
 
 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做，一行都不经过 Raku；写表走
 `CREATE TABLE AS` / `INSERT INTO ... SELECT`，数据同样不出库。`COPY` **不接受绑定
@@ -136,10 +150,17 @@ decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 Diction
 4. **SQL 可直写** —— `duckula.sql(...)` / `$df.sql("... from self ...")`，
    **不写 SQL 解析器**：解析与优化都交给 DuckDB，只做字符串感知的占位符绑定
 5. **默认防注入** —— 值走参数绑定，标识符走 `quote-ident` + 白名单，
-   SQL 直写走网关（单语句 / 只读前缀 / `enable_external_access=false`）
+   SQL 直写走网关（**DuckDB 解析器判定语句类型** / 写动词扫描 / `enable_external_access=false`）
 
 ## 状态
 
+- **v0.13.0**：阶段 8 收口 —— 判定改由 DuckDB 自己的解析器给出。
+  `duckdb_extract_statements` 拆语句、`duckdb_prepared_statement_type` 定类型、
+  `duckdb_nparams` 数参数，替换掉前缀启发式与数问号。类型白名单之外再加一层写动词
+  扫描，因为 `WITH d AS (DELETE ... RETURNING *) SELECT ...` 的类型是 SELECT、
+  `EXPLAIN ANALYZE DELETE ...` 的类型是 EXPLAIN —— 只看类型会放行真的写操作。
+  `Session.classify` 可自查某条 SQL 被判成什么。共 597 项回归测试。依赖
+  `DB::DuckDB:ver<1.2.0+>`（新增 `DB::DuckDB::Parser`）。
 - **v0.12.0**：阶段 7 收口 —— 写出。`to-parquet` / `to-csv` / `to-table` /
   `append-to` 在 `Frame` 与 `LazyFrame` 上各一套，数据不出 DuckDB；`Session.execute`
   （写语句）、`Session.insert`（Appender 批量）、`Session.create-table`（接 Frame /

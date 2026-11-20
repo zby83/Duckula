@@ -1,0 +1,145 @@
+use Test;
+use Duckula;
+use Duckula::Guard;
+use Duckula::SQL;
+
+# 阶段 8：判定来自 DuckDB 自己的解析器，不是文本匹配。
+#
+# 两组断言刻意分开：
+#   * classify —— 只回答「DuckDB 把它归到哪一类」，不做安全判断；
+#   * check-sql(:conn) —— 守门：分类 + 写动词扫描，任一关判危险就拒。
+
+my $s = duckula;
+my $conn = $s.conn;
+$conn.execute('CREATE TABLE g (a INT)');
+$conn.execute('INSERT INTO g VALUES (1),(2),(3)');
+
+sub refusal(Str $sql, Bool :$strict = True, Int :$params = 0 --> Str) {
+    check-sql($sql, :$params, :strict($strict), :conn($conn));
+    return '';
+    CATCH { default { return .message.lines[0] } }
+}
+
+# ============ classify：解析器说了什么 ============
+is-deeply $s.classify('SELECT 1'), ('SELECT',), 'SELECT 被认成 SELECT';
+is-deeply $s.classify('WITH x AS (SELECT 1 AS a) SELECT * FROM x'), ('SELECT',),
+    'CTE 包着的 SELECT 还是 SELECT';
+is-deeply $s.classify('VALUES (1),(2)'), ('SELECT',), 'VALUES 归到 SELECT';
+is-deeply $s.classify('DESCRIBE SELECT 1'), ('SELECT',), 'DESCRIBE 归到 SELECT';
+is-deeply $s.classify('SUMMARIZE SELECT 1'), ('SELECT',), 'SUMMARIZE 归到 SELECT';
+is-deeply $s.classify('FROM range(3)'), ('SELECT',), '省略 SELECT 的 FROM 也是 SELECT';
+is-deeply $s.classify('EXPLAIN SELECT 1'), ('EXPLAIN',), 'EXPLAIN 是独立类型';
+is-deeply $s.classify('PRAGMA database_list'), ('SELECT',),
+    '只读 PRAGMA 归到 SELECT';
+is-deeply $s.classify('PRAGMA enable_profiling'), ('SET',),
+    '写设置的 PRAGMA 归到 SET';
+is-deeply $s.classify('INSTALL arrow'), ('LOAD',), 'INSTALL 归到 LOAD';
+is-deeply $s.classify('SET threads=1'), ('SET',), 'SET 是 SET';
+is-deeply $s.classify("COPY (SELECT 1) TO 'x.csv'"), ('COPY',), 'COPY 是 COPY';
+is-deeply $s.classify('CREATE TABLE g2 (a INT)'), ('CREATE',), 'CREATE 是 CREATE';
+is-deeply $s.classify('SELECT 1; SELECT 2'), ('SELECT', 'SELECT'),
+    '两条 SELECT 拆得开';
+is-deeply $s.classify('SELECT 1; INSERT INTO g VALUES (4)'), ('SELECT', 'INSERT'),
+    '多条不同类型各自归类';
+
+# 注释与字符串里的分号不制造假语句——文本层也能做到，但这里确认解析器一致。
+is-deeply $s.classify("SELECT 1 /* ; */ ; SELECT 2"), ('SELECT', 'SELECT'),
+    '注释里的分号不算语句边界';
+is-deeply $s.classify("SELECT ';' AS c"), ('SELECT',), '字符串里的分号不算语句边界';
+
+# ============ 只读语句放行 ============
+for 'SELECT 1', 'SELECT * FROM g', 'WITH x AS (SELECT * FROM g) SELECT * FROM x',
+    'VALUES (7)', 'DESCRIBE g', 'SUMMARIZE g', 'EXPLAIN SELECT * FROM g',
+    'EXPLAIN ANALYZE SELECT * FROM g', 'PRAGMA database_list' -> $sql {
+    is refusal($sql), '', "放行：$sql";
+}
+is refusal('SELECT * FROM g WHERE a = ?', :params(1)), '',
+    '放行：带一个绑定参数的 SELECT';
+
+# ============ 写语句拒绝，且理由里带 DuckDB 给的类型 ============
+my %write =
+    'INSERT INTO g VALUES (9)'          => 'INSERT',
+    'DELETE FROM g'                     => 'DELETE',
+    'DROP TABLE g'                      => 'DROP',
+    'CREATE TABLE g3 (a INT)'           => 'CREATE',
+    'ALTER TABLE g ADD COLUMN b INT'    => 'ALTER',
+    'INSTALL arrow'                     => 'LOAD',
+    'SET threads=1'                     => 'SET',
+    "COPY (SELECT 1) TO 'x.csv'"        => 'COPY',
+    'PRAGMA enable_profiling'           => 'SET';
+
+for %write.kv -> $sql, $type {
+    my $msg = refusal($sql);
+    like $msg, /'not read-only'/, "拒绝写语句：$sql";
+    like $msg, /$type/, "拒绝理由里有解析出的类型 $type";
+}
+
+# ============ 类型会撒谎的地方：写动词扫描兜底 ============
+# 这两条的顶层类型分别是 SELECT 和 EXPLAIN，只看类型会放行，但它们真的写。
+my $cte = refusal('WITH d AS (DELETE FROM g RETURNING *) SELECT * FROM d');
+like $cte, /'hides a write'/, 'CTE 里藏 DELETE 被写动词扫描拦下';
+
+my $ea = refusal('EXPLAIN ANALYZE DELETE FROM g');
+like $ea, /'hides a write'/, 'EXPLAIN ANALYZE DELETE 被写动词扫描拦下';
+
+like refusal('EXPLAIN DELETE FROM g'), /'hides a write'/,
+    'EXPLAIN（不带 ANALYZE）同样拦下，因为它也会编译写计划';
+
+# ============ 多语句 ============
+like refusal('SELECT 1; SELECT 2'), /'multiple statements'/, '多语句默认拒绝';
+like refusal('SELECT 1; DROP TABLE g'), /'multiple statements'/,
+    '多语句先报条数，不会只挑危险的报';
+
+lives-ok {
+    check-sql('SELECT 1; SELECT 2', :allow-multi, :conn($conn))
+}, 'allow-multi 放行多条只读语句';
+
+throws-like {
+    check-sql('SELECT 1; DROP TABLE g', :allow-multi, :conn($conn))
+}, Duckula::X::Guard, 'allow-multi 仍然挡第二条写语句';
+
+# ============ 错误要分得清：语法错 / 对象不存在 / 不安全 ============
+like refusal('SELEC 1'), /'cannot parse'/, '语法错报 cannot parse';
+like refusal('SELEC 1'), /'Parser Error'/, '语法错带 DuckDB 原话';
+
+like refusal('SELECT * FROM nothere'), /'cannot prepare'/, '表不存在的语句报 cannot prepare';
+like refusal('SELECT * FROM nothere'), /'does not exist'/, '表不存在带 DuckDB 原话';
+unlike refusal('SELECT * FROM nothere'), /'not read-only'/,
+    '对象不存在不会被误报成「不安全」';
+
+like refusal('   ;;   '), /'empty'/,
+    '只有分号的输入按空语句拒绝';
+
+# ============ 参数个数来自 nparams，不是数问号 ============
+lives-ok { check-sql('SELECT ?', :params(1), :conn($conn)) }, '一个 ? 一个参数';
+like refusal('SELECT ?'), /'placeholder mismatch'/, '一个 ? 零参数被拒';
+lives-ok { check-sql('SELECT $1', :params(1), :conn($conn)) },
+    '$1 也算一个参数（正则数不出来）';
+lives-ok { check-sql('SELECT 1 WHERE ? = ? AND ? IS NULL', :params(3), :conn($conn)) },
+    '三个 ? 三个参数';
+lives-ok {
+    check-sql('SELECT ?; SELECT ?, ?', :params(3), :allow-multi, :conn($conn))
+}, '多语句的参数个数是各条之和';
+lives-ok { check-sql(q:to/SQL/, :params(1), :conn($conn)) }, '问号在字符串里不算占位符';
+SELECT '?' AS marker WHERE 1 = ?
+SQL
+
+# ============ 严格模式的开关 ============
+lives-ok { check-sql('DROP TABLE nothing_here', :!strict, :conn($conn)) },
+    ':!strict 放行写语句（不执行，只校验）';
+is refusal('SELECT * FROM g', :strict(False)), '', ':strict(False) 不影响只读语句';
+
+# ============ 无连接时退回文本启发式 ============
+# 这条路径仍然可用，但它是近似的：PRAGMA 会被误拒（没有类型信息可依）。
+throws-like { check-sql('drop table g') }, Duckula::X::Guard,
+    '无连接时 DROP 仍被文本层拒绝';
+throws-like { check-sql('PRAGMA database_list') }, Duckula::X::Guard,
+    '无连接时只读 PRAGMA 被误拒（文本层的代价）';
+
+# ============ 被拒的语句真的没执行 ============
+is $s.sql('SELECT count(*) AS n FROM g').rows[0][0], 3,
+    '前面所有被拒的 DELETE / INSERT 都没有落到表里';
+nok $conn.query("SELECT count(*) AS n FROM duckdb_tables() WHERE table_name = 'g3'")
+    .value, '被拒的 CREATE 没有建出表';
+
+done-testing;

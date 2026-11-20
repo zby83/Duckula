@@ -40,6 +40,18 @@ class Duckula::Session {
 
     method conn(--> Mu) { $!conn }
 
+    #| 让 DuckDB 的解析器看一眼这条 SQL 是什么。自查用，不执行、不校验。
+    #|
+    #|   $s.classify("SELECT 1");              # ('SELECT',)
+    #|   $s.classify("SELECT 1; COPY ...");    # ('SELECT', 'COPY')
+    #|
+    #| 与 `check-sql` 的关系：那个是守门（不安全就 die），这个是照镜子
+    #| （把结论给你看）。想知道「为什么被拒」时用它。
+    method classify(Str:D $sql --> List) {
+        $!conn.classify-sql($sql).map(*.type).List;
+    }
+
+
     method sandboxed(--> Bool) { $!sandboxed }
 
     #| 严格模式（默认开）：只放行只读语句。`LazyFrame.sql` 要照着这里的开关
@@ -72,7 +84,7 @@ class Duckula::Session {
     #| 值走参数绑定，不经过 SQL 文本；`?` 的个数必须与实参一致，否则当场 die。
     method sql(Str:D $sql, *@args, Bool :$unsafe = False --> Duckula::Frame) {
         my Str $text = self!clean($sql);
-        check-sql($text, :params(@args.elems), :strict(!$unsafe && $!strict));
+        check-sql($text, :params(@args.elems), :strict(!$unsafe && $!strict), :conn($!conn));
 
         my $res = $!conn.query($text, |@args);
         my Str $relation = @args.elems ?? render-bindings($text, @args) !! $text;
@@ -173,12 +185,27 @@ class Duckula::Session {
     ) {
         my Str $text = self!clean($sql);
         my Str $view = self!view-name;
-        my Str $bound = replace-bare-ident($text, 'self', $view);
 
-        check-sql($bound, :params(@args.elems), :strict(!$unsafe && $!strict));
-
+        # 校验用的是「把 self 换成视图名」之后的 SQL，也就是真正要执行的
+        # 那一条。所以视图得先建出来——否则 DuckDB 的解析器会说
+        # `Table with name __duckula_view_1 does not exist`，校验永远过不了。
+        # 建临时视图没有副作用（只是名字绑定），校验失败时再拆掉即可。
         $!conn.execute("CREATE OR REPLACE TEMP VIEW $view AS {$frame.relation-sql}");
         @!views.push: $view;
+
+        my Str $bound = replace-bare-ident($text, 'self', $view);
+
+        {
+            check-sql($bound, :params(@args.elems), :strict(!$unsafe && $!strict),
+                      :conn($!conn));
+            CATCH {
+                default {
+                    $!conn.execute("DROP VIEW IF EXISTS $view");
+                    @!views.pop;
+                    .rethrow;
+                }
+            }
+        }
 
         my $res = $!conn.query($bound, |@args);
         my Str $relation = @args.elems ?? render-bindings($bound, @args) !! $bound;
