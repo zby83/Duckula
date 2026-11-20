@@ -225,9 +225,9 @@ $df.lazy
    .collect;
 ```
 
-**v0.5.0 已实现 eager 版**：`filter` / `with-column` / `sort-values` 都已可用，而且它们是
-真正的 SQL 组合（每次调用只在 `relation-sql` 外面包一层 `SELECT`），所以链式调用不会
-把数据搬进 Raku。还差 `lazy` / `collect` / `group-by` / `agg` / `limit`。
+**v0.6.0 已实现 eager 版**：`filter` / `with-column` / `sort-values` / `group-by().agg()` 都已可用，
+而且它们是真的 SQL 组合（每次调用只在 `relation-sql` 外面包一层 `SELECT`），所以链式调用不会
+把数据搬进 Raku。还差 `lazy` / `collect` / `join` / `limit`。
 
 ```raku
 $df.filter(col('amount') > 100)
@@ -249,6 +249,16 @@ col("flag").not;                   # (NOT "flag")
 
 每个 Expr 自身持有一段 SQL 片段，`render` 时拼成完整查询。v0.5.0 已实现。
 
+除 `$.sql` 外，Expr 还带三样元信息，都是下游算子要用、但事后无法从字符串反推的：
+
+| 属性 | 用途 |
+|---|---|
+| `$.columns` | 引用了哪些列 → Frame 拿它和 `names` 对账（防注入白名单） |
+| `$.label` | 自动列名候选（`amount_sum`）→ `agg` 用它命名 |
+| `$.is-aggregate` | 顶层是否聚合 → `agg` 用它拒绝非聚合表达式 |
+
+`.alias($n)` 会把三者一并带过去，只覆盖输出名。
+
 **Expr 自带 `$.columns`，这是防注入的关键。** 表达式是拼出来的，Frame 拿到的只是
 一段字符串，没法再反解出列名。所以每个 Expr 在构造时就把「引用了哪些列」记进一个
 `Set`，Frame 执行前拿它和 `names` 对账——拼错列名当场报错，而不是让 DuckDB 在外层
@@ -263,9 +273,15 @@ col("flag").not;                   # (NOT "flag")
 | `prefix:<!>` 不能重载 | `Too many symbols provided for categorical of type prefix; needs only 1` | 取反写成 `.not` 方法 |
 | 类别内前向引用崩 resolver | `Use of Nil in string context` + `Cannot unbox a type object (Nil) to a str`，不是友好报错 | 别让 `A` 的方法返回类型指向后面才定义的 `B` |
 | 插值里的 `$fn(...)` | `No such method 'CALL-ME' for string 'sum'` | 写成 `$fn ~ '(' ~ $!sql ~ ')'` |
+| 方法体引用文件后面才声明的 lexical 常量 | 同样的 `Use of Nil in string context` + `Cannot unbox a type object (Nil) to a str` | 常量声明挪到 `class` 之前 |
 
-第三个特别阴——`"$fn({$!sql})"` 看起来像模板插值，但 Raku 会把 `$fn(...)` 当成函数调用
+第三条特别阴——`"$fn({$!sql})"` 看起来像模板插值，但 Raku 会把 `$fn(...)` 当成函数调用
 去执行，而 `$fn` 只是个 Str。
+
+第四条也是 v0.6.0 撞的：`%AGG-SUFFIX` 原本写在 `class Duckula::Expr` 之后，方法里
+`%AGG-SUFFIX{$fn}` 直接让编译器内部崩掉，报的错跟常量完全无关。**文件和类的布局顺序
+在 Raku 里是有语义的**，这类崩溃不给出真实原因，只能靠二分编译定位（`raku -c` 逐个
+文件、逐段删代码）。
 
 #### 为什么是 `.starts-with` 而不是 `.str.starts-with`
 
@@ -313,6 +329,69 @@ Cannot convert string to number: base-10 number must begin with valid digits or 
 
 注意 `$df{'city', 'amount'}` **不是**多列 Frame——Raku 会对每个 key 调一次 `AT-KEY`
 再把结果收集成 List。要多列 Frame 就用 `.select`，语义更明确。
+
+### 8.7 分组聚合（v0.6.0）
+
+```raku
+use Duckula::Expr;
+
+$df.group-by('city')
+   .agg(col('amount').sum.alias('total'), len().alias('n'));
+
+$df.group-by('city', 'kind').agg(col('amount').sum);          # 列名自动为 amount_sum
+$df.group-by(col('city').upper.alias('city_up')).agg(col('amount').max);
+$df.group-by('city').count;                                    # 列名 count
+$df.agg(len().alias('n'), col('amount').sum.alias('total'));   # 全表聚合
+```
+
+`group-by` 返回中间对象 `Duckula::GroupBy`，必须接 `.agg(...)` / `.count` 才出结果。
+这样「只分组不聚合」的半成品在类型上就不存在。
+
+**拼出的 SQL 长这样**（`GROUP BY` 用位置而不是重复表达式）：
+
+```sql
+SELECT "city" AS "city", sum("amount") AS "total", count(*) AS "n"
+FROM (<上游 relation-sql>) AS __duckula_group
+GROUP BY 1
+```
+
+#### 名字从哪来：`Expr.label`
+
+`agg` 不强制写 `.alias(...)`，靠 Expr 自带的 `$.label` 推：
+
+| 表达式 | label | 输出列名 |
+|---|---|---|
+| `col('amount')` | `amount` | （键）`amount` |
+| `col('amount').sum` | `amount_sum` | `amount_sum` |
+| `col('amount').mean` | `amount_mean` | `amount_mean`（`avg` 后缀统一成 `mean`，与 Series 对齐） |
+| `len()` | `len` | `len` |
+| `col('amount').sum * 2` | 类型对象（推不出） | 必须 `.alias(...)`，否则报错 |
+
+推不出来就当场报错，而不是让 DuckDB 生成 `sum("amount")` 这种怪列名。重名（键与键、
+键与聚合、聚合与聚合）也在 `agg` 里提前检测。
+
+#### `is-aggregate` 挡住一半的错误用法
+
+`agg(col('amount'))` 拼出来的 SQL 会报 "column must appear in the GROUP BY clause"，
+天书一样。所以 Expr 自带 `$.is-aggregate`，`agg` 先查这个标志，非聚合表达式直接给出
+「try col('x').sum / .mean / .min / .max / .count, or len()」。
+
+`binop` 会把这个标志往下传，所以 `col('amount').sum * 2` 仍算聚合。
+
+#### 键也要 `AS`
+
+`col('city')` 渲染成 `"city"`，不加 `AS` 恰好同名；但 `col('city').upper.alias('cu')`
+渲染成 `upper("city")`，不加 `AS` 输出列名就变成 `upper(city)`。所以键一律
+`<expr> AS <quote-ident(名字)>`。
+
+#### 循环依赖的处理：`Frame.derived`
+
+`GroupBy` 需要造下游 `Frame`，但它不能 `use Duckula::Frame`——`Frame` 已经
+`use Duckula::GroupBy`，双向 use 会在预编译期形成环。而且 `Duckula::Frame.new(...)`
+在编译期会被解析成子例程调用，报 `Could not find symbol '&Frame' in 'Duckula'`。
+
+解法是 `Frame.derived($sql)`：`GroupBy` 只在它握着的上游 frame 上调用这个方法，
+一个 Frame 类型名都不写。以后别的外部模块（Planner、写入器）也照这个模式走。
 
 ---
 
@@ -519,13 +598,13 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 | 2 | 表达式系统 + `render` 成 SQL；`select` / `filter` / `with-column` | ✅ v0.5.0 完成 |
 | 3 | SQL 入口：`duckula.sql` / `Frame.sql`；占位符扫描器；临时视图管理；参数绑定 + 注入网关 | ✅ v0.3.0 完成 |
 | 4 | `LazyFrame` + 计划节点 + `collect`；谓词下推；`LazyFrame.sql` | 借鉴 `Planner` |
-| 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 |
+| 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 ｜ `group-by`+`agg` ✅ v0.6.0 |
 | 6 | Arrow C stream 导出，与 Python 的 pandas / Polars 交换 | 复用 `Arrow` |
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | 复用 `Appender` |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
 
-> v0.5.0 已完成阶段 0、1、2、3；下一步是阶段 4（`LazyFrame` + `collect`）或
-> 阶段 5（`join` / `group-by` / `window`），两者可以并行推进。
+> v0.6.0 已完成阶段 0、1、2、3，以及阶段 5 的 `group-by` + `agg` + `count`。
+> 下一步是 `join`（阶段 5 剩余）或 `LazyFrame` + `collect`（阶段 4）。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 

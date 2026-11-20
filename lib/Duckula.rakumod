@@ -14,10 +14,11 @@ use Duckula::Session;
 #| 三种入口（§9.2）：
 #|   duckula.sql("select ...")         纯 SQL
 #|   $frame.sql("... from self ...")   Frame 上跑，self 指当前 Frame
-#|   $frame.filter(...)                pandas / Polars 风格 API（阶段 1 起）
+#|   $frame.filter(...)                pandas / Polars 风格 API
+#|   $frame.group-by(...).agg(...)     分组聚合（v0.6.0）
 unit module Duckula;
 
-our $VERSION = '0.5.0';
+our $VERSION = '0.6.0';
 
 my Duckula::Session $default;
 

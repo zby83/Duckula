@@ -2,6 +2,7 @@ use v6.d;
 use Duckula::SQL;
 use Duckula::Guard;
 use Duckula::Expr;
+use Duckula::GroupBy;
 use Duckula::Series;
 use Duckula::X::Frame;
 
@@ -75,6 +76,16 @@ class Duckula::Frame {
     #| 绑定方式见 Session.sql-on-frame（临时视图，不是子查询）。
     method sql(Str:D $sql, *@args, *%named, Bool :$unsafe = False --> Duckula::Frame) {
         $!session.sql-on-frame(self, $sql, |@args, |%named, :$unsafe);
+    }
+
+    #| 由一条 SQL 派生出新 Frame（同会话）。
+    #|
+    #| 存在的意义是给 `GroupBy` 这类外部模块用：它们握着「上游 Frame」，
+    #| 需要造下游 Frame，但不能 `use Duckula::Frame`（会与 Frame 的
+    #| `use Duckula::GroupBy` 形成预编译循环）。有了这个方法，它们只要
+    #| `$frame.derived($sql)`，一个类型名都不用写。
+    method derived(Str:D $sql --> Duckula::Frame) {
+        Duckula::Frame.new(session => $!session, relation-sql => $sql);
     }
 
     #| 取一列，返回 Series（ColumnView 的薄包装，零拷贝）。
@@ -187,6 +198,38 @@ class Duckula::Frame {
             relation-sql => "SELECT *, {$e.render} AS {quote-ident($n)} "
                           ~ "FROM ({$!relation-sql}) AS __duckula_with",
         );
+    }
+
+    #| 按列分组，返回中间对象，必须接 `.agg(...)` 或 `.count`：
+    #|
+    #|   $df.group-by('city').agg(col('amount').sum.alias('total'));
+    #|   $df.group-by('city', 'country').agg(len().alias('n'));
+    #|   $df.group-by(col('city').upper.alias('city_up')).agg(col('amount').max);
+    #|
+    #| 列名（含表达式里引用到的列）一律过白名单，拼错当场报错。
+    multi method group-by(*@keys --> Duckula::GroupBy) {
+        my @flat = @keys.elems == 1 && @keys[0] ~~ Positional
+            ?? @keys[0].List
+            !! @keys.List;
+
+        my @exprs = @flat.map(-> $k {
+            $k ~~ Duckula::Expr ?? $k !! col($k.Str);
+        });
+
+        for @exprs -> Duckula::Expr $e {
+            self!check-columns($e.columns, 'group-by');
+        }
+
+        Duckula::GroupBy.new(frame => self, keys => @exprs);
+    }
+
+    #| 全表聚合，不分组：
+    #|
+    #|   $df.agg(len().alias('n'), col('amount').sum.alias('total'));
+    #|
+    #| 内部就是「零个分组键的 group-by」，所以两种写法的语义完全一致。
+    method agg(*@aggs --> Duckula::Frame) {
+        Duckula::GroupBy.new(frame => self, keys => ()).agg(|@aggs);
     }
 
     #| 按某列排序。列名过 quote-ident + 白名单。

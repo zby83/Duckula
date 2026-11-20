@@ -1,0 +1,126 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+# group-by / agg 的回归测试。合起来守住三件事：
+#   1. 拼出来的 SQL 数值对；
+#   2. 自动命名与重名检测；
+#   3. 非聚合表达式、未知列、重复列当场报错，而不是丢给 DuckDB 报天书。
+
+my $d  = duckula;
+my $df = $d.sql(q{select * from (values
+    ('bj', 'a', 100),
+    ('bj', 'b', 200),
+    ('sh', 'a', 400),
+    ('sh', 'a',  50)
+) as t(city, kind, amount)});
+
+# 数值列经 Result.arrays 回来是字符串（见 ARCHITECTURE §8.5），这里统一转 Int
+# 再比较。返回 Array 而不是 List/Seq：`List.map` 的返回类型在这些断言里
+# 会让 `.raku` 带上 `.Seq`，比较起来很别扭。
+sub rows-of($f) {
+    my @out;
+    for $f.rows -> @r {
+        @out.push: @r.map({ $_ ~~ Str && $_ ~~ /^ '-'? \d+ $/ ?? $_.Int !! $_ }).Array;
+    }
+    @out;
+}
+
+# ============ 单键分组 ============
+my $g1 = $df.group-by('city').agg(col('amount').sum.alias('total'), len().alias('n'));
+is $g1.names.join(','), 'city,total,n', '单键分组：列名与顺序';
+is-deeply rows-of($g1).sort(*[0]).Array, [['bj', 300, 2], ['sh', 450, 2]],
+    '单键分组：数值正确';
+is $g1.elems, 2, '单键分组：两组';
+
+# ============ 自动命名 ============
+my $g2 = $df.group-by('city').agg(col('amount').sum);
+is $g2.names.join(','), 'city,amount_sum', '自动命名：{列}_{聚合}';
+
+my $g3 = $df.group-by('city').agg(col('amount').mean);
+is $g3.names[1], 'amount_mean', 'avg 的自动后缀是 mean（与 Series 对齐）';
+
+# ============ 多键 ============
+my $g4 = $df.group-by('city', 'kind').agg(col('amount').sum);
+is $g4.names.join(','), 'city,kind,amount_sum', '多键分组：列序为 键…, 聚合…';
+is-deeply rows-of($g4).sort({ .[0] ~ .[1] }).Array,
+    [['bj', 'a', 100], ['bj', 'b', 200], ['sh', 'a', 450]], '多键分组：三组';
+
+# ============ len / count ============
+my $g5 = $df.group-by('city').agg(len());
+is $g5.names[1], 'len', 'len() 的默认列名';
+is-deeply rows-of($g5).sort(*[0]).Array, [['bj', 2], ['sh', 2]], 'len() 数行数';
+
+my $g6 = $df.group-by('city').count;
+is $g6.names.join(','), 'city,count', 'count 便利方法的列名';
+is-deeply rows-of($g6).sort(*[0]).Array, [['bj', 2], ['sh', 2]], 'count 便利方法数值';
+
+# ============ 全表聚合 ============
+my $g7 = $df.agg(len().alias('n'), col('amount').sum.alias('total'),
+                  col('amount').min.alias('lo'), col('amount').max.alias('hi'));
+is $g7.elems, 1, '全表聚合只有一行';
+is-deeply rows-of($g7)[0], [4, 750, 50, 400], '全表聚合数值';
+
+# ============ 表达式键 ============
+my $g8 = $df.group-by(col('city').upper.alias('city_up')).agg(col('amount').max.alias('hi'));
+is $g8.names.join(','), 'city_up,hi', '表达式键用 alias 作列名';
+is-deeply rows-of($g8).sort(*[0]).Array, [['BJ', 200], ['SH', 400]], '表达式键数值';
+
+# ============ 聚合表达式可再运算 ============
+my $g9 = $df.group-by('city').agg((col('amount').sum * 2).alias('double'));
+is-deeply rows-of($g9).sort(*[0]).Array, [['bj', 600], ['sh', 900]], '聚合结果可参与算术';
+
+# ============ 链式：agg → filter → sort → head ============
+my $chain = $df.group-by('city')
+               .agg(col('amount').sum.alias('total'))
+               .filter(col('total') > 400)
+               .sort-values('total', :desc)
+               .head(1);
+is $chain.names.join(','), 'city,total', '链式：列名';
+is rows-of($chain).elems, 1, '链式：过滤后只剩一组';
+is-deeply rows-of($chain)[0], ['sh', 450], '链式：聚合后可继续 filter / sort / head';
+
+# ============ 结果仍是 Frame，可以继续写 SQL ============
+my $via-sql = $df.group-by('city')
+                 .agg(col('amount').sum.alias('total'))
+                 .sql('select city from self where total > ?', 400);
+is $via-sql.elems, 1, 'agg 结果支持 Frame.sql：行数';
+is $via-sql.rows[0][0], 'sh', 'agg 结果支持 Frame.sql：值';
+
+# ============ 报错路径 ============
+throws-like { $df.group-by('nope') }, Duckula::X::Frame,
+    message => /"unknown column 'nope'"/, '未知分组键报错';
+
+throws-like { $df.group-by(col('nope')) }, Duckula::X::Frame,
+    message => /"unknown column 'nope'"/, '表达式键里的未知列也报错';
+
+throws-like { $df.group-by(col('city').upper) }, Duckula::X::Frame,
+    message => /'group-by key needs a name'/, '键表达式没有名字时报错';
+
+throws-like { $df.group-by('city', 'city') }, Duckula::X::Frame,
+    message => /'appears more than once'/, '重复的分组键报错';
+
+throws-like { $df.group-by('city').agg(col('amount')) }, Duckula::X::Frame,
+    message => /'needs aggregate expressions'/, '非聚合表达式被拒';
+
+throws-like { $df.group-by('city').agg(col('amount').sum, col('amount').sum) },
+    Duckula::X::Frame, message => /'appears more than once'/, '输出列重名被拒';
+
+throws-like { $df.group-by('city').agg(col('amount').sum * 2) }, Duckula::X::Frame,
+    message => /'needs a name'/, '推不出名字的聚合表达式要求显式 alias';
+
+throws-like { $df.group-by('city').agg() }, Duckula::X::Frame,
+    message => /'at least one aggregate'/, 'agg 空参报错';
+
+# ============ 注入面 ============
+# 分组键走 col()，列名已在构造时 quote-ident，再叠白名单。
+throws-like { $df.group-by(q{city"; DROP TABLE t; --}) }, Duckula::X::Frame,
+    message => /'unknown column'/, '分组键里的注入串被白名单挡住';
+
+# 别名走 quote-ident：哪怕带双引号也只退化成合法列名。
+my $evil = $df.group-by('city').agg(col('amount').sum.alias(q{a"; DROP TABLE t; --}));
+is $evil.names[1], q{a"; DROP TABLE t; --}, '恶意别名退化为一个合法列名';
+is $evil.elems, 2, '恶意别名不影响查询执行';
+lives-ok { $df.elems }, '注入了别名的查询跑完后原表仍在';
+
+done-testing;

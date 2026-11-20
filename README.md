@@ -29,14 +29,25 @@ my $hot = $df.filter((col('amount') > 100) & (col('city').starts-with('北')))
              .with-column((col('amount') * 1.1).alias('amount_taxed'))
              .sort-values('amount', :desc);
 
-# 4. 也可以直接写 SQL，self 指当前 Frame
-my $by-city = $hot.sql('select city, count(*) as n from self group by city order by n desc');
+# 4. 分组聚合
+my $by-city = $df.group-by('city')
+                 .agg(col('amount').sum.alias('total'), len().alias('n'))
+                 .sort-values('total', :desc);
 
-# 5. 临时视图用完可回收（连接关闭时也会自动消失）
+# 列名可以省：col('amount').sum 自动叫 amount_sum
+say $df.group-by('city', 'kind').agg(col('amount').sum).names;
+
+# 全表聚合（不分组）
+say $df.agg(len().alias('n'), col('amount').max.alias('hi')).rows;
+
+# 5. 也可以直接写 SQL，self 指当前 Frame
+my $top = $by-city.sql('select city, total from self where total > ?', 1000);
+
+# 6. 临时视图用完可回收（连接关闭时也会自动消失）
 $d.drop-views;
 ```
 
-`group-by` / `join` / `LazyFrame` 与写入见路线图。
+`join` / `LazyFrame` 与写入见路线图。
 
 ## 设计原则
 
@@ -50,9 +61,11 @@ $d.drop-views;
 
 ## 状态
 
+- **v0.6.0**：分组聚合——`group-by(...).agg(...)` / `.count` / `Frame.agg`（全表），
+  `Expr.label` 自动列名、`Expr.is-aggregate` 拦住非聚合表达式、重名与未知列提前报错。
+  累计 217 项回归测试全绿。
 - **v0.5.0**：表达式系统——`col()`、算术 / 比较 / 逻辑运算符重载、字符串方法，
   以及建立在它上面的 `filter` / `with-column` / `sort-values`（全部编译成 SQL）。
-  累计 184 项回归测试全绿。
 - **v0.4.0**：数据入口与 `Series`——`read-csv` / `read-parquet`（路径走绑定参数）、
   `$df{'col'}` → Series（ColumnView 薄包，聚合零拷贝）、`$df[0]`、`$df.select(...)`。
 - **v0.3.0**：SQL 入口——`duckula.sql(...)`、`Frame.sql("... from self ...")`、
@@ -61,7 +74,7 @@ $d.drop-views;
   `Duckula::Guard`（单语句 / 只读 / 占位符校验 + 外部访问沙箱）。
 - **v0.1.0**：骨架（`META6.json` + 入口模块 + 加载测试）。
 
-`LazyFrame`、`group-by` / `agg` / `join` 与写入（Parquet / Appender）仍待实现。
+`LazyFrame`、`join` / `window` 与写入（Parquet / Appender）仍待实现。
 
 路线图见 [ARCHITECTURE.md](ARCHITECTURE.md#10-路线图)。
 

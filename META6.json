@@ -1,6 +1,6 @@
 {
   "name": "Duckula",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "auth": "zef:skyter10086",
   "authors": [
     "skyter10086"
@@ -38,6 +38,7 @@
     "Duckula::Frame": "lib/Duckula/Frame.rakumod",
     "Duckula::Series": "lib/Duckula/Series.rakumod",
     "Duckula::Expr": "lib/Duckula/Expr.rakumod",
+    "Duckula::GroupBy": "lib/Duckula/GroupBy.rakumod",
     "Duckula::X::Guard": "lib/Duckula/X/Guard.rakumod",
     "Duckula::X::SQL": "lib/Duckula/X/SQL.rakumod",
     "Duckula::X::Frame": "lib/Duckula/X/Frame.rakumod",

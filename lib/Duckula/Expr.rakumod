@@ -1,6 +1,22 @@
 use v6.d;
 use Duckula::SQL;
 
+#| 聚合函数名 → 自动命名用的后缀。
+#| `avg` 的后缀是 `mean`，这样 `col('amount').sum` 叫 `amount_sum`、
+#| `.mean` 叫 `amount_mean`，和 Series 的方法名一致。
+#|
+#| 必须声明在 `class Duckula::Expr` **之前**：方法体里引用一个文件后面才
+#| 声明的 lexical 常量，会让 Raku 的 resolver 内部崩掉
+#| （`Use of Nil in string context` + `Cannot unbox a type object (Nil) to a str`），
+#| 而不是给个正常的 "undeclared" 报错。同 §8.4 里记的前向引用坑。
+my constant %AGG-SUFFIX = (
+    sum   => 'sum',
+    avg   => 'mean',
+    min   => 'min',
+    max   => 'max',
+    count => 'count',
+);
+
 #| 一段 SQL 表达式的包装：持有已渲染的 SQL 片段，以及它引用到的列名集合。
 #|
 #| 为什么自带 `$.columns`：Duckula 的防注入模型里，列名必须过白名单（§9.5.3）。
@@ -15,12 +31,29 @@ class Duckula::Expr {
     has Set $.columns = Set.new;
     has Str $.as;
 
+    #| 自动命名用的候选名：`col('amount').sum` → `amount_sum`。
+    #| 只有「单个列引用」及其「一层聚合」能推出名字，其余为 Str 类型对象。
+    has Str $.label;
+
+    #| 这个表达式的顶层是否是聚合函数（sum/avg/min/max/count/len）。
+    #| `agg` 靠它拒绝 `agg(col('city'))` 这种会在 GROUP BY 里炸掉的写法。
+    has Bool $.is-aggregate = False;
+
     #| 给表达式起别名，供 `with-column` / `select` 使用。
     method alias(Str:D $name --> Duckula::Expr) {
-        Duckula::Expr.new(sql => $!sql, columns => $!columns, as => $name);
+        Duckula::Expr.new(
+            sql          => $!sql,
+            columns      => $!columns,
+            as           => $name,
+            label        => $!label,
+            is-aggregate => $!is-aggregate,
+        );
     }
 
     method render(--> Str) { $!sql }
+
+    #| 输出名：显式别名优先，其次可以从表达式推出的名字。
+    method out-name(--> Str) { $!as // $!label }
 
     #| 聚合，供 group-by 的 agg 使用。单独用在 with-column 里会变成全表聚合。
     method sum(--> Duckula::Expr)   { self!aggregate('sum') }
@@ -33,7 +66,6 @@ class Duckula::Expr {
     method not(--> Duckula::Expr) {
         Duckula::Expr.new(sql => "(NOT {$!sql})", columns => $!columns);
     }
-
     # 字符串方法：直接挂在 Expr 上，不做 `.str` 二级对象。
     # 二级对象会引入跨类前向引用（`Duckula::Expr` 引用后面定义的
     # `Duckula::ExprStr`），Raku 在这上面会崩 resolver，所以改成扁平方法。
@@ -67,7 +99,13 @@ class Duckula::Expr {
 
     method !aggregate(Str:D $fn --> Duckula::Expr) {
         # 注意别写成 "$fn({$!sql})" —— 插值会把 $fn(...) 当成函数调用。
-        Duckula::Expr.new(sql => $fn ~ '(' ~ $!sql ~ ')', columns => $!columns);
+        my $base = $!label;
+        Duckula::Expr.new(
+            sql          => $fn ~ '(' ~ $!sql ~ ')',
+            columns      => $!columns,
+            label        => $base.defined ?? "{$base}_{%AGG-SUFFIX{$fn}}" !! Str,
+            is-aggregate => True,
+        );
     }
 
     method gist(--> Str) { $!sql }
@@ -77,12 +115,18 @@ class Duckula::Expr {
 
 #| 造一个列引用。列名在这里就过 quote-ident，之后怎么拼都安全。
 sub col(Str:D $name --> Duckula::Expr) is export {
-    Duckula::Expr.new(sql => quote-ident($name), columns => Set.new($name));
+    Duckula::Expr.new(sql => quote-ident($name), columns => Set.new($name), label => $name);
 }
 
 #| 造一个字面量表达式（给需要显式包一层的场景用）。
 sub lit($value --> Duckula::Expr) is export {
     Duckula::Expr.new(sql => sql-literal($value));
+}
+
+#| 行数：`count(*)`。group-by 之后用它数每组的行数，比 `col('x').count` 更准
+#| （后者不数 x 为 NULL 的行）。对应 Polars 的 `pl.len()`。
+sub len(--> Duckula::Expr) is export {
+    Duckula::Expr.new(sql => 'count(*)', label => 'len', is-aggregate => True);
 }
 
 my sub coerce($v --> Duckula::Expr) {
@@ -93,8 +137,9 @@ my sub binop(Str:D $op, $a, $b --> Duckula::Expr) {
     my Duckula::Expr $l = coerce($a);
     my Duckula::Expr $r = coerce($b);
     Duckula::Expr.new(
-        sql     => '(' ~ $l.sql ~ ' ' ~ $op ~ ' ' ~ $r.sql ~ ')',
-        columns => $l.columns ∪ $r.columns,
+        sql          => '(' ~ $l.sql ~ ' ' ~ $op ~ ' ' ~ $r.sql ~ ')',
+        columns      => $l.columns ∪ $r.columns,
+        is-aggregate => $l.is-aggregate || $r.is-aggregate,
     );
 }
 
