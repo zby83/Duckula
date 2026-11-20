@@ -8,6 +8,7 @@ use Duckula::Series;
 use Duckula::LazyFrame;
 use Duckula::Plan;
 use Duckula::Arrow;
+use Duckula::Write;
 use Duckula::X::Frame;
 
 #| DuckDB 里「Raku 没有原生对应类型、被驱动解码成十进制字符串」的类型。
@@ -251,6 +252,57 @@ class Duckula::Frame {
         my $a = self.arrow;
         LEAVE $a.free;
         $a.write-ipc($path, :$format);
+    }
+
+    # ---------------------------------------------------------------- 写出
+
+    #| 写成 Parquet，返回行数。
+    #|
+    #| 数据不出 DuckDB：`COPY (<relation-sql>) TO ...` 由 DuckDB 自己做，
+    #| 一行都不经过 Raku。压缩默认 zstd（同 pandas 的 pyarrow 默认之外更省），
+    #| 可选 uncompressed / snappy / gzip / brotli / lz4 / lz4_raw。
+    method to-parquet(Str:D $path, Str:D :$compression = 'zstd' --> Int) {
+        Duckula::Write::write-parquet($!session, $!relation-sql, $path,
+                                      :$compression);
+    }
+
+    #| 写成 CSV，返回行数。
+    #|
+    #| `:$delimiter` / `:$quote` 必须是单字符；`:$null` 给定后空值写成它。
+    #| 路径与选项都经过转义，文件名里带单引号也不会变成注入点。
+    method to-csv(
+        Str:D $path,
+        Bool:D :$header = True,
+        Str:D :$delimiter = ',',
+        Str:D :$quote = '"',
+        Str :$null,
+        --> Int
+    ) {
+        Duckula::Write::write-csv($!session, $!relation-sql, $path,
+                                  :$header, :$delimiter, :$quote, :$null);
+    }
+
+    #| 变成一张真表（`CREATE TABLE ... AS`），返回行数。
+    #|
+    #| 数据不出库，所以不受沙箱限制，也比落文件快。`:replace` 默认 True
+    #| （对齐 pandas 的 `to_sql(if_exists => 'replace')`）；`:temporary` 建
+    #| 连接级临时表。
+    method to-table(
+        Str:D $name,
+        Bool:D :$replace = True,
+        Bool:D :$temporary = False,
+        --> Int
+    ) {
+        Duckula::Write::create-table($!session, $!relation-sql, $name,
+                                     :$replace, :$temporary);
+    }
+
+    #| 追加到已有表（`INSERT INTO ... SELECT`），返回插入行数。
+    #|
+    #| 列按位置对齐。表不存在、列数与类型不兼容都让 DuckDB 当场报错 ——
+    #| 这里不替它猜。
+    method append-to(Str:D $table --> Int) {
+        Duckula::Write::insert-into($!session, $!relation-sql, $table);
     }
 
     #| 在当前 Frame 上执行一段 SQL，`self` 指代它自己。

@@ -5,6 +5,7 @@ use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
 use Duckula::Plan;
+use Duckula::Write;
 use Duckula::X::Frame;
 
 #| Polars 风格的惰性 Frame：**攒计划树，`collect` 才一次成型**。
@@ -78,6 +79,54 @@ class Duckula::LazyFrame {
     #| 执行并直接写成 Arrow IPC 文件；语义等同 `self.collect.write-ipc(...)`。
     method write-ipc(Str:D $path, Str:D :$format = 'file' --> Nil) {
         self.collect.write-ipc($path, :$format);
+    }
+
+    # ---------------------------------------------------------------- 写出
+
+    #| 渲染出一条**不带占位符**的 SQL，供 `COPY` / `INSERT` 使用。
+    #|
+    #| 写文件的语句没法绑定参数（见 `Duckula::Write` 的说明），所以这里的
+    #| 参数要提前变成字面量。这一步只发生在出库这一刻：计划树本身、以及
+    #| `collect` 走的查询路径，仍然是绑定参数。
+    method !write-sql(--> Str) {
+        my ($sql, $params) = self!compiled;
+        $params.elems ?? render-bindings($sql, $params.List) !! $sql;
+    }
+
+    #| 写成 Parquet，返回行数；语义等同 `self.collect.to-parquet(...)`，
+    #| 但不会为了写文件多跑一次取数的查询。
+    method to-parquet(Str:D $path, Str:D :$compression = 'zstd' --> Int) {
+        Duckula::Write::write-parquet($!session, self!write-sql, $path,
+                                      :$compression);
+    }
+
+    #| 写成 CSV，返回行数。
+    method to-csv(
+        Str:D $path,
+        Bool:D :$header = True,
+        Str:D :$delimiter = ',',
+        Str:D :$quote = '"',
+        Str :$null,
+        --> Int
+    ) {
+        Duckula::Write::write-csv($!session, self!write-sql, $path,
+                                  :$header, :$delimiter, :$quote, :$null);
+    }
+
+    #| 变成一张真表，返回行数。
+    method to-table(
+        Str:D $name,
+        Bool:D :$replace = True,
+        Bool:D :$temporary = False,
+        --> Int
+    ) {
+        Duckula::Write::create-table($!session, self!write-sql, $name,
+                                     :$replace, :$temporary);
+    }
+
+    #| 追加到已有表，返回插入行数。
+    method append-to(Str:D $table --> Int) {
+        Duckula::Write::insert-into($!session, self!write-sql, $table);
     }
 
     #| 计划树 + 生成的 SQL，一次看全。

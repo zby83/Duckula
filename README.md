@@ -99,16 +99,34 @@ $df.write-ipc('out.arrows', :format<stream>);            # stream 格式，适�
 #     Python 侧：
 #     >>> import pyarrow.ipc as ipc
 #     >>> ipc.open_file('out.arrow').read_all().to_pydict()
+
+# 13. 写出去：Parquet / CSV / 真表（数据不出 DuckDB，返回行数）
+$df.to-parquet('out.parquet');                    # 默认 zstd
+$df.to-parquet('out.parquet', :compression<snappy>);
+$df.to-csv('out.csv');                            # 可选 :!header :delimiter<;> :null<NA>
+$df.to-table('clean_orders');                     # CREATE TABLE AS，:!replace 则已存在就报错
+$df.append-to('clean_orders');                    # INSERT INTO ... SELECT
+
+# 反向：Raku 里的行写进已有表（走 Appender，单事务）
+$s.execute('CREATE TABLE t (i BIGINT, s VARCHAR)');
+$s.insert('t', ((1, 'a'), (2, Any)));             # Any -> NULL
 ```
 
 Arrow IPC 的字节由 Duckula 自己编码（一个最小 FlatBuffers 构造器 + Arrow 的
 Message/Schema/File 布局），**不需要 DuckDB 的 `arrow` 扩展**。覆盖基本类型、
 decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 DictionaryBatch）。
 
+写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做，一行都不经过 Raku；写表走
+`CREATE TABLE AS` / `INSERT INTO ... SELECT`，数据同样不出库。`COPY` **不接受绑定
+参数**，所以路径与表名必须转义（`sql-literal` 单引号双写、`quote-ident` 双引号双写），
+带引号的文件名和表名都实测可用。沙箱会话（`Session.new(:sandbox)`）写文件会被当场
+拒绝并说清原因，写表不受影响——表不出库。
+
 `Frame` 与 `LazyFrame` 语义完全一致（同一套列名白名单、表达式、聚合、join 规则），
 区别只在「什么时候拼 SQL」：`Frame` 每一步立刻套一层 `SELECT`，`LazyFrame` 攒计划树、
 `collect` 时融合成一条扁平 SQL。`LazyFrame.arrow` 会先 `collect`——Arrow 的 chunk
-就是执行结果本身，没法推迟。写入见路线图。
+就是执行结果本身，没法推迟。惰性路径的 `to-parquet` / `to-csv` / `to-table` 不需要
+`collect`：参数渲染成字面量后直接交给 `COPY`，省掉一次取数。
 
 ## 设计原则
 
@@ -122,6 +140,11 @@ decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 Diction
 
 ## 状态
 
+- **v0.12.0**：阶段 7 收口 —— 写出。`to-parquet` / `to-csv` / `to-table` /
+  `append-to` 在 `Frame` 与 `LazyFrame` 上各一套，数据不出 DuckDB；`Session.execute`
+  （写语句）、`Session.insert`（Appender 批量）、`Session.create-table`（接 Frame /
+  LazyFrame / SQL）补齐反向通道。路径与表名全部转义，沙箱会话写文件当场拒绝。
+  共 527 项回归测试。
 - **v0.11.0**：阶段 6 收口 —— Arrow IPC 导出。`write-ipc($path, :$format<file|stream>)`
   把结果直接写成 Arrow IPC 字节（`Duckula::ArrowIPC`：自写 FlatBuffers 构造器 +
   Message/Schema/RecordBatch/Footer 布局 + DictionaryBatch）。绕开 `COPY … FORMAT

@@ -847,6 +847,64 @@ continuation），再**让 pyarrow 当裁判**把数据读回来比对。第二�
 
 ---
 
+### 8.14 写出：Parquet / CSV / 表（v0.12.0）
+
+```raku
+$df.to-parquet('out.parquet');                       # 返回行数，默认 zstd
+$df.to-csv('out.csv', :delimiter<;>, :null<NA>);
+$df.to-table('clean_orders');                        # CREATE TABLE AS
+$df.append-to('clean_orders');                       # INSERT INTO ... SELECT
+
+$s.execute('CREATE TABLE t (i BIGINT, s VARCHAR)');  # 写语句，返回受影响行数
+$s.insert('t', ((1, 'a'), (2, Any)));                # Raku 行 -> Appender
+$s.create-table('x', $df);                           # 也接 LazyFrame / SQL 字符串
+```
+
+#### 三条路径，一个判断标准：数据要不要经过 Raku
+
+| 入口 | 落到哪里 | 机制 | 数据过不过 Raku |
+|---|---|---|---|
+| `to-parquet` | 文件 | `COPY (<sql>) TO '…' (FORMAT PARQUET, COMPRESSION …)` | 不过 |
+| `to-csv` | 文件 | `COPY (<sql>) TO '…' (FORMAT CSV, HEADER …, DELIMITER …)` | 不过 |
+| `to-table` | 库里 | `CREATE [OR REPLACE] [TEMP] TABLE "x" AS <sql>` | 不过 |
+| `append-to` | 库里 | `INSERT INTO "x" <sql>` | 不过 |
+| `Session.insert` | 库里 | `Appender` 逐行 | **过**（数据本来就在 Raku 里） |
+
+前四条都是把「一条 SELECT」换个去处，DuckDB 自己搬，一行都不进 Raku —— 这也是
+为什么它们比 `Frame.rows` 再 `insert` 快几个数量级。`Session.insert` 是唯一的
+反方向：数据在 Raku 里，只能逐行走 Appender（批量、单事务，失败整批回滚）。
+
+#### `COPY` 不接受绑定参数 —— 所以必须转义
+
+这是本节唯一真正需要注意的事。`COPY (SELECT … WHERE x = ?) TO …` 里那个 `?`
+不会被 prepared statement 填上，执行时报语法错误。写文件只能拼文本，于是：
+
+- 路径 / 分隔符 / NULL 标记 → `sql-literal`（单引号双写）
+- 表名 → `quote-ident`（双引号双写）
+- 压缩算法 → 白名单（`uncompressed brotli gzip snappy lz4 lz4_raw zstd`）
+
+`t/15-write.rakutest` 里直接拿 `o'rders.parquet` 和 `weird"name` 当输入，并断言
+「没有多出第二个文件」—— 证明引号没有把字面量提前闭合。
+
+惰性路径因此要先渲染参数：`LazyFrame!write-sql` 把 `compile-plan` 出来的 `?` 用
+`render-bindings` 变成字面量。这一步只在出库那一刻发生，计划树本身与 `collect`
+走的查询路径仍然是绑定参数。好处是不必 `collect`（省一次取数）——
+`$lf.to-parquet(...)` 直接就是一条 `COPY (SELECT …)`。
+
+#### 行数从哪来
+
+`COPY` 不回报行数。统一在写之前 `SELECT count(*) FROM (<sql>)`：DuckDB 对这条
+有统计信息可用，通常不扫数据。`append-to` 例外，`INSERT` 的 rows-affected 直接
+就是答案。
+
+#### 沙箱
+
+`Session.new(:sandbox)` 会 `SET enable_external_access=false`。写文件此时必然失败，
+所以在入口就 `die` 并说清原因（"create it with `Duckula::Session.new(:!sandbox)`"），
+而不是让 DuckDB 抛一句 `Cannot access file`。写表不受影响 —— 表不出库。
+
+---
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /
@@ -1056,11 +1114,10 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 | 4 | `LazyFrame` + 计划节点 + `collect`；结构融合；`LazyFrame.sql` | ✅ v0.9.0 完成（借鉴 `Planner`） |
 | 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 ｜ 全部完成：`group-by`+`agg` ✅ v0.6.0；`join` ✅ v0.7.0；`limit` / `slice` / `tail` / `window` ✅ v0.8.0 |
 | 6 | Arrow 导出，与 Python 的 pandas / Polars 交换 | ✅ 基本完成：schema + array ✅ v0.10.0（§8.12）；Arrow IPC 文件（file / stream）✅ v0.11.0（§8.13）。`ArrowArrayStream` 未做（同进程才有效，见 §8.12 末） |
-| 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | 复用 `Appender` |
+| 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | ✅ v0.12.0 完成（§8.14）：`to-parquet` / `to-csv` / `to-table` / `append-to` + `Session.insert`（复用 `Appender`） |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
 
-> v0.11.0 已完成阶段 0–5，以及阶段 6 的导出（schema + array + Arrow IPC 文件）。
-> 剩下的：阶段 7（写入，接 `Appender`）、阶段 8（严格 SQL 安全校验，要绑
+> v0.12.0 已完成阶段 0–7。剩下的：阶段 8（严格 SQL 安全校验，要绑
 > `duckdb_extract_statements`），以及可选的 `ArrowArrayStream`（只为同进程
 > 零拷贝消费者存在，见 §8.12 末）。
 

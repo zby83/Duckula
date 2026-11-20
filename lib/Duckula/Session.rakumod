@@ -5,6 +5,8 @@ use Duckula::Guard;
 use Duckula::Frame;
 use Duckula::LazyFrame;
 use Duckula::Plan;
+use Duckula::Write;
+use Duckula::X::Frame;
 
 #| 一次数据分析会话：一个 DuckDB 连接 + 小写入口 `$session.sql(...)`。
 #|
@@ -105,6 +107,56 @@ class Duckula::Session {
             session => self,
             plan    => plan-source('SELECT * FROM read_parquet(?)', $path),
         );
+    }
+
+    #| 执行一条**会改数据**的语句，返回受影响行数。
+    #|
+    #|   $s.execute('CREATE TABLE t (i BIGINT, s VARCHAR)');
+    #|   $s.execute('DELETE FROM t WHERE i < ?', 3);
+    #|
+    #| 与 `sql` 的区别只有一条：不做只读校验（`sql` 在严格模式下会拒绝
+    #| INSERT/UPDATE/CREATE）。单语句与占位符对齐这两道照旧检查 —— 写操作
+    #| 一样不该被拼接注入。
+    method execute(Str:D $sql, *@args --> Int) {
+        my Str $text = self!clean($sql);
+        check-sql($text, :params(@args.elems), :strict(False));
+        $!conn.execute($text, |@args).Int;
+    }
+
+    #| 把一批 Raku 行写进已有表，走 Appender（单事务，失败整批回滚）。
+    #|
+    #|   $s.insert('t', ((1, 'a'), (2, 'b')));
+    #|
+    #| 每行是与表列**按位置对齐**的序列；`Any` 写 NULL。表必须已经存在
+    #| （用 `execute` 建，或者把结果集用 `Frame.to-table` 变成表）。
+    method insert(Str:D $table, @rows, Str :$schema --> Int) {
+        Duckula::Write::append-rows(self, $table, @rows, :$schema);
+    }
+
+    #| 从一个结果集建表，返回行数。
+    #|
+    #| `$source` 可以是 `Frame`、`LazyFrame` 或一段 SQL 字符串。惰性源会先
+    #| `collect`，因为 `CREATE TABLE ... AS` 要一条没有占位符的语句。
+    #| 与 `$df.to-table(...)` 等价，只是入口在会话上。
+    method create-table(
+        Str:D $name,
+        $source,
+        Bool:D :$replace = True,
+        Bool:D :$temporary = False,
+        --> Int
+    ) {
+        my Str $sql = do {
+            if $source ~~ Str:D { $source }
+            elsif $source.can('collect') { $source.collect.relation-sql }
+            elsif $source.can('relation-sql') { $source.relation-sql }
+            else {
+                die Duckula::X::Frame.new(
+                    reason => 'create-table expects a Frame, a LazyFrame '
+                            ~ 'or a SQL string, got ' ~ $source.^name
+                );
+            }
+        };
+        Duckula::Write::create-table(self, $sql, $name, :$replace, :$temporary);
     }
 
     #| 在一个 Frame 的上下文里执行 SQL，`self` 指代该 Frame。

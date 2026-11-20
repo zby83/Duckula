@@ -1,0 +1,266 @@
+use v6.d;
+use Test;
+use Duckula;
+
+# 阶段 7：把结果写出去。
+#
+# 三条出口，数据都不出 DuckDB：
+#   to-parquet / to-csv  -> COPY (SELECT ...) TO 'file'
+#   to-table / append-to -> CREATE TABLE AS / INSERT INTO ... SELECT
+# 外加 Session.insert 这条「Raku 里的行 -> Appender」的反向通道。
+#
+# 这里重点验四件事：
+#   1. 写出去的东西读得回来，值一个不差（含 NULL、中文、逗号/引号/换行）；
+#   2. 路径与表名里的引号不会变成注入点 —— COPY 没法绑参数，只能靠转义；
+#   3. 沙箱会话写文件要当场拒绝，而写表照常（表不出库）；
+#   4. 惰性路径写出来的东西和 eager 一致，包括带参数的过滤。
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+
+sub died-with(&code, Str $needle --> Bool) {
+    code();
+    return False;
+    CATCH {
+        default {
+            return .message.contains($needle);
+        }
+    }
+}
+
+my $d = duckula;
+my $dir = $*TMPDIR.add("duckula-write-{$*PID}");
+$dir.mkdir;
+
+END { $dir.dir>>.unlink; $dir.rmdir }
+
+my $base = $d.sql(q{SELECT * FROM (VALUES
+    (1::BIGINT, 'a',        1.5::DOUBLE),
+    (2::BIGINT, 'b''q,x',   NULL),
+    (3::BIGINT, '中文',      3.5::DOUBLE),
+    (4::BIGINT, 'line1
+line2',                    4.5::DOUBLE)) t(i, s, d)});
+
+plan 70;
+
+# ============================================================ Parquet
+
+{
+    my $p = $dir.add('basic.parquet');
+    is $base.to-parquet($p.Str), 4, 'to-parquet answers the row count';
+    ok $p.e, 'the file landed on disk';
+
+    my $back = $d.read-parquet($p.Str);
+    is $back.elems, 4, 'read-parquet gets every row back';
+    is-deeply $back.names, ('i', 's', 'd'), 'column names survive';
+    is-deeply $back.rows.map(*[0]).List, (1, 2, 3, 4),
+        'integer values survive';
+
+    # 覆盖写：再来一次不该变成 8 行
+    is $base.to-parquet($p.Str), 4, 'a second write reports 4 again';
+    is $d.read-parquet($p.Str).elems, 4, 'and replaces rather than appends';
+}
+
+{
+    my $p = $dir.add('nulls.parquet');
+    $base.to-parquet($p.Str);
+    my $back = $d.read-parquet($p.Str);
+    nok $back.rows[1][2].defined, 'a NULL double stays NULL';
+    is $back.rows[1][1], "b'q,x", 'a value with a quote and a comma survives';
+    is $back.rows[2][1], '中文', 'non-ASCII survives';
+    is $back.rows[3][1], "line1\nline2", 'an embedded newline survives';
+}
+
+{
+    my $p = $dir.add('snappy.parquet');
+    is $base.to-parquet($p.Str, :compression<snappy>), 4,
+        'snappy compression is accepted';
+    is $d.read-parquet($p.Str).elems, 4, 'and still reads back';
+
+    my $u = $dir.add('plain.parquet');
+    is $base.to-parquet($u.Str, :compression<uncompressed>), 4,
+        'uncompressed is accepted';
+
+    ok died-with({ $base.to-parquet($dir.add('bad.parquet').Str,
+                                    :compression<bogus>) },
+                 'unknown parquet compression'),
+        'an unknown compression is refused by name';
+    nok $dir.add('bad.parquet').e, 'and nothing was written';
+}
+
+# ============================================================ CSV
+
+{
+    my $p = $dir.add('basic.csv');
+    is $base.to-csv($p.Str), 4, 'to-csv answers the row count';
+
+    my $back = $d.read-csv($p.Str);
+    is $back.elems, 4, 'read-csv gets every row back';
+    is $back.rows[1][1], "b'q,x", 'a value with a quote and a comma survives';
+    is $back.rows[2][1], '中文', 'non-ASCII survives';
+    is $back.rows[3][1], "line1\nline2", 'an embedded newline survives';
+    nok $back.rows[1][2].defined, 'an empty CSV field reads back as NULL';
+}
+
+{
+    my $p = $dir.add('semi.csv');
+    $base.to-csv($p.Str, :delimiter<;>);
+    like $p.slurp, /^ 'i;s;d' /, 'the delimiter option reaches DuckDB';
+
+    my $back = $d.sql('SELECT * FROM read_csv_auto(?, delim => ?)',
+                      $p.Str, ';');
+    is $back.elems, 4, 'and a semicolon file reads back with the same option';
+}
+
+{
+    my $p = $dir.add('noheader.csv');
+    $base.to-csv($p.Str, :!header);
+    my $back = $d.sql('SELECT * FROM read_csv_auto(?, header => false)', $p.Str);
+    is $back.elems, 4, 'a headerless file carries only data rows';
+}
+
+{
+    my $p = $dir.add('nulls.csv');
+    $d.sql(q{SELECT 1::BIGINT AS i, NULL::VARCHAR AS s})
+      .to-csv($p.Str, :null<NA>);
+    like $p.slurp, /'NA'/, 'the null marker is written literally';
+}
+
+# ============================================================ 注入面
+
+{
+    # COPY 不接受绑定参数，所以路径是拼进 SQL 的。带引号的路径必须被转义，
+    # 而不是被当成字符串结束。
+    my $p = $dir.add("o'rders.parquet");
+    is $base.to-parquet($p.Str), 4, 'a path containing a quote still writes';
+    is $d.read-parquet($p.Str).elems, 4, 'and reads back through the same path';
+    nok $dir.add('orders.parquet').e,
+        'the quote did not split the literal into a second statement';
+}
+
+{
+    my $name = 'weird"name';
+    is $base.to-table($name), 4, 'a table name containing a quote still works';
+    is $d.sql('SELECT count(*) FROM "weird""name"').rows[0][0], 4,
+        'and the quoted identifier addresses it';
+}
+
+{
+    ok died-with({ $base.to-csv($dir.add('x.csv').Str, :delimiter<,,>) },
+                 'single character'),
+        'a multi-character delimiter is refused';
+    ok died-with({ $base.to-csv($dir.add('x.csv').Str, :delimiter("\n")) },
+                 'line break'),
+        'a newline delimiter is refused';
+}
+
+# ============================================================ 表
+
+{
+    my $df = $d.sql(q{SELECT * FROM (VALUES (1::BIGINT, 'a'), (2::BIGINT, 'b')) t(i, s)});
+    is $df.to-table('w_plain'), 2, 'to-table answers the row count';
+    is $d.sql('SELECT count(*) FROM w_plain').rows[0][0], 2, 'the table exists';
+
+    # 默认 replace：再建一次不报错，行数不变
+    is $df.to-table('w_plain'), 2, 'a second to-table replaces';
+
+    ok dies({ $df.to-table('w_plain', :!replace) }),
+        'with :!replace an existing table is refused';
+
+    is $df.to-table('w_tmp', :temporary), 2, 'a temporary table can be built';
+    is $d.sql('SELECT count(*) FROM w_tmp').rows[0][0], 2, 'and queried';
+
+    is $df.append-to('w_plain'), 2, 'append-to answers the inserted rows';
+    is $d.sql('SELECT count(*) FROM w_plain').rows[0][0], 4, 'and the rows add up';
+
+    ok dies({ $df.append-to('w_missing') }), 'appending to a missing table dies';
+}
+
+# ============================================================ 沙箱
+
+{
+    my $boxed = Duckula::Session.new(:sandbox);
+    my $df = $boxed.sql('SELECT 1::BIGINT AS i');
+
+    ok died-with({ $df.to-parquet($dir.add('boxed.parquet').Str) },
+                 'sandboxed'),
+        'a sandboxed session refuses to write a file, by name';
+    ok died-with({ $df.to-csv($dir.add('boxed.csv').Str) }, 'sandboxed'),
+        'same for CSV';
+
+    # 写表不出库，所以沙箱下照常
+    is $df.to-table('boxed_t'), 1, 'but a table is still allowed: it never leaves DuckDB';
+    is $boxed.sql('SELECT count(*) FROM boxed_t').rows[0][0], 1, 'and is queryable';
+}
+
+# ============================================================ 空结果
+
+{
+    my $empty = $d.sql('SELECT 1::BIGINT AS i WHERE false');
+    my $p = $dir.add('empty.parquet');
+    is $empty.to-parquet($p.Str), 0, 'an empty result writes zero rows';
+    ok $p.e, 'and still produces a file (with a schema)';
+    is $d.read-parquet($p.Str).elems, 0, 'which reads back empty';
+
+    is $empty.to-csv($dir.add('empty.csv').Str), 0, 'CSV likewise';
+    is $empty.to-table('empty_t'), 0, 'and so does a table';
+}
+
+# ============================================================ 惰性路径
+
+{
+    my $lf = $base.lazy.filter('i > 2');
+    my $p = $dir.add('lazy.parquet');
+    is $lf.to-parquet($p.Str), 2, 'a lazy frame writes only the filtered rows';
+    is-deeply $d.read-parquet($p.Str).rows.map(*[0]).List, (3, 4),
+        'and they are the right ones';
+
+    is $lf.to-csv($dir.add('lazy.csv').Str), 2, 'lazy to-csv agrees';
+    is $lf.to-table('lazy_t'), 2, 'lazy to-table agrees';
+    is $lf.append-to('lazy_t'), 2, 'lazy append-to agrees';
+    is $d.sql('SELECT count(*) FROM lazy_t').rows[0][0], 4, 'both appends landed';
+}
+
+{
+    # 带占位符的惰性计划：写文件前必须把参数渲染成字面量，否则 COPY 里的
+    # `?` 会被当成语法错误。
+    my $lf = $base.lazy.filter('i > ?', 2);
+    my $p = $dir.add('param.parquet');
+    is $lf.to-parquet($p.Str), 2, 'a lazy plan with a bound parameter writes';
+    is-deeply $d.read-parquet($p.Str).rows.map(*[0]).List, (3, 4),
+        'and the parameter was applied';
+}
+
+# ============================================================ 反向：Raku 行 -> 表
+
+{
+    $d.execute('CREATE TABLE w_ins (i BIGINT, s VARCHAR)');
+    is $d.insert('w_ins', ((10, 'x'), (11, Any), (12, '中文'))), 3,
+        'insert answers the number of appended rows';
+    is $d.sql('SELECT count(*) FROM w_ins').rows[0][0], 3, 'all rows landed';
+    nok $d.sql('SELECT s FROM w_ins WHERE i = 11').rows[0][0].defined,
+        'Any becomes NULL';
+    is $d.sql('SELECT s FROM w_ins WHERE i = 12').rows[0][0], '中文',
+        'non-ASCII round-trips';
+
+    is $d.execute('DELETE FROM w_ins WHERE i > 10'), 2,
+        'execute answers the affected row count';
+    is $d.sql('SELECT count(*) FROM w_ins').rows[0][0], 1, 'and the rows are gone';
+
+    ok dies({ $d.execute('SELECT 1; SELECT 2') }),
+        'execute still refuses multiple statements';
+}
+
+{
+    is $d.create-table('w_from_frame', $base), 4,
+        'create-table accepts a Frame';
+    is $d.create-table('w_from_sql', 'SELECT 42::BIGINT AS x'), 1,
+        'create-table accepts a SQL string';
+    is $d.sql('SELECT x FROM w_from_sql').rows[0][0], 42, 'and the value is there';
+
+    my $lf = $base.lazy.limit(2);
+    is $d.create-table('w_from_lazy', $lf), 2, 'create-table accepts a LazyFrame';
+}
