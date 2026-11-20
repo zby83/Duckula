@@ -1,0 +1,213 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::Session;
+
+plan 81;
+
+my $d = duckula;
+
+# 主表：g 有重复（a/a、b/b），v 有一个空值，方便看各种清洗语义。
+my $t = $d.sql(q{select * from (values
+    (1, 'a', 10), (2, 'a', 20), (3, 'b', 30), (4, 'b', NULL), (5, 'c', 50)
+) as t(id, g, v)});
+
+# 同列的第二段，用来拼。
+my $t2 = $d.sql(q{select * from (values (6, 'd', 60)) as t(id, g, v)});
+
+# 列集合不同的第三段（只有 id 和 extra）。
+my $x = $d.sql(q{select * from (values (9, 'z')) as t(id, extra)});
+
+sub rows($f) { $f.rows.map(*.Array).Array }
+sub lrows($lf) { $lf.collect.rows.map(*.Array).Array }
+sub ids($f) { $f.rows.map(*.[0]).Array }
+
+# ================================================================ concat
+
+is-deeply ids($t.concat($t2)), [1, 2, 3, 4, 5, 6],
+    'concat：按顺序追加，行数相加';
+is-deeply $t.concat($t2).names.Array, <id g v>.Array,
+    'concat：列名与列序沿用第一个 Frame';
+is-deeply ids($t.concat(($t2,))), [1, 2, 3, 4, 5, 6],
+    'concat：也接受「一个列表参数」的写法';
+
+my $wide = $t.concat($x);
+is-deeply $wide.names.Array, <id g v extra>.Array,
+    'concat：列集合不同时取并集，新列追加在后面';
+is-deeply $wide.rows[5].Array, [9, Any, Any, 'z'],
+    'concat：缺的列补 NULL';
+
+lives-ok { $t.concat($t2, :strict) }, 'concat(:strict)：列名一致时放行';
+throws-like { $t.concat($x, :strict) }, Duckula::X::Frame,
+    'concat(:strict)：列名不一致时报错',
+    message => / 'missing' /;
+dies-ok { $t.concat() }, 'concat：不给其它 Frame 时报错';
+dies-ok { $t.concat(42) }, 'concat：参数不是 Frame 时报错';
+
+my $other = Duckula::Session.new;
+my $foreign = $other.sql('select 1 as id');
+dies-ok { $t.concat($foreign) }, 'concat：跨会话拼接报错';
+$other.close;
+
+my $filtered = $t.filter('id > ?', 3);
+is-deeply ids($filtered.concat($t2)), [4, 5, 6],
+    'concat：保留上游的绑定参数';
+is-deeply lrows($t.lazy.concat($t2.lazy)), rows($t.concat($t2)),
+    'lazy concat：与 eager 结果一致';
+is-deeply lrows($t.lazy.concat($t2)), rows($t.concat($t2)),
+    'lazy concat：右侧可以混用 eager Frame';
+is-deeply lrows($t.lazy.filter('id > ?', 3).concat($t2)), rows($filtered.concat($t2)),
+    'lazy concat：多个分支的绑定参数顺序不乱';
+
+# ================================================================ unique
+
+my $u = $d.sql(q{select * from (values
+    (1, 'a'), (2, 'a'), (3, 'b'), (4, 'c'), (5, 'c'), (6, 'c')
+) as t(id, g)});
+
+is-deeply rows($u.unique('g')), [[1, 'a'], [3, 'b'], [4, 'c']],
+    'unique：默认 keep=first，且保持输入行序';
+is-deeply rows($u.unique('g', :keep<last>)), [[2, 'a'], [3, 'b'], [6, 'c']],
+    'unique(:keep<last>)：留每组最后一行';
+is-deeply rows($u.unique('g', :keep<none>)), [[3, 'b'],],
+    'unique(:keep<none>)：只留没有重复的行';
+is-deeply rows($u.unique('g', :keep<any>)).sort(*.[0]).Array,
+    [[1, 'a'], [3, 'b'], [4, 'c']],
+    'unique(:keep<any>)：去重正确（行序不保证）';
+is $u.unique.elems, 6, 'unique：不传列名时整行去重（这 6 行都不同）';
+is-deeply $u.unique('g').names.Array, <id g>.Array,
+    'unique：辅助列不会出现在结果里';
+is-deeply rows($u.unique(<id g>)), rows($u.unique),
+    'unique：多个列名等价于按整行去重';
+dies-ok { $u.unique('nope') }, 'unique：未知列报错';
+dies-ok { $u.unique :keep<nope'> }, 'unique：未知 keep 模式报错';
+
+# ================================================================ value-counts
+
+is-deeply rows($t.value-counts('g')), [['a', 2], ['b', 2], ['c', 1]],
+    'value-counts：按计数降序，并列时按列值升序（结果确定）';
+is-deeply $t.value-counts('g').names.Array, <g count>.Array,
+    'value-counts：输出原列 + count';
+is-deeply $t.value-counts('v').elems, 4,
+    'value-counts：默认丢掉 NULL 分组';
+is-deeply $t.value-counts('v', :keep-nulls).elems, 5,
+    'value-counts(:keep-nulls)：NULL 也算一个分组';
+is-deeply $t.value-counts('g', :!sort).elems, 3,
+    'value-counts(:!sort)：不排序';
+is-deeply $t.value-counts('g', :normalize).names.Array, <g count proportion>.Array,
+    'value-counts(:normalize)：多出 proportion 列';
+is-approx $t.value-counts('g', :normalize).rows[0][2], 0.4,
+    'value-counts(:normalize)：占比分母是非空行数';
+is-deeply lrows($t.lazy.value-counts('g', :normalize)),
+    rows($t.value-counts('g', :normalize)),
+    'lazy value-counts：与 eager 结果一致（含行序）';
+dies-ok { $t.value-counts('nope') }, 'value-counts：未知列报错';
+
+# ================================================================ rename
+
+is-deeply $t.rename('id' => 'i').names.Array, <i g v>.Array,
+    'rename：单列改名，其余不动';
+is-deeply ids($t.rename('id' => 'i')), [1, 2, 3, 4, 5],
+    'rename：只改名字，不动数据';
+is-deeply $t.rename(%(g => 'grp')).names.Array, <id grp v>.Array,
+    'rename：Hash 形式';
+is-deeply $t.rename('id' => 'g', 'g' => 'vv').names.Array, <g vv v>.Array,
+    'rename：一次调用里换名链（id→g 与 g→vv 互不干扰）';
+dies-ok { $t.rename('id' => 'g') },
+    'rename：新名撞上未被换走的已有列时报错';
+dies-ok { $t.rename('id' => 'x', 'g' => 'x') },
+    'rename：两个列改成同一个名字时报错';
+dies-ok { $t.rename('nope' => 'x') }, 'rename：未知列在 strict 下报错';
+is-deeply $t.rename('nope' => 'x', :!strict).names.Array, <id g v>.Array,
+    'rename(:!strict)：忽略陌生列名';
+dies-ok { $t.rename('id' => '') }, 'rename：空目标名报错';
+is-deeply lrows($t.lazy.rename('id' => 'i')), rows($t.rename('id' => 'i')),
+    'lazy rename：与 eager 结果一致';
+
+# ================================================================ drop
+
+is-deeply $t.drop('v').names.Array, <id g>.Array, 'drop：删一列';
+is-deeply $t.drop(<v id>).names.Array, <g>.Array, 'drop：列表形式，删多列';
+dies-ok { $t.drop(<id g v>) }, 'drop：把列删光时报错';
+dies-ok { $t.drop('nope') }, 'drop：未知列报错';
+is-deeply lrows($t.lazy.drop('v')), rows($t.drop('v')),
+    'lazy drop：与 eager 结果一致';
+
+# ================================================================ drop-nulls
+
+is-deeply ids($t.drop-nulls), [1, 2, 3, 5],
+    'drop-nulls：任一列为空就丢（默认 how=any）';
+is-deeply ids($t.drop-nulls('v')), [1, 2, 3, 5],
+    'drop-nulls：只看指定列';
+is-deeply ids($t.drop-nulls(:how<all>)), [1, 2, 3, 4, 5],
+    'drop-nulls(:how<all>)：只有整行全空才丢';
+dies-ok { $t.drop-nulls(:how<nope>) }, 'drop-nulls：未知 how 报错';
+dies-ok { $t.drop-nulls('nope') }, 'drop-nulls：未知列报错';
+is-deeply lrows($t.lazy.drop-nulls), rows($t.drop-nulls),
+    'lazy drop-nulls：与 eager 结果一致';
+is-deeply lrows($t.lazy.drop-nulls(:how<all>)), rows($t.drop-nulls(:how<all>)),
+    'lazy drop-nulls(:how<all>)：与 eager 结果一致';
+like $t.lazy.filter(col('id') > 1).drop-nulls.explain,
+    / 'WHERE' .* 'id' .* 'AND' .* '"v" IS NOT NULL' /,
+    'lazy drop-nulls：和相邻 filter 合并成同一个 WHERE';
+
+# ================================================================ fill-nulls
+
+is-deeply $t.fill-nulls('v', :value(0)).rows[3].Array, [4, 'b', 0],
+    'fill-nulls(:value)：空值换成给定值';
+is-deeply $t.fill-nulls('v', :value(0)).names.Array, <id g v>.Array,
+    'fill-nulls：列名与列序不变';
+is-deeply ids($t.fill-nulls('v', :strategy<ffill>)), [1, 2, 3, 4, 5],
+    'fill-nulls(ffill)：不改变行序';
+is-deeply $t.fill-nulls('v', :strategy<ffill>).rows[3][2], 30,
+    'fill-nulls(ffill)：用上一个非空值填';
+is-approx $t.fill-nulls('v', :strategy<mean>).rows[3][2], 27.5,
+    'fill-nulls(mean)：用列均值填';
+is-approx $t.fill-nulls('v', :strategy<median>).rows[3][2], 25,
+    'fill-nulls(median)：用列中位数填';
+
+my $m = $d.sql(q{select * from (values (1, NULL), (2, 20), (3, NULL)) as t(id, v)});
+is-deeply $m.fill-nulls('v', :strategy<bfill>).rows[0].Array, [1, 20],
+    'fill-nulls(bfill)：用下一个非空值填';
+is-deeply $m.fill-nulls(:value(0)).rows[2].Array, [3, 0],
+    'fill-nulls：不传列名时填全部列（类型相容即可）';
+
+dies-ok { $t.fill-nulls('v', :value(0), :strategy<mean>) },
+    'fill-nulls：value 与 strategy 同时给时报错';
+dies-ok { $t.fill-nulls('v') }, 'fill-nulls：两个都不给时报错';
+dies-ok { $t.fill-nulls('v', :strategy<nope>) }, 'fill-nulls：未知策略报错';
+dies-ok { $t.fill-nulls('nope', :value(0)) }, 'fill-nulls：未知列报错';
+dies-ok { $t.fill-nulls(:value(0)).gist },
+    'fill-nulls：值与该列类型不相容时由 DuckDB 报错';
+
+is-deeply lrows($t.lazy.fill-nulls('v', :value(0))), rows($t.fill-nulls('v', :value(0))),
+    'lazy fill-nulls(:value)：与 eager 结果一致';
+is-deeply lrows($t.lazy.fill-nulls('v', :strategy<ffill>)),
+    rows($t.fill-nulls('v', :strategy<ffill>)),
+    'lazy fill-nulls(ffill)：与 eager 结果一致（行序也一致）';
+is-deeply lrows($m.lazy.fill-nulls('v', :strategy<bfill>)),
+    rows($m.fill-nulls('v', :strategy<bfill>)),
+    'lazy fill-nulls(bfill)：与 eager 结果一致';
+is-deeply lrows($t.lazy.fill-nulls('v', :strategy<mean>)),
+    rows($t.fill-nulls('v', :strategy<mean>)),
+    'lazy fill-nulls(mean)：与 eager 结果一致';
+
+# ================================================================ cast
+
+is-deeply $t.cast('id' => 'VARCHAR').rows[0][0], '1',
+    'cast：改列类型（Frame 级）';
+is-deeply $t.cast(%(v => 'DOUBLE')).names.Array, <id g v>.Array,
+    'cast：Hash 形式，列名不变';
+is-deeply $t.cast(%(id => 'VARCHAR', v => 'DOUBLE')).elems, 5,
+    'cast：一次改多列';
+is-deeply $t.with-column(col('id').cast('VARCHAR').alias('s')).rows[0][3], '1',
+    'cast：表达式级（col(...).cast）';
+dies-ok { $t.cast('id' => 'INT; DROP TABLE t') }, 'cast：类型名里夹带语句时报错';
+dies-ok { $t.cast('id' => '') }, 'cast：空类型名报错';
+dies-ok { $t.cast('nope' => 'BIGINT') }, 'cast：未知列报错';
+dies-ok { $t.cast(%()) }, 'cast：空映射报错';
+is-deeply lrows($t.lazy.cast('id' => 'VARCHAR')), rows($t.cast('id' => 'VARCHAR')),
+    'lazy cast：与 eager 结果一致';
+
+$d.close;
+done-testing;

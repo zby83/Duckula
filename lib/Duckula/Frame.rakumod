@@ -1,6 +1,7 @@
 use v6.d;
 use Duckula::SQL;
 use Duckula::Guard;
+use Duckula::Clean;
 use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
@@ -584,6 +585,236 @@ class Duckula::Frame {
             :$!session,
             relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_sort "
                           ~ "ORDER BY {quote-ident($column)}" ~ ($desc ?? ' DESC' !! ''),
+        );
+    }
+
+    # ---------------------------------------------------------------- 清洗与重塑
+
+    #| 纵向拼接若干 Frame（pandas 的 `pd.concat` / Polars 的 `pl.concat`）。
+    #|
+    #|   $a.concat($b);
+    #|   $a.concat($b, $c);
+    #|   $a.concat($b, :strict);   # 列名必须完全一致
+    #|
+    #| 列按**名字**对齐（`UNION ALL BY NAME`）：缺的列补 NULL，列序沿用第一个
+    #| Frame 再追加后面新出现的列。这正是 pandas `concat` 的默认行为，等价于
+    #| Polars 的 `how="diagonal"`；`:strict` 对应 Polars 的 `how="vertical"`。
+    #|
+    #| 只认同会话的 Frame 拼接：跨会话拼出来的 SQL 会在错误的连接上执行，
+    #| 结果要么报错要么含糊，不如在这里拦住。
+    multi method concat(*@others, Bool :$strict = False --> Duckula::Frame) {
+        my @flat = flatten-args(@others);
+        die Duckula::X::Frame.new(
+            reason => 'concat needs at least one other frame'
+        ) unless @flat.elems;
+
+        my @frames;
+        @frames.push: self;
+
+        for @flat -> $f {
+            die Duckula::X::Frame.new(
+                reason => 'concat expects Frames, got ' ~ $f.^name
+            ) unless $f ~~ Duckula::Frame;
+            die Duckula::X::Frame.new(
+                reason => 'concat: every frame must belong to the same session'
+            ) unless $f.session === $!session;
+            @frames.push: $f;
+        }
+
+        if $strict {
+            my @sets = @frames.map({ $_.names.List });
+            check-same-columns(@sets, 'concat(:strict)');
+        }
+
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => concat-sql(@frames.map(*.relation-sql).List),
+        );
+    }
+
+    #| 去重（pandas 的 `drop_duplicates` / Polars 的 `unique`）。
+    #|
+    #|   $df.unique;                          # 整行相同才算重复
+    #|   $df.unique('city');                  # 按 city 去重
+    #|   $df.unique(<city dept>, :keep<last>);
+    #|   $df.unique('city', :keep<none>);     # 只留 city 出现一次的行
+    #|   $df.unique('city', :keep<any>);      # 最省，但不保证行序
+    #|
+    #| `first` / `last` / `none` 都**保持输入行序**：SQL 没有天然行序，所以
+    #| 先钉扫描序行号、去重后再按它排回来（`Duckula::Clean::unique-sql`）。
+    multi method unique(*@subset, Str :$keep = 'first' --> Duckula::Frame) {
+        my @names = self.names;
+        my @cols = cols-or-all(flatten-args(@subset), @names);
+        need-cols(@cols, @names, 'unique');
+
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => unique-sql($!relation-sql, @cols, $keep, @names),
+        );
+    }
+
+    #| 单列频次表（pandas 的 `value_counts`）。
+    #|
+    #|   $df.value-counts('city');
+    #|   # city | count
+    #|   # 北京 | 3
+    #|   # 上海 | 2
+    #|
+    #| `:normalize` 再加一列 `proportion`（占比，分母是**非空**行数，同 pandas）；
+    #| `:keep-nulls` 让 NULL 也成为一个分组（默认丢，同 pandas）；`:sort(False)`
+    #| 关掉按计数降序。
+    method value-counts(
+        Str:D $column,
+        Bool :$sort = True,
+        Bool :$normalize = False,
+        Bool :$keep-nulls = False,
+        --> Duckula::Frame
+    ) {
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => value-counts-sql(
+                $!relation-sql, $column, self.names,
+                :$sort, :$normalize, :$keep-nulls,
+            ),
+        );
+    }
+
+    #| 改列名（pandas 的 `rename` / Polars 的 `rename`）。
+    #|
+    #|   $df.rename('amount' => '金额');
+    #|   $df.rename('a' => 'b', 'b' => 'c');      # 一次调用里可链式换名
+    #|   $df.rename(%( a => 'b' ));
+    #|   $df.rename('nope' => 'x', :!strict);     # 忽略陌生列名
+    #|
+    #| 未改名的列原样保留。新名撞上「没被换走的已有列」直接报错 —— 否则会
+    #| 产出两列同名，之后按名取值只拿得到前一个。
+    multi method rename(*@maps, Bool :$strict = True --> Duckula::Frame) {
+        my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
+        my @items = rename-items(self.names, $map, :$strict);
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => 'SELECT ' ~ @items.join(', ')
+                          ~ " FROM ({$!relation-sql}) AS __duckula_rename",
+        );
+    }
+
+    #| 删列（pandas 的 `drop(columns=…)` / Polars 的 `drop`）。
+    #|
+    #|   $df.drop('tmp');
+    #|   $df.drop(<tmp raw>);
+    #|
+    #| 想把列删光会报错 —— 零列的 Frame 之后什么都做不了，这通常是笔误。
+    multi method drop(*@cols --> Duckula::Frame) {
+        my @items = drop-items(self.names, flatten-args(@cols));
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => 'SELECT ' ~ @items.join(', ')
+                          ~ " FROM ({$!relation-sql}) AS __duckula_drop",
+        );
+    }
+
+    #| 删掉含空值的行（pandas 的 `dropna` / Polars 的 `drop_nulls`）。
+    #|
+    #|   $df.drop-nulls;                        # 任一列为空就丢
+    #|   $df.drop-nulls(<city amount>);         # 只看这两列
+    #|   $df.drop-nulls(:how<all>);             # 所有列都空才丢
+    multi method drop-nulls(*@subset, Str :$how = 'any' --> Duckula::Frame) {
+        my @names = self.names;
+        my @cols = cols-or-all(flatten-args(@subset), @names);
+        need-cols(@cols, @names, 'drop-nulls');
+
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_nn "
+                          ~ 'WHERE ' ~ null-predicate(@cols, $how),
+        );
+    }
+
+    #| 填空值（pandas 的 `fillna` / Polars 的 `fill_null` / `fill_nan`）。
+    #|
+    #|   $df.fill-nulls(:value(0));                     # 全部列填 0
+    #|   $df.fill-nulls('amount', :value(0));
+    #|   $df.fill-nulls('amount', :strategy<mean>);     # 用均值填
+    #|   $df.fill-nulls('amount', :strategy<ffill>);    # 用上一个非空值填
+    #|   $df.fill-nulls('amount', :strategy<bfill>);    # 用下一个非空值填
+    #|
+    #| `:value` 与 `:strategy` 只能给一个。策略里 `mean` / `median` 是整列聚合，
+    #| 与行序无关；`ffill` / `bfill` 需要行序，会先钉一个扫描序行号、填完再按
+    #| 它排回去 —— 所以「上一个」指的是**当前 Frame 的行序**，和 Polars 一样。
+    #|
+    #| 有类型问题时让 DuckDB 报错：`mean` 填 VARCHAR 列、`:value` 与列类型不相容
+    #| 都会失败，这里不替它猜 —— 但要注意 Frame 是惰性的，错误会在物化
+    #| （`gist` / `rows` / `collect`）时才出现。因此**整帧填同一个值只在列类型
+    #| 相容时成立**：`fill-nulls(:value(0))` 碰上 VARCHAR 列会被拒绝，混合类型
+    #| 请指定列子集。
+    multi method fill-nulls(*@subset, :$value, Str :$strategy --> Duckula::Frame) {
+        my @names = self.names;
+        my @cols = cols-or-all(flatten-args(@subset), @names);
+        need-cols(@cols, @names, 'fill-nulls');
+
+        my Str $mode = fill-mode(:$value, :$strategy);
+        my Bool $win = needs-seq($mode);
+        my Str $seq = $win ?? private-name(@names, '__duckula_seq') !! '';
+
+        my @items = fill-items(@cols, $mode, :$value, :$seq);
+
+        # `* EXCLUDE (cols)` 把那几列剔掉、再由 items 用新表达式补回来。
+        # 子集等于全部列时 EXCLUDE 会把 `*` 清空，只剩 items —— 合法，但这里
+        # 仍照写，为的是让两条路径（有锚 / 无锚）共用同一段投影。
+        my Str $proj = 'SELECT * EXCLUDE (' ~ quoted-list(@cols) ~ '), '
+                     ~ @items.join(', ');
+
+        my Str $src = $win
+            ?? '(SELECT *, row_number() OVER () AS ' ~ quote-ident($seq)
+             ~ " FROM ({$!relation-sql}) AS __duckula_fill_src) AS __duckula_fill_w"
+            !! "({$!relation-sql}) AS __duckula_fill";
+
+        my Str $sql = $proj ~ ' FROM ' ~ $src;
+
+        # 带 ORDER BY 的窗口可能改变输出行序（§8.9 记过），所以外面再按行号
+        # 排回去，顺手把辅助列剔掉。
+        if $win {
+            $sql = 'SELECT * EXCLUDE (' ~ quote-ident($seq) ~ ') FROM (' ~ $sql
+                 ~ ') AS __duckula_fill_out ORDER BY ' ~ quote-ident($seq);
+        }
+
+        Duckula::Frame.new(:$!session, relation-sql => $sql);
+    }
+
+    #| 改列类型（pandas 的 `astype` / Polars 的 `cast`）。
+    #|
+    #|   $df.cast(%( id => 'VARCHAR', amount => 'DECIMAL(18,4)' ));
+    #|   $df.cast('id' => 'BIGINT');
+    #|
+    #| 没提到的列原样保留。类型名过白名单（见 `Duckula::Clean::check-type-name`）：
+    #| `CAST(x AS ...)` 里的类型不能参数绑定，只能拼文本，所以必须校验。
+    #| 表达式级的转换用 `col('x').cast('BIGINT')`。
+    multi method cast(*@maps --> Duckula::Frame) {
+        my @names = self.names;
+        my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
+        my @pairs = as-pairs($map, 'cast');
+
+        die Duckula::X::Frame.new(reason => 'cast needs at least one column')
+            unless @pairs.elems;
+
+        my %type-of;
+        for @pairs -> $p {
+            my Str $c = $p.key.Str;
+            need-cols(($c,), @names, 'cast');
+            %type-of{$c} = check-type-name($p.value.Str);
+        }
+
+        my @items = @names.map(-> $c {
+            %type-of{$c}:exists
+                ?? 'CAST(' ~ quote-ident($c) ~ ' AS ' ~ %type-of{$c} ~ ') AS '
+                 ~ quote-ident($c)
+                !! quote-ident($c) ~ ' AS ' ~ quote-ident($c);
+        });
+
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => 'SELECT ' ~ @items.join(', ')
+                          ~ " FROM ({$!relation-sql}) AS __duckula_cast",
         );
     }
 

@@ -134,6 +134,20 @@ say $raw.filter(col('amount') > 100).rows;               # 之后的算子照常
 say $s.describe-arrow('out.arrow').gist;                 # format/batches/rows/fields
 #     # 每个字段的 name:format 摘要也能单看：
 say $s.describe-arrow('out.arrow')<fields>>>.gist.join(' | ');
+
+# 16. 清洗与重塑：拼接 / 去重 / 频次 / 改名 / 删列 / 空值 / 类型
+my $all  = $df.concat($other);                # 按名字对齐，缺的列补 NULL
+my $same = $df.concat($other, :strict);       # 列名必须完全一致（Polars 的 vertical）
+
+say $df.unique('city').rows;                  # 去重，保持行序
+say $df.unique('city', :keep<last>).rows;     # first（默认）/ last / none / any
+say $df.value-counts('city').gist;            # city | count；:normalize 再加 proportion
+
+say $df.rename('amount' => '金额').names;     # 未改名的列原样保留
+say $df.drop(<tmp raw>).names;
+say $df.drop-nulls('amount').rows;            # :how<all> 只丢整行全空的
+say $df.fill-nulls('amount', :strategy<ffill>);   # 或 :value(0) / mean / median / bfill
+say $df.cast(amount => 'DECIMAL(18,4)').gist;     # 表达式级：col('amount').cast('BIGINT')
 ```
 
 Arrow IPC 的字节由 Duckula 自己编码（一个最小 FlatBuffers 构造器 + Arrow 的
@@ -185,6 +199,16 @@ decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 Diction
 
 ## 状态
 
+- **v0.16.0**：阶段 11 第一批 —— 清洗与重塑。八个动词在 `Frame` 与 `LazyFrame`
+  上各一套、语义一致：`concat`（`UNION ALL BY NAME`，按名字对齐，`:strict` 要求
+  列名完全一致）、`unique`（`first` / `last` / `none` / `any`，前三种**保持行序**）、
+  `value-counts`（`:normalize` 加占比列）、`rename`、`drop`、`drop-nulls`（`:how<any|all>`）、
+  `fill-nulls`（`:value` 或 `ffill` / `bfill` / `mean` / `median`）、`cast`（列级
+  `$df.cast(id => 'VARCHAR')`，表达式级 `col('id').cast('BIGINT')`）。
+  SQL 片段集中在新的 `Duckula::Clean`（纯函数），eager 与 lazy 各自套壳；能表达成
+  投影/过滤的进计划树（`drop-nulls` 会与相邻 filter 合并成一个 `WHERE`），
+  需要集合运算或行序锚的退化成 `Source`。类型名过白名单 —— `CAST(x AS ?)` 不成立，
+  类型只能拼文本。共 730 项回归测试。
 - **v0.15.0**：嵌套类型读入 + 字节可复现。`read-arrow` 现在能读 `Struct` /
   `Map` / `List<Struct>` / 结构套结构：`Map` 在 Arrow 里就是
   `List<Struct<key, value>>`，entries 直接复用 Struct 的解码分支，因此没有新增

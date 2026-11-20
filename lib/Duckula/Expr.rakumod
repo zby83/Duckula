@@ -1,5 +1,6 @@
 use v6.d;
 use Duckula::SQL;
+use Duckula::Clean;
 use Duckula::X::Frame;
 
 #| 聚合函数名 → 自动命名用的后缀。
@@ -132,6 +133,22 @@ class Duckula::Expr {
 
     method length(--> Duckula::Expr) {
         Duckula::Expr.new(sql => "length({$!sql})", columns => $!columns);
+    }
+
+    #| 类型转换（pandas 的 `astype` / Polars 的 `cast`）：
+    #|
+    #|   col('id').cast('VARCHAR')
+    #|   col('amount').cast('DECIMAL(18,4)')
+    #|
+    #| 类型名过白名单（`Duckula::Clean::check-type-name`）：`CAST(x AS ?)` 不成立，
+    #| 类型只能拼进文本，所以它和列名一样必须由我们保证合法 —— 带分号、引号、
+    #| 注释符的一律拒绝，免得 CAST 之后的文本变成另一条语句。
+    method cast(Str:D $type --> Duckula::Expr) {
+        Duckula::Expr.new(
+            sql     => "CAST({$!sql} AS {check-type-name($type)})",
+            columns => $!columns,
+            label   => $!label,
+        );
     }
 
     # ============================================================

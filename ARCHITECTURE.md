@@ -1062,6 +1062,125 @@ Raku 的任意精度 `Int` 拼出十进制文本（4 个 u32 → 128 位有符�
 
 ---
 
+### 8.16 清洗与重塑（v0.16.0）
+
+> 现状：阶段 11 的第一批。`concat` / `unique` / `value-counts` / `rename` /
+> `drop` / `drop-nulls` / `fill-nulls` / `cast`，外加表达式级的 `col('x').cast(...)`。
+> eager 与 lazy 两侧语义一致，回归 `t/18-clean.rakutest`（81 项）。
+
+#### 为什么先做这批
+
+阶段 0–10 把 Arrow 的读写和嵌套类型都闭合了，但那张 API 表仍然缺「日常动词」。
+最要命的是**没有行拼接**：读十个 CSV 再合并，只能手写
+`duckula.sql("select * from a union all by name select * from b")` —— 而这恰好是
+`pd.concat` / `pl.concat` 的日常用法。Arrow 再完整也不能把这件事变简单。
+
+判断标准就一条：**这批动作用户每天都在写，而每个都只要一行 SQL**。相比之下
+`FixedSizeList` / `Union` 的读入属于「真实数据里几乎不出现」，收益完全不对等。
+
+#### 一处语义，两个壳
+
+所有 SQL 片段都放在 `Duckula::Clean`（纯函数，不依赖 Frame 类型），eager 与 lazy
+各自把它塞进自己的壳里。这么分的理由和 `Duckula::Join` 一样：语义写两遍就一定会
+漂 —— 第一版 `drop-nulls(:how<all>)` 就是这么差点在两条路径上"一致地错"。
+
+lazy 侧并不是全部进计划树的，分界是**计划树能不能表达**：
+
+| 算子 | eager | lazy | 分界原因 |
+|---|---|---|---|
+| `rename` / `drop` / `cast` | `SELECT <items>` | `Plan::Project` | 就是一个投影 |
+| `drop-nulls` | `WHERE <pred>` | `Plan::Filter` | 就是一个过滤，能和相邻 filter 合并成一个 `WHERE` |
+| `fill-nulls`（值 / mean / median） | 投影 | `Plan::Project` | 同上 |
+| `fill-nulls`（ffill / bfill） | 三层嵌套 | `Plan::Project`（anchored） | 需要行序锚，渲染器已有这套 |
+| `concat` | `UNION ALL BY NAME` | `Plan::Source` | `Plan::Query` 只描述单个 SELECT，表达不了集合运算 |
+| `unique` / `value-counts` | 三层嵌套 / 分组 | `Plan::Source` | 同上（`DISTINCT ON`、窗口计数都没有对应的子句） |
+
+"退化成 `Source`"不是放弃优化：`Source` 的参数照原顺序带上去，`collect` 时仍然
+走绑定参数，只是计划树从这一点往下不再合并。
+
+#### 行序：唯一真正需要动脑的地方
+
+SQL 结果集没有行序，但四个语义都建立在"顺序"上：
+
+- `unique(:keep<first>)`：留每组的第一行 —— 哪一行是第一行？
+- `unique(:keep<last>)`：同理；
+- `unique(:keep<none>)`：只留不重复的行，但仍然要保持原顺序；
+- `fill-nulls(:strategy<ffill|bfill>)`：上一个/下一个非空值是哪个？
+
+解法统一：内层 `row_number() OVER ()` 钉一个扫描序，按它做窗口计算，最后
+`ORDER BY` 排回去再 `EXCLUDE` 掉辅助列。所以 Duckula 的 `unique` **保证保序**，
+比 Polars 的 `unique` 更可预期（后者不保证），也更容易写成断言。
+
+`unique(:keep<any>)` 是唯一的例外：`DISTINCT ON` 最省，但输出顺序由执行计划决定。
+要顺序就选 `first` / `last`。
+
+#### `UNION ALL BY NAME`
+
+按位置的 `UNION ALL` 是个陷阱：两张表列序不同就会把「城市」拼进「金额」。
+`BY NAME` 按名字对齐、缺的列补 NULL、列序取第一个分支再追加后续新列，正是 pandas
+`concat` 的默认行为，也等于 Polars 的 `how="diagonal"`。
+
+`:strict` 对应 Polars 的 `how="vertical"`：拼接前逐帧比对列集合，报错时说清
+「少了什么、多了什么」。默认宽松是刻意的 —— pandas 用户的第一反应就是直接拼。
+
+跨会话拼接直接拒绝：`Frame` 握着 `$.session`，而拼出来的 SQL 会在错误的连接上
+执行，结果要么报错要么含糊。
+
+#### 一次写反的谓词
+
+`drop-nulls(:how<all>)` 的谓词第一版写成：
+
+```
+NOT (a IS NOT NULL AND b IS NOT NULL)      # 错：这是"至少一个为空"
+```
+
+于是它只留下了含空值的行 —— 与语义正好相反。正确写法是"全空的否定"：
+
+```
+NOT (a IS NULL AND b IS NULL)              # 对：至少一个非空
+```
+
+用「被丢掉的形状」来写谓词，比用德摩根展开成 `a IS NOT NULL OR b IS NOT NULL`
+更不容易读反。测试里把行号 `[1,2,3,4,5]` 钉死，就是为了这种反向量身定做。
+
+#### `fill-nulls` 的类型粒度
+
+`coalesce("col", <literal>)` 要求字面量能隐式转成列类型。所以：
+
+- `fill-nulls(:value(0))` 套在整帧上时，所有列必须彼此相容 —— 遇到 VARCHAR 列
+  DuckDB 会直接拒绝（`Cannot mix values of type VARCHAR and INTEGER_LITERAL`）；
+  混合类型请指定列子集。
+- 而 `Frame` 是惰性的，这个错误在**物化**（`gist` / `rows` / `collect`）时才出现，
+  不在调用时。文档里写清了这一点，否则用户会以为调用成功了。
+
+不替用户加 `CAST` 是故意的：自动转成列类型意味着 `'abc'` 填 INT 列会变成 NULL，
+静默丢数据比报错糟得多。
+
+#### `cast` 的类型名为什么要白名单
+
+`CAST(x AS ?)` 是语法错误 —— 类型名没法参数绑定，只能拼文本。于是它和列名一样
+属于「必须由我们自己保证合法」的一类，走形态白名单（`Duckula::Clean::check-type-name`）：
+
+```
+BIGINT  DECIMAL(18,4)  VARCHAR[]  STRUCT(a INTEGER)  DOUBLE PRECISION
+```
+
+带引号、分号、注释符的一律拒绝。表达式的类型转换走 `col('x').cast('BIGINT')`，
+列级的走 `$df.cast(id => 'VARCHAR')` —— 前者能塞进 `with-column` / `select`，
+后者一次改一批。
+
+#### 两个 Raku 坑
+
+1. **`my List $x = ...` 会 itemize**。之后 `for $x -> $i` **只迭代一次**，把整个
+   List 当成一个元素交出来，而 `$x.elems` 照样返回真实长度 —— 所以很难发现。
+   第一版就因此把三个列名当成一个叫 `id g v` 的列名报错。现在 `Duckula::Clean`
+   的参数一律用 `@`-sigil，调用侧也一律 `my @names = ...`。
+
+2. **`[[3, 'b']]` 会摊平成 `[3, 'b']`**。数组构造符对单个数组参数会展开，所以
+   "一行"的期望值必须写成 `[[3, 'b'],]`（带尾逗号）。`t/18` 里踩了两次。
+
+---
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /
@@ -1323,12 +1442,14 @@ duckdb_extract_statements          拆成 N 条
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | ✅ v0.13.0 完成（§9.5.6）：解析器判定 + 写动词扫描两层；DB::DuckDB 1.2.0 提供 `DB::DuckDB::Parser` |
 | 9 | Arrow 读入：解 FlatBuffers + 列解码 + 临时表 | ✅ v0.14.0 完成（§8.15）：`read-arrow` / `describe-arrow`，file / stream 双格式，标量 / 字典 / `List<标量>` 全通 |
 | 10 | 嵌套类型与字节可复现 | ✅ v0.15.0 完成：`Struct` / `Map` / `List<Struct>` 读入（§8.15）；写出侧 null 槽归一，同一份数据必写出同一串字节（§8.13） |
+| 11 | 清洗与重塑：拼接 / 去重 / 频次 / 改名 / 删列 / 空值 / 类型转换 | ✅ 第一批 v0.16.0 完成（§8.16）：`concat` `unique` `value-counts` `rename` `drop` `drop-nulls` `fill-nulls` `cast`；第二批待做：`pivot` / `unpivot` / `explode` / `sample` / `describe` |
 
-> v0.15.0 已完成阶段 0–10，Arrow 的读写与嵌套类型都闭合了
-> （写 §8.13 / 内存字节 §8.12 / 读 §8.15）。
-> 剩下的都是收益递减项：`ArrowArrayStream`（只为同进程零拷贝消费者存在，
-> 字节流已覆盖它唯一的实际用途）、`FixedSizeList` / `Union` / `RunEndEncoded` 的读入，
-> 以及把 `Session.read-arrow` 的解码结果缓存下来（现在每次导入都要重解一遍）。
+> v0.16.0 完成了阶段 0–11 的第一批，Arrow 读写闭环 + 日常清洗动词齐了。
+> 剩下的按「收益递减」排列：`pivot` / `unpivot` / `explode` / `sample` / `describe`
+> （阶段 11 第二批，每个都对应 DuckDB 的原生语法），然后是 `ArrowArrayStream`
+> （只为同进程零拷贝消费者存在，字节流已覆盖它唯一的实际用途）、
+> `FixedSizeList` / `Union` / `RunEndEncoded` 的读入，以及把
+> `Session.read-arrow` 的解码结果缓存下来（现在每次导入都要重解一遍）。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 

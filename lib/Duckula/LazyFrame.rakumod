@@ -1,6 +1,7 @@
 use v6.d;
 use Duckula::SQL;
 use Duckula::Guard;
+use Duckula::Clean;
 use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
@@ -360,6 +361,170 @@ class Duckula::LazyFrame {
             ~ " OFFSET (SELECT $skip FROM ($sql) AS __duckula_count)",
             |@twice,
         ));
+    }
+
+    # ---------------------------------------------------------------- 清洗与重塑
+    #
+    # 和 eager 路径同一批语义，只是落点不同：
+    #   - `rename` / `drop` / `cast` / `fill-nulls`（定值、mean、median）能表达成
+    #     投影，`drop-nulls` 能表达成过滤 —— 全部进计划树，后续的 filter 还能
+    #     和它们合并成一层；
+    #   - `concat`（集合运算）、`unique` / `value-counts` / `fill-nulls`
+    #     （ffill / bfill，要行序锚）需要三层嵌套或集合运算，`Plan::Query`
+    #     表达不了，所以在这里渲染成 SQL、包成 `Source` 节点往下走。参数顺序
+    #     照样保留（子查询 SQL 总在外层子句之前）。
+
+    #| 纵向拼接（同 `Frame.concat`，右侧可以混用 Frame 与 LazyFrame）。
+    multi method concat(*@others, Bool :$strict = False --> Duckula::LazyFrame) {
+        my @flat = flatten-args(@others);
+        die Duckula::X::Frame.new(
+            reason => 'concat needs at least one other frame'
+        ) unless @flat.elems;
+
+        my ($sql, $params) = self!compiled;
+
+        my @sqls;
+        @sqls.push: $sql;
+
+        my @params;
+        @params.append: $params.List;
+
+        # 每帧的列名各占一个元素（List 套 List），供 :strict 逐帧比对。
+        my @names;
+        @names.push: self.names;
+
+        for @flat -> $o {
+            die Duckula::X::Frame.new(
+                reason => 'concat: every frame must belong to the same session'
+            ) unless $o.can('session') && $o.session === $!session;
+
+            if $o.can('plan') {
+                my ($s, $p) = compile-plan($o.plan);
+                @sqls.push: $s;
+                @params.append: $p.List;
+            } elsif $o.can('relation-sql') {
+                @sqls.push: $o.relation-sql;
+            } else {
+                die Duckula::X::Frame.new(
+                    reason => 'concat expects Frames or LazyFrames, got ' ~ $o.^name
+                );
+            }
+
+            @names.push: $o.names;
+        }
+
+        check-same-columns(@names, 'concat(:strict)') if $strict;
+
+        self!derive(plan-source(concat-sql(@sqls.List), |@params));
+    }
+
+    #| 去重（语义见 `Frame.unique`）。
+    multi method unique(*@subset, Str :$keep = 'first' --> Duckula::LazyFrame) {
+        my @names = self.names;
+        my @cols = cols-or-all(flatten-args(@subset), @names);
+        need-cols(@cols, @names, 'unique');
+
+        my ($sql, $params) = self!compiled;
+        self!derive(plan-source(
+            unique-sql($sql, @cols, $keep, @names), |$params.List
+        ));
+    }
+
+    #| 单列频次表（语义见 `Frame.value-counts`）。
+    method value-counts(
+        Str:D $column,
+        Bool :$sort = True,
+        Bool :$normalize = False,
+        Bool :$keep-nulls = False,
+        --> Duckula::LazyFrame
+    ) {
+        my ($sql, $params) = self!compiled;
+        self!derive(plan-source(
+            value-counts-sql($sql, $column, self.names,
+                             :$sort, :$normalize, :$keep-nulls),
+            |$params.List,
+        ));
+    }
+
+    #| 改列名（语义见 `Frame.rename`）。进计划树，所以后面接 filter 能合并。
+    multi method rename(*@maps, Bool :$strict = True --> Duckula::LazyFrame) {
+        my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
+        self!derive(plan-project(
+            $!plan,
+            items => rename-items(self.names, $map, :$strict),
+        ));
+    }
+
+    #| 删列（语义见 `Frame.drop`）。
+    multi method drop(*@cols --> Duckula::LazyFrame) {
+        self!derive(plan-project(
+            $!plan,
+            items => drop-items(self.names, flatten-args(@cols)),
+        ));
+    }
+
+    #| 删掉含空值的行（语义见 `Frame.drop-nulls`）。这就是一个过滤，能合并。
+    multi method drop-nulls(*@subset, Str :$how = 'any' --> Duckula::LazyFrame) {
+        my @names = self.names;
+        my @cols = cols-or-all(flatten-args(@subset), @names);
+        need-cols(@cols, @names, 'drop-nulls');
+
+        self!derive(plan-filter($!plan, null-predicate(@cols, $how)));
+    }
+
+    #| 填空值（语义见 `Frame.fill-nulls`）。
+    multi method fill-nulls(*@subset, :$value, Str :$strategy --> Duckula::LazyFrame) {
+        my @names = self.names;
+        my @cols = cols-or-all(flatten-args(@subset), @names);
+        need-cols(@cols, @names, 'fill-nulls');
+
+        my Str $mode = fill-mode(:$value, :$strategy);
+        my Bool $win = needs-seq($mode);
+        my Str $seq = $win ?? private-name(@names, '__duckula_seq') !! '';
+
+        my @items = fill-items(@cols, $mode, :$value, :$seq);
+
+        if $win {
+            # 带行序锚的投影：渲染器知道怎么钉行号、算完再排回去（§8.9）。
+            return self!derive(plan-project(
+                $!plan,
+                items    => @items.List,
+                anchored => True,
+                exclude  => quoted-list(@cols),
+                anchor   => $seq,
+            ));
+        }
+
+        self!derive(plan-project(
+            $!plan,
+            items => ('* EXCLUDE (' ~ quoted-list(@cols) ~ ')', |@items).List,
+        ));
+    }
+
+    #| 改列类型（语义见 `Frame.cast`）。
+    multi method cast(*@maps --> Duckula::LazyFrame) {
+        my @names = self.names;
+        my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
+        my @pairs = as-pairs($map, 'cast');
+
+        die Duckula::X::Frame.new(reason => 'cast needs at least one column')
+            unless @pairs.elems;
+
+        my %type-of;
+        for @pairs -> $p {
+            my Str $c = $p.key.Str;
+            need-cols(($c,), @names, 'cast');
+            %type-of{$c} = check-type-name($p.value.Str);
+        }
+
+        my @items = @names.map(-> $c {
+            %type-of{$c}:exists
+                ?? 'CAST(' ~ quote-ident($c) ~ ' AS ' ~ %type-of{$c} ~ ') AS '
+                 ~ quote-ident($c)
+                !! quote-ident($c) ~ ' AS ' ~ quote-ident($c);
+        });
+
+        self!derive(plan-project($!plan, items => @items.List));
     }
 
     #| 连接。右侧可以是 `LazyFrame`，也可以是 `Frame`（自动包成 Source 节点）。

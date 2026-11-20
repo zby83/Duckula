@@ -17,9 +17,11 @@ use Duckula::Session;
 #|   $frame.filter(...)                pandas / Polars 风格 API
 #|   $frame.group-by(...).agg(...)     分组聚合（v0.6.0）
 #|   $frame.join($other, on => ...)    连接（v0.7.0）
+#|   $frame.concat($other)             纵向拼接（v0.16.0，另有 unique / rename /
+#|                                     drop / drop-nulls / fill-nulls / cast）
 unit module Duckula;
 
-our $VERSION = '0.15.0';
+our $VERSION = '0.16.0';
 
 my Duckula::Session $default;
 
