@@ -7,6 +7,7 @@ use Duckula::Join;
 use Duckula::Series;
 use Duckula::LazyFrame;
 use Duckula::Plan;
+use Duckula::Arrow;
 use Duckula::X::Frame;
 
 #| DuckDB 里「Raku 没有原生对应类型、被驱动解码成十进制字符串」的类型。
@@ -226,6 +227,19 @@ class Duckula::Frame {
             session => $!session,
             plan    => plan-source($!relation-sql),
         );
+    }
+
+    #| 导出 Arrow：schema + 逐块 array，交给 pyarrow / Polars 之类的消费者。
+    #|
+    #|     my $t = $df.arrow;
+    #|     say $t.schema.gist;
+    #|     $t.chunks: -> $chunk { ... };
+    #|     $t.free;
+    #|
+    #| 返回的对象持有自己的 Result（Arrow 的 schema 引用着它），所以这个
+    #| Frame 之后再被复用也无所谓 —— 代价是多执行一次 SELECT。
+    method arrow(--> Duckula::Arrow) {
+        Duckula::Arrow.from-frame(self);
     }
 
     #| 在当前 Frame 上执行一段 SQL，`self` 指代它自己。

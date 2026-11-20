@@ -80,11 +80,23 @@ my $lf = $d.scan-csv('orders.csv')                 # 一个字节都不读
 
 say $lf.explain;        # 计划树 + 生成的 SQL（比 eager 的十层子查询干净得多）
 my $out = $lf.collect;  # 这时才真正扫文件
+
+# 11. 导出 Arrow：交给 pyarrow / Polars，或任何读 C data interface 的库
+my $arrow = $df.arrow;
+say $arrow.schema.gist;            # id: l  city: u  amount: d:18,2  这种
+say $arrow.format-of('amount');    # 单看一列的类型
+
+$arrow.chunks(-> $chunk {
+    say $chunk.length;             # 2048 行一块，最后一块可能更短
+    say $chunk.column(0).ints;     # 按 schema 的类型选 .ints / .int32s / .strs ...
+});
+$arrow.free;
 ```
 
 `Frame` 与 `LazyFrame` 语义完全一致（同一套列名白名单、表达式、聚合、join 规则），
 区别只在「什么时候拼 SQL」：`Frame` 每一步立刻套一层 `SELECT`，`LazyFrame` 攒计划树、
-`collect` 时融合成一条扁平 SQL。写入见路线图。
+`collect` 时融合成一条扁平 SQL。`LazyFrame.arrow` 会先 `collect`——Arrow 的 chunk
+就是执行结果本身，没法推迟。写入见路线图。
 
 ## 设计原则
 
@@ -98,6 +110,11 @@ my $out = $lf.collect;  # 这时才真正扫文件
 
 ## 状态
 
+- **v0.10.0**：阶段 6 的第一半 —— Arrow 出口。`Frame.arrow` / `LazyFrame.arrow`
+  返回 `Duckula::Arrow`：`.schema` 是整表类型描述（含嵌套结构），`.chunks` 逐块给
+  2048 行的 Arrow array，`.fields` / `.format-of` 查类型，`free` 幂等。依赖
+  `DB::DuckDB:ver<1.1.0+>`（该版补齐了 Arrow 的 schema 一半与反向导入）。
+  共 431 项回归测试。
 - **v0.9.0**：阶段 4 —— `LazyFrame` + 计划树 + `collect`。7 种计划节点
   （source / project / filter / aggregate / join / sort / limit），渲染器把树累积成
   一个 `Query`：相邻 filter 合并成一个 `WHERE`、filter 与 group-by 待在同一层，

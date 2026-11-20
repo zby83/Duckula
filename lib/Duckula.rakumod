@@ -19,7 +19,7 @@ use Duckula::Session;
 #|   $frame.join($other, on => ...)    连接（v0.7.0）
 unit module Duckula;
 
-our $VERSION = '0.9.0';
+our $VERSION = '0.10.0';
 
 my Duckula::Session $default;
 

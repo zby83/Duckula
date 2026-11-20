@@ -1,0 +1,134 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::Arrow;
+
+# Arrow 出口：schema + 逐块 array。两半都来自 DB::DuckDB::Arrow（1.1.0），
+# 这里验的是 Duckula 这一层 —— 生命周期、命名、与算子链的配合。
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+
+my $d = duckula;
+
+# 显式写死类型，免得 `values` 把整数推断成 INT32 之后和 .ints 对不上。
+my $base = $d.sql(q{select * from (values
+    (1::BIGINT, 'a', 10::BIGINT),
+    (2::BIGINT, 'a', 20::BIGINT),
+    (3::BIGINT, 'b', 30::BIGINT)
+) as t(id, g, v)});
+
+plan 30;
+
+my $t = $base.arrow;
+is $t.WHAT.^name, 'Duckula::Arrow', 'arrow() returns a Duckula::Arrow';
+is-deeply $t.names.List, ('id', 'g', 'v'), 'names follow the relation';
+is $t.schema.n-children, 3, 'schema has one child per column';
+is-deeply $t.fields.map(*<name>).List, ('id', 'g', 'v'), 'fields name every column';
+is-deeply $t.fields.map(*<format>).List, ('l', 'u', 'l'),
+    'BIGINT is `l`, VARCHAR is `u`';
+
+is $t.format-of('id'), 'l', 'format-of looks a column up by name';
+is $t.format-of('g'), 'u', 'and works for any column';
+ok dies({ $t.format-of('nope') }), 'format-of rejects an unknown column';
+
+# --- 逐块读 ---
+my $rows = 0;
+my $chunks = 0;
+$t.chunks(-> $chunk {
+    $chunks++;
+    $rows += $chunk.length;
+});
+is $chunks, 1, 'three rows fit in one chunk';
+is $rows, 3, 'every row is reachable';
+
+my @ids;
+$t.chunks(-> $chunk, $i {
+    @ids.append: $chunk.column(0).ints.List;
+});
+is-deeply @ids.List, (1, 2, 3), 'chunk values come through the arrow buffers';
+
+# 回调只收 chunk 时不该崩（arity 1 与 2 都要支持）。
+{
+    my $seen = 0;
+    $t.chunks(-> $chunk { $seen++ });
+    is $seen, 1, 'a one-argument block works too';
+}
+
+# --- 生命周期 ---
+$t.free;
+$t.free;
+pass 'free is idempotent';
+ok dies({ $t.chunks(-> $chunk { }) }), 'chunks after free() reports it';
+like $t.gist, /'freed'/, 'gist marks a freed view';
+
+# 释放 Arrow 视图不该影响会话：它持的是自己的 Result。
+is $base.elems, 3, 'the Frame that produced it still works';
+
+# --- 与算子链配合 ---
+{
+    my $grouped = $base.filter(col('v') > 10)
+                       .group-by('g')
+                       .agg(col('v').sum.alias('total'))
+                       .sort-values('g');
+    my $gt = $grouped.arrow;
+    is-deeply $gt.fields.map(*<name>).List, ('g', 'total'),
+        'a grouped frame exports its own schema';
+    my @got;
+    $gt.chunks(-> $c { @got.append: $c.column(0).strs.List });
+    is-deeply @got.List, ('a', 'b'), 'and its rows';
+    $gt.free;
+}
+
+# --- 空结果 ---
+{
+    my $empty = $base.filter(col('v') > 9999);
+    my $et = $empty.arrow;
+    is $et.schema.n-children, 3, 'an empty result still has a schema';
+    is-deeply $et.fields.map(*<format>).List, ('l', 'u', 'l'),
+        'with the original column types';
+    my $n = 0;
+    $et.chunks(-> $c { $n++ });
+    is $n, 0, 'and no chunks to walk';
+    $et.free;
+}
+
+# --- LazyFrame ---
+{
+    my $lt = $base.lazy.filter(col('v') > 10).arrow;
+    is $lt.WHAT.^name, 'Duckula::Arrow',
+        'LazyFrame.arrow collects first';
+    is-deeply $lt.fields.map(*<name>).List, ('id', 'g', 'v'),
+        'and describes the projected relation';
+    my $r = 0;
+    $lt.chunks(-> $c { $r += $c.length });
+    is $r, 2, 'rows follow the filter';
+    $lt.free;
+}
+
+# --- 多块：确保 chunk 序号与 schema 全程一致 ---
+{
+    my $many = $d.sql('select i::BIGINT as i from range(5000) t(i)');
+    my $mt = $many.arrow;
+    my @sizes;
+    my @indices;
+    $mt.chunks(-> $c, $i {
+        @sizes.push: $c.length;
+        @indices.push: $i;
+        is $c.columns, $mt.schema.n-children,
+            "chunk $i matches the schema width";
+    });
+    is @sizes.sum, 5000, 'all rows across chunks';
+    is-deeply @indices.List, (0, 1, 2), 'chunk indices are 0-based and in order';
+    $mt.free;
+}
+
+# --- 临时视图不泄漏 ---
+is $d.sql('select 1 as x').rows[0][0], 1, 'session still usable at the end';
+
+$d.close;
+done-testing;

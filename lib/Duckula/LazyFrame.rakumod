@@ -67,6 +67,14 @@ class Duckula::LazyFrame {
             !! $!session.sql($sql);
     }
 
+    #| `collect` 之后导出 Arrow（schema + 逐块 array）。
+    #|
+    #| 惰性路径没法把 Arrow 也推迟 —— Arrow 的 chunk 就是执行结果本身 ——
+    #| 所以这里是计划树的终点，语义等同 `self.collect.arrow`。
+    method arrow() {
+        self.collect.arrow;
+    }
+
     #| 计划树 + 生成的 SQL，一次看全。
     #|
     #| 有它就是计划树相对 eager 路径最直接的收益：出问题时不用再从

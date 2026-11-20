@@ -690,6 +690,71 @@ $lf.collect;        # 这时才绑
 
 ---
 
+### 8.12 Arrow 出口（v0.10.0）
+
+`Frame.arrow` 返回 `Duckula::Arrow`，把一条关系同时导成**类型**和**数据**：
+
+```raku
+my $arrow = $df.filter(col('amount') > 100).arrow;
+say $arrow.schema.gist;          # struct { id: l  city: u  amount: d:18,2 }
+say $arrow.format-of('amount');  # d:18,2
+$arrow.chunks(-> $chunk, $i { ... });
+$arrow.free;
+```
+
+#### 为什么必须成对
+
+Arrow 的 C data interface 有两半：`ArrowArray` 是 buffer（数据），`ArrowSchema`
+是类型。只给 array 等于给一堆没人能命名的字节 —— `pyarrow.RecordBatch._import_from_c`
+要求两个地址同时给。`DB::DuckDB` 在 1.0.x 只有 array 那一半，所以 Duckula 这一层
+之前根本没法导出成"能被别人读懂的东西"。
+
+#### 由 Duckula 持有 result
+
+Arrow 的 schema 引用着构建它时的那份 result（format 字符串与 children 数组都指向
+result 的 arrow options / logical types）。所以 `Duckula::Arrow` 自己 query 一份
+result 并**持有**它，`free` 时一起放掉。
+
+不这么做的后果很具体：如果直接返回 `DB::DuckDB::Arrow::Schema` 而让临时 result
+被 GC，调用方拿到的是一个指向已释放内存的 schema —— 读 `.format` 可能还对，
+读 `.children` 就崩。
+
+代价是多执行一次 `SELECT`。比起"借用 Frame 内部那个 result、然后担心它什么时候
+被物化路径消耗掉"，多一次扫描更可预测。
+
+#### format 字符串与读取方法要对上
+
+`Column` 的读取方法按 Arrow 物理布局分，**不能乱用**：
+
+| Arrow format | 类型 | 正确的读法 |
+|---|---|---|
+| `l` | int64 | `.ints` |
+| `i` | int32 | `.int32s` |
+| `g` | double | `.nums` |
+| `u` | utf8 | `.strs` |
+| `b` | boolean | `.bools` |
+| `tdD` | date32 | `.int32s` |
+| `ts*` | timestamp | `.ints`（物理上是 int64） |
+| `d:*` | decimal128 | 无现成方法（16 字节定点，要自己拼） |
+| `+l` / `+s` / `+m` | list / struct / map | `.children` 递归 |
+
+拿 `.ints` 读 int32 列会**静默给出错位的数据**（两个 int32 被当成一个 int64），
+这是 §7.1 那类最难查的错。所以先用 `.format-of($col)` 看类型，再决定读法。
+
+DuckDB 对不带类型标注的字面量（`values (1,...)`）推断成 INT32，想稳定拿到 `l`
+就写 `1::BIGINT`。
+
+#### 阶段 6 的剩余部分
+
+已经打通的是"导出去"（schema + array）。还差两块，都不在 Duckula 这一层：
+
+- **Arrow C stream**：`duckdb_v2_arrow_result_to_arrow_c_stream` 在本机 dll 里有符号，
+  但公开头文件里查不到，签名只能猜；`duckdb_query_arrow` 那一套在 v1.4 起已废弃。
+- **跨进程交换**：`COPY … (FORMAT ARROW)` 需要 `arrow` 扩展（本机装不上），
+  所以文件级别的交换走 Parquet（`read-parquet` / `scan-parquet` 已可用）。
+
+---
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /
@@ -898,13 +963,14 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 | 3 | SQL 入口：`duckula.sql` / `Frame.sql`；占位符扫描器；临时视图管理；参数绑定 + 注入网关 | ✅ v0.3.0 完成 |
 | 4 | `LazyFrame` + 计划节点 + `collect`；结构融合；`LazyFrame.sql` | ✅ v0.9.0 完成（借鉴 `Planner`） |
 | 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 ｜ 全部完成：`group-by`+`agg` ✅ v0.6.0；`join` ✅ v0.7.0；`limit` / `slice` / `tail` / `window` ✅ v0.8.0 |
-| 6 | Arrow C stream 导出，与 Python 的 pandas / Polars 交换 | 复用 `Arrow` |
+| 6 | Arrow C stream 导出，与 Python 的 pandas / Polars 交换 | 🟡 半完成：schema + array 导出 ✅ v0.10.0（§8.12）；C stream 与文件级交换见 §8.12 末 |
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | 复用 `Appender` |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
 
-> v0.9.0 已完成阶段 0、1、2、3、4、5。剩下的三块都依赖外部能力：
-> 阶段 6（Arrow C stream）要先给 `DB::DuckDB` 补绑定；阶段 7（写入）要接
-> `Appender`；阶段 8（严格 SQL 安全校验）要绑 `duckdb_extract_statements`。
+> v0.10.0 已完成阶段 0、1、2、3、4、5，以及阶段 6 的导出那一半
+> （`DB::DuckDB` 1.1.0 补齐了 ArrowSchema 与反向导入，Duckula 在这之上做
+> `Frame.arrow`）。剩下的：阶段 6 的 C stream / 文件级交换、阶段 7（写入，接
+> `Appender`）、阶段 8（严格 SQL 安全校验，要绑 `duckdb_extract_statements`）。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 
