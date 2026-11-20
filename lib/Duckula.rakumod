@@ -19,9 +19,11 @@ use Duckula::Session;
 #|   $frame.join($other, on => ...)    连接（v0.7.0）
 #|   $frame.concat($other)             纵向拼接（v0.16.0，另有 unique / rename /
 #|                                     drop / drop-nulls / fill-nulls / cast）
+#|   $frame.pivot(...) / .unpivot(...) 长宽互转（v0.17.0，另有 explode / sample /
+#|                                     describe）
 unit module Duckula;
 
-our $VERSION = '0.16.0';
+our $VERSION = '0.17.0';
 
 my Duckula::Session $default;
 

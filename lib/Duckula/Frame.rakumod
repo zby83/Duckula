@@ -2,6 +2,7 @@ use v6.d;
 use Duckula::SQL;
 use Duckula::Guard;
 use Duckula::Clean;
+use Duckula::Reshape;
 use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
@@ -815,6 +816,123 @@ class Duckula::Frame {
             :$!session,
             relation-sql => 'SELECT ' ~ @items.join(', ')
                           ~ " FROM ({$!relation-sql}) AS __duckula_cast",
+        );
+    }
+
+    #| 展开列表列（pandas / Polars 的 `explode`）。
+    #|
+    #|   $df.explode('tags');
+    #|   $df.explode(<x y>);              # 多列按位置展开，长度不齐补 NULL
+    #|   $df.explode('tags', :!keep-empty);  # 空列表/NULL 不产生行（DuckDB 原生行为）
+    #|
+    #| 默认把空列表与 NULL 各替换成 `[NULL]` 再展开，保留一行 NULL —— 与
+    #| pandas / Polars 一致。展开列保持原名，之后还能继续 filter / select。
+    multi method explode(*@cols, Bool :$keep-empty = True --> Duckula::Frame) {
+        my @names = self.names;
+        my @items = explode-items(@names, flatten-args(@cols), :$keep-empty);
+
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => project-sql($!relation-sql, @items, '__duckula_ex'),
+        );
+    }
+
+    #| 宽表转长表（pandas 的 `melt` / Polars 的 `unpivot`）。
+    #|
+    #|   $df.unpivot(<q1 q2>, :index<id>);
+    #|   #   id | variable | value
+    #|   $df.unpivot('q1', :index<id>, :variable-name<quarter>, :value-name<amount>);
+    #|
+    #| `on` 是要展开的值列，`index` 是保持不动的锚列。新列名撞上已有列时
+    #| 自动加下划线（和辅助列同一套规则），不会静默覆盖。
+    multi method unpivot(*@on, :$index, Str :$variable-name = 'variable',
+                         Str :$value-name = 'value' --> Duckula::Frame) {
+        my @names = self.names;
+        my @idx = $index.defined ?? flatten-args(($index,)) !! ();
+        my @uncols = flatten-args(@on);
+        @uncols = @names.grep({ !@idx.Set{$_} }) unless @uncols.elems;
+        check-unpivot-columns(@uncols, @idx, @names);
+
+        my Str $var = private-name(@names, $variable-name);
+        my Str $val = private-name(@names, $value-name);
+
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => unpivot-sql($!relation-sql, @uncols, @idx, $var, $val),
+        );
+    }
+
+    #| 长表转宽表（pandas 的 `pivot_table` / Polars 的 `pivot`）。
+    #|
+    #|   $df.pivot(:on<quarter>, :index<id>, :values<amount>);
+    #|   #   id | q1  | q2
+    #|   $df.pivot(:on<quarter>, :index<id>, :values<amount>, :agg<count>);
+    #|
+    #| `on` 的取值决定输出列名，所以调用时要跑一次 `SELECT DISTINCT on`
+    #| 拿分组值（这是唯一一个建算子时就读数据的动词，eager/lazy 都如此）。
+    #| 聚合函数走白名单，见 `Duckula::Reshape::check-agg`。
+    #|
+    #| 为什么不用 DuckDB 原生 PIVOT：它被语句分类器判成 MULTI，过不了只读
+    #| 守卫；条件聚合达到同样效果，列名还可控（§8.17）。
+    method pivot(
+        Str:D :$on!,
+        :$index,
+        :$values,
+        Str :$agg = 'sum',
+        Bool :$keep-nulls = False,
+        --> Duckula::Frame
+    ) {
+        my @names = self.names;
+        my @idx = $index.defined ?? flatten-args(($index,)) !! ();
+        my @vls = $values.defined ?? flatten-args(($values,)) !! ();
+        need-cols(($on,), @names, 'pivot');
+        need-cols(@idx, @names, 'pivot');
+
+        my @vals = @vls.elems
+            ?? @vls
+            !! @names.grep({ $_ ne $on && !@idx.Set{$_} }).List;
+        need-cols(@vals, @names, 'pivot');
+        die Duckula::X::Frame.new(reason => 'pivot: nothing left to aggregate')
+            unless @vals.elems;
+
+        my Str $a = check-agg($agg);
+        my @keys = pivot-keys($!session.conn, $!relation-sql, $on,
+                              (), :$keep-nulls);
+
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => pivot-sql($!relation-sql, $on, @idx, @vals,
+                                      @keys, $a, :$keep-nulls),
+        );
+    }
+
+    #| 采样（pandas 的 `sample` / Polars 的 `sample`）。
+    #|
+    #|   $df.sample(:n(2));                    # 取 2 行（无放回）
+    #|   $df.sample(:frac(0.5));               # 每行 50% 概率
+    #|   $df.sample(:n(2), :seed(42));         # 可复现
+    #|
+    #| `n` 走 `RESERVOIR`、`frac` 走 `BERNOULLI`，两者只能给一个。种子走
+    #| `REPEATABLE`，同一输入同一种子必得同一批行。
+    method sample(Int :$n, :$frac, Int :$seed --> Duckula::Frame) {
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => sample-sql($!relation-sql, :$n, :$frac, :$seed),
+        );
+    }
+
+    #| 每列一行的数据概览（DuckDB 的 `SUMMARIZE`）。
+    #|
+    #| 输出固定 12 列：`column_name` / `column_type` / `min` / `max` /
+    #| `approx_unique` / `avg` / `std` / `q25` / `q50` / `q75` / `count` /
+    #| `null_percentage`。非数值列的统计量是 NULL（DuckDB 的行为）。
+    #|
+    #| 和 pandas `describe` 的差别：这里是「每列一行」，pandas 是「每个统计量
+    #| 一行」；这里还多出类型、近似唯一值数和空值率 —— 信息量更大。
+    method describe(--> Duckula::Frame) {
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => describe-sql($!relation-sql),
         );
     }
 

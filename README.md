@@ -148,7 +148,24 @@ say $df.drop(<tmp raw>).names;
 say $df.drop-nulls('amount').rows;            # :how<all> 只丢整行全空的
 say $df.fill-nulls('amount', :strategy<ffill>);   # 或 :value(0) / mean / median / bfill
 say $df.cast(amount => 'DECIMAL(18,4)').gist;     # 表达式级：col('amount').cast('BIGINT')
+
+# 17. 重塑与概览：展开 / 宽长互转 / 透视 / 采样 / 概览
+say $df.explode('tags').rows;                  # 列表列展开；空列表/NULL 各留一行 NULL
+say $df.explode(<x y>).rows;                   # 多列按位置展开，长度不齐补 NULL
+say $df.explode('tags', :!keep-empty).rows;    # 切回 DuckDB 原生：空列表不产行
+
+my $long = $wide.unpivot(<q1 q2>, :index<id>); # id | variable | value
+my $pvt  = $long.pivot(:on<variable>, :index<id>, :values<value>);
+say $pvt.gist;                                 # 分组值成为列名；:agg<count|max|...>
+say $pvt.sample(:n(2), :seed(42)).gist;        # 可复现抽样；:frac(0.5) 按比例
+say $df.describe.gist;                         # 每列一行：类型/分位数/空值率等 12 列
 ```
+
+`pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
+一个"立刻读数据"的动词，eager / lazy 都一样）；它不用 DuckDB 原生 `PIVOT` ——
+后者被语句分类器判成 MULTI，过不了只读守卫，因此改用条件聚合，列名由我们控制。
+`describe` 是「每列一行」，与 pandas 的「每个统计量一行」不同，但多了类型、
+近似唯一值数与空值率。
 
 Arrow IPC 的字节由 Duckula 自己编码（一个最小 FlatBuffers 构造器 + Arrow 的
 Message/Schema/File 布局），**不需要 DuckDB 的 `arrow` 扩展**。覆盖基本类型、
@@ -199,6 +216,13 @@ decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 Diction
 
 ## 状态
 
+- **v0.17.0**：阶段 11 第二批 —— 重塑与概览。五个动词在 `Frame` 与 `LazyFrame`
+  上各一套、语义一致：`explode`（列表列展开，默认保留空列表/NULL 为一行 NULL，
+  多列按位置 zip）、`unpivot`（宽转长，走 DuckDB 原生 UNPIVOT）、`pivot`（长转宽，
+  分组值成列名，聚合函数走白名单）、`sample`（`:n`/`:frac` + `:seed` 可复现）、
+  `describe`（SUMMARIZE，每列一行 12 列）。SQL 构件集中在 `Duckula::Reshape`。
+  `pivot` 不用 DuckDB 原生 PIVOT —— 它被语句分类器判成 MULTI 过不了只读守卫，
+  改用条件聚合，代价是建算子时要先 `SELECT DISTINCT` 拿分组值。共 782 项回归测试。
 - **v0.16.0**：阶段 11 第一批 —— 清洗与重塑。八个动词在 `Frame` 与 `LazyFrame`
   上各一套、语义一致：`concat`（`UNION ALL BY NAME`，按名字对齐，`:strict` 要求
   列名完全一致）、`unique`（`first` / `last` / `none` / `any`，前三种**保持行序**）、

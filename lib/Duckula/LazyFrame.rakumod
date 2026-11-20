@@ -2,6 +2,7 @@ use v6.d;
 use Duckula::SQL;
 use Duckula::Guard;
 use Duckula::Clean;
+use Duckula::Reshape;
 use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
@@ -525,6 +526,79 @@ class Duckula::LazyFrame {
         });
 
         self!derive(plan-project($!plan, items => @items.List));
+    }
+
+    #| 展开列表列（语义见 `Frame.explode`）。unnest 是合法投影，进计划树。
+    multi method explode(*@cols, Bool :$keep-empty = True --> Duckula::LazyFrame) {
+        my @names = self.names;
+        my @items = explode-items(@names, flatten-args(@cols), :$keep-empty);
+        self!derive(plan-project($!plan, items => @items.List));
+    }
+
+    #| 宽转长（语义见 `Frame.unpivot`）。UNPIVOT 是表函数，断成 Source 节点。
+    multi method unpivot(*@on, :$index, Str :$variable-name = 'variable',
+                         Str :$value-name = 'value' --> Duckula::LazyFrame) {
+        my @names = self.names;
+        my @idx = $index.defined ?? flatten-args(($index,)) !! ();
+        my @uncols = flatten-args(@on);
+        @uncols = @names.grep({ !@idx.Set{$_} }) unless @uncols.elems;
+        check-unpivot-columns(@uncols, @idx, @names);
+
+        my Str $var = private-name(@names, $variable-name);
+        my Str $val = private-name(@names, $value-name);
+
+        my ($sql, $params) = self!compiled;
+        self!derive(plan-source(
+            unpivot-sql($sql, @uncols, @idx, $var, $val), |$params.List
+        ));
+    }
+
+    #| 长转宽（语义见 `Frame.pivot`）。分组值要先查一遍数据，因此这里和 eager
+    #| 一样会在建算子时跑一次 DISTINCT；计划树本身退化成 Source 节点。
+    method pivot(
+        Str:D :$on!,
+        :$index,
+        :$values,
+        Str :$agg = 'sum',
+        Bool :$keep-nulls = False,
+        --> Duckula::LazyFrame
+    ) {
+        my @names = self.names;
+        my @idx = $index.defined ?? flatten-args(($index,)) !! ();
+        my @vls = $values.defined ?? flatten-args(($values,)) !! ();
+        need-cols(($on,), @names, 'pivot');
+        need-cols(@idx, @names, 'pivot');
+
+        my @vals = @vls.elems
+            ?? @vls
+            !! @names.grep({ $_ ne $on && !@idx.Set{$_} }).List;
+        need-cols(@vals, @names, 'pivot');
+        die Duckula::X::Frame.new(reason => 'pivot: nothing left to aggregate')
+            unless @vals.elems;
+
+        my Str $a = check-agg($agg);
+        my ($sql, $params) = self!compiled;
+        my @keys = pivot-keys($!session.conn, $sql, $on,
+                              $params.List, :$keep-nulls);
+
+        self!derive(plan-source(
+            pivot-sql($sql, $on, @idx, @vals, @keys, $a, :$keep-nulls),
+            |$params.List,
+        ));
+    }
+
+    #| 采样（语义见 `Frame.sample`）。USING SAMPLE 属于 FROM 子句，退成 Source。
+    method sample(Int :$n, :$frac, Int :$seed --> Duckula::LazyFrame) {
+        my ($sql, $params) = self!compiled;
+        self!derive(plan-source(
+            sample-sql($sql, :$n, :$frac, :$seed), |$params.List
+        ));
+    }
+
+    #| 每列一行的概览（语义见 `Frame.describe`）。SUMMARIZE 退成 Source。
+    method describe(--> Duckula::LazyFrame) {
+        my ($sql, $params) = self!compiled;
+        self!derive(plan-source(describe-sql($sql), |$params.List));
     }
 
     #| 连接。右侧可以是 `LazyFrame`，也可以是 `Frame`（自动包成 Source 节点）。

@@ -1179,6 +1179,54 @@ BIGINT  DECIMAL(18,4)  VARCHAR[]  STRUCT(a INTEGER)  DOUBLE PRECISION
 2. **`[[3, 'b']]` 会摊平成 `[3, 'b']`**。数组构造符对单个数组参数会展开，所以
    "一行"的期望值必须写成 `[[3, 'b'],]`（带尾逗号）。`t/18` 里踩了两次。
 
+### 8.17 重塑与概览（v0.17.0）
+
+阶段 11 第二批，五个动词：`explode` / `unpivot` / `pivot` / `sample` / `describe`。
+SQL 构件集中在 `Duckula::Reshape`（纯函数），eager / lazy 各套一层壳。与 §8.16
+的分界线一样：能表达成投影的（`explode`）进计划树，其余退成 `Source` 节点。
+
+**`pivot` 为什么不用 DuckDB 原生 PIVOT**：实测把 `PIVOT ... USING ...` 交给
+`duckdb_extract_statements`，DuckDB 自己把它判成 **MULTI**（包成子查询也一样）。
+只读守卫不能为它开口子 —— 一旦允许 MULTI，"只读"保证就形同虚设
+（`statement 1: SELECT; statement 2: DELETE`）。改用条件聚合手搓：
+
+```
+SELECT "id", sum(CASE WHEN "g" = 'a' THEN "v" END) AS "a", ...
+FROM (...) AS __duckula_pv_src GROUP BY "id" ORDER BY "id"
+```
+
+代价是调用时要先跑一次 `SELECT DISTINCT g` 拿分组值（唯一一个建算子就
+读数据的动词，eager/lazy 都跑），好处是列名可控、聚合函数可任意组合。
+`on` 的 NULL 值默认不成组，`:keep-nulls` 才加一列 `NULL`。多值列输出名为
+`<值列>_<分组值>`，按分组值外层循环生成（实测列序 `v_a, id_a, v_b, id_b`）。
+`count` 用 `count(CASE WHEN ... THEN x END)`：只数 x 非空的行，缺组补 `0`
+而不是 NULL —— 这是 SQL `count` 的语义，文档按此写明。
+
+**`explode` 的空行**：DuckDB 的 `unnest(empty_list)` 与 `unnest(NULL)` 都**不
+产生行**，但 pandas / Polars 的 `explode` 保留一行 NULL。默认把两者替换成
+`[NULL]` 再展开以贴合 DataFrame 语义，`:!keep-empty` 切回 DuckDB 原生行为。
+多列写在同一个 SELECT 列表里天然 zip（`LEFT JOIN unnest` 多列会变成笛卡尔积，
+实测 x=2 项、y=2 项出 4 行，所以不能用 JOIN）。
+
+**`sample` 的两种形态**：`:n` → `RESERVOIR (n ROWS)`，`:frac` →
+`BERNOULLI (p PERCENT)`，两者恰给一个；`:seed` → `REPEATABLE (seed)`。
+注意 `n ROWS REPEATABLE (42)` 会被 DuckDB parser 拒（"Bernoulli cannot be
+used with a discrete sample count"），所以按行数抽样必须显式写 `RESERVOIR`。
+
+**`describe`** 走 `SUMMARIZE`，每列一行、12 个固定列（含类型、分位数、
+空值率）。它是「每列一行」而非 pandas 的「每个统计量一行」，信息量更大；
+eager/lazy 的 schema 天然一致。
+
+**`unpivot` 用原生语法**：DuckDB 把它分类为 SELECT，可以直接包成子查询。
+`on` 与 `index` 不允许重叠（一列不能既展开又保留）；默认列名撞上已有列时
+`private-name` 加下划线。
+
+`:` 命名参数用标量（`:$index` / `:$values`）而非 `:@index` —— 这样 Polars
+风格的 `:index<id>` 与 `:index(<id>)` / `:index(['id'])` 都能用；`flatten-args`
+再统一归一。
+
+回归 `t/19-reshape.rakutest`（52 项）；双后端各 782 项全绿。
+
 ---
 
 ## 9. SQL 入口与混合查询
@@ -1442,14 +1490,12 @@ duckdb_extract_statements          拆成 N 条
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | ✅ v0.13.0 完成（§9.5.6）：解析器判定 + 写动词扫描两层；DB::DuckDB 1.2.0 提供 `DB::DuckDB::Parser` |
 | 9 | Arrow 读入：解 FlatBuffers + 列解码 + 临时表 | ✅ v0.14.0 完成（§8.15）：`read-arrow` / `describe-arrow`，file / stream 双格式，标量 / 字典 / `List<标量>` 全通 |
 | 10 | 嵌套类型与字节可复现 | ✅ v0.15.0 完成：`Struct` / `Map` / `List<Struct>` 读入（§8.15）；写出侧 null 槽归一，同一份数据必写出同一串字节（§8.13） |
-| 11 | 清洗与重塑：拼接 / 去重 / 频次 / 改名 / 删列 / 空值 / 类型转换 | ✅ 第一批 v0.16.0 完成（§8.16）：`concat` `unique` `value-counts` `rename` `drop` `drop-nulls` `fill-nulls` `cast`；第二批待做：`pivot` / `unpivot` / `explode` / `sample` / `describe` |
+| 11 | 清洗与重塑：拼接 / 去重 / 频次 / 改名 / 删列 / 空值 / 类型转换 / 长宽互转 / 展开 / 采样 / 概览 | ✅ v0.16.0 第一批（§8.16）：`concat` `unique` `value-counts` `rename` `drop` `drop-nulls` `fill-nulls` `cast`；✅ v0.17.0 第二批（§8.17）：`pivot` `unpivot` `explode` `sample` `describe` |
 
-> v0.16.0 完成了阶段 0–11 的第一批，Arrow 读写闭环 + 日常清洗动词齐了。
-> 剩下的按「收益递减」排列：`pivot` / `unpivot` / `explode` / `sample` / `describe`
-> （阶段 11 第二批，每个都对应 DuckDB 的原生语法），然后是 `ArrowArrayStream`
-> （只为同进程零拷贝消费者存在，字节流已覆盖它唯一的实际用途）、
-> `FixedSizeList` / `Union` / `RunEndEncoded` 的读入，以及把
-> `Session.read-arrow` 的解码结果缓存下来（现在每次导入都要重解一遍）。
+> v0.17.0 完成了阶段 0–11 的全部内容，Arrow 读写闭环 + 日常清洗 / 重塑动词齐了。
+> 剩下的按「收益递减」排列：`ArrowArrayStream`（只为同进程零拷贝消费者存在，
+> 字节流已覆盖它唯一的实际用途）、`FixedSizeList` / `Union` / `RunEndEncoded`
+> 的读入，以及把 `Session.read-arrow` 的解码结果缓存下来（现在每次导入都要重解一遍）。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 

@@ -1,0 +1,182 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+plan 52;
+
+my $d = duckula;
+
+# 长表：id + g（有重复/空值）+ v，覆盖 pivot 的分组值。
+my $t = $d.sql(q{select * from (values
+    (1, 'a', 10), (1, 'a', 20), (2, 'b', 30), (3, NULL, 40)
+) as t(id, g, v)});
+
+sub rows($f) { $f.rows.map(*.Array).Array }
+sub lrows($lf) { $lf.collect.rows.map(*.Array).Array }
+
+# ================================================================ explode
+
+my $lists = $d.sql(q{select * from (values
+    (1, [10, 20], ['a', 'b']),
+    (2, [30],      ['c']),
+    (3, [],        []),
+    (4, NULL,      NULL)
+) as t(id, x, y)});
+
+is-deeply rows($lists.explode('x')),
+    [[1, 10, '[a, b]'], [1, 20, '[a, b]'], [2, 30, '[c]'], [3, Any, '[]'], [4, Any, Any]],
+    'explode：单列展开，空列表与 NULL 各留一行 NULL';
+is-deeply $lists.explode('x').names.Array, <id x y>.Array,
+    'explode：展开列保持原名';
+is-deeply lrows($lists.lazy.explode('x')), rows($lists.explode('x')),
+    'explode：eager 与 lazy 结果一致';
+is-deeply rows($lists.explode('x', :!keep-empty)),
+    [[1, 10, '[a, b]'], [1, 20, '[a, b]'], [2, 30, '[c]']],
+    'explode(:!keep-empty)：空列表/NULL 不产生行（DuckDB 原生行为）';
+is-deeply rows($lists.explode(<x y>)),
+    [[1, 10, 'a'], [1, 20, 'b'], [2, 30, 'c'], [3, Any, Any], [4, Any, Any]],
+    'explode：多列按位置 zip，长度不齐补 NULL';
+is-deeply lrows($lists.lazy.explode(<x y>)), rows($lists.explode(<x y>)),
+    'explode：多列 eager/lazy 一致';
+throws-like { $lists.explode('nope') }, Duckula::X::Frame,
+    'explode：陌生列名报错';
+throws-like { $lists.explode }, Duckula::X::Frame,
+    'explode：不指定列时报错';
+
+# ================================================================ unpivot
+
+my $wide = $d.sql(q{select * from (values
+    (1, 10, 20), (2, 30, 40)
+) as t(id, q1, q2)});
+
+is-deeply rows($wide.unpivot(<q1 q2>, :index<id>)),
+    [[1, 'q1', 10], [1, 'q2', 20], [2, 'q1', 30], [2, 'q2', 40]],
+    'unpivot：宽转长，index 列保持不动';
+is-deeply $wide.unpivot(<q1 q2>, :index<id>).names.Array, <id variable value>.Array,
+    'unpivot：默认列名 variable / value';
+is-deeply lrows($wide.lazy.unpivot(<q1 q2>, :index<id>)),
+    rows($wide.unpivot(<q1 q2>, :index<id>)),
+    'unpivot：eager 与 lazy 结果一致';
+is-deeply $wide.unpivot('q1', :index<id>, :variable-name<quarter>, :value-name<amount>).names.Array,
+    <id q2 quarter amount>.Array,
+    'unpivot：自定义名称列 / 值列名';
+is-deeply $wide.unpivot('q1', :index(['id'])).names.Array, <id q2 variable value>.Array,
+    'unpivot：:index 也接受列表形式';
+# 不指定 on 时展开除 index 外的全部列。
+is-deeply $wide.unpivot(:index<id>).names.Array, <id variable value>.Array,
+    'unpivot：不指定 on 时展开除 index 外全部列';
+is-deeply rows($wide.unpivot(:index<id>)).elems, 4,
+    'unpivot：默认展开的行数正确';
+throws-like { $wide.unpivot(<q1 q2>, :index<q1>) }, Duckula::X::Frame,
+    'unpivot：on 与 index 重叠时报错';
+throws-like { $wide.unpivot(<nope>) }, Duckula::X::Frame,
+    'unpivot：陌生列名报错';
+
+# ================================================================ pivot
+
+my $p = $t.pivot(:on<g>, :index<id>, :values<v>);
+
+is-deeply $p.names.Array, <id a b>.Array,
+    'pivot：分组值成为列名（NULL 默认不成组）';
+is-deeply rows($p), [[1, 30, Any], [2, Any, 30], [3, Any, Any]],
+    'pivot：条件聚合，缺组补 NULL';
+is-deeply lrows($t.lazy.pivot(:on<g>, :index<id>, :values<v>)), rows($p),
+    'pivot：eager 与 lazy 结果一致';
+is-deeply $t.lazy.pivot(:on<g>, :index<id>, :values<v>).names.Array, <id a b>.Array,
+    'pivot：eager/lazy 列名一致';
+
+# NULL 值默认不作为分组。
+is-deeply $t.pivot(:on<g>, :index<id>, :values<v>, :!keep-nulls).names.Array, <id a b>.Array,
+    'pivot(:!keep-nulls)：NULL 不作为分组';
+
+is-deeply $t.pivot(:on<g>, :index<id>, :values<v>, :keep-nulls).names.Array, <id a b NULL>.Array,
+    'pivot(:keep-nulls)：NULL 也成为一个分组';
+
+# 多个聚合函数验证：count 与 sum。
+is-deeply rows($t.pivot(:on<g>, :index<id>, :values<v>, :agg<count>, :!keep-nulls)),
+    [[1, 2, 0], [2, 0, 1], [3, 0, 0]],
+    'pivot(:agg<count>)：只数非空值，缺组补 0';
+is-deeply rows($t.pivot(:on<g>, :index<id>, :values<v>, :agg<max>, :!keep-nulls)),
+    [[1, 20, Any], [2, Any, 30], [3, Any, Any]],
+    'pivot(:agg<max>)：分组内取最大值';
+
+# 多值列：列名带前缀，避免撞车。
+my $pm = $t.pivot(:on<g>, :index<id>, :values(<v id>), :!keep-nulls);
+is-deeply $pm.names.Array, <id v_a id_a v_b id_b>.Array,
+    'pivot：多值列时列名为 <值列>_<分组值>';
+is-deeply lrows($t.lazy.pivot(:on<g>, :index<id>, :values(<v id>), :!keep-nulls)),
+    rows($pm),
+    'pivot：多值列 eager/lazy 一致';
+
+# pivot 在带 ? 的上游上要能正确绑定参数。
+my $bound = $d.sql(q{select * from (values (1,'a',10),(2,'b',20),(3,'a',30)) as t(id,g,v) where id > ?}, 0);
+is-deeply rows($bound.pivot(:on<g>, :index<id>, :values<v>)),
+    [[1, 10, Any], [2, Any, 20], [3, 30, Any]],
+    'pivot：上游带绑定参数时仍能取到分组值';
+is-deeply lrows($bound.lazy.pivot(:on<g>, :index<id>, :values<v>)),
+    rows($bound.pivot(:on<g>, :index<id>, :values<v>)),
+    'pivot：带参数的 lazy 路径一致';
+
+throws-like { $t.pivot(:on<g>, :index<id>, :agg<evil>) }, Duckula::X::Frame,
+    'pivot：非法聚合函数名报错';
+throws-like { $t.pivot(:on<nope>, :index<id>) }, Duckula::X::Frame,
+    'pivot：陌生 on 列报错';
+throws-like { $t.pivot(:on<g>, :index<nope>) }, Duckula::X::Frame,
+    'pivot：陌生 index 列报错';
+
+# ================================================================ sample
+
+is-deeply rows($t.sample(:n(2), :seed(42))), rows($t.sample(:n(2), :seed(42))),
+    'sample(:n, :seed)：同一输入同一种子可复现';
+is-deeply lrows($t.lazy.sample(:n(2), :seed(42))), rows($t.sample(:n(2), :seed(42))),
+    'sample：eager 与 lazy 同种子结果一致';
+is rows($t.sample(:n(2), :seed(42))).elems, 2,
+    'sample(:n)：取到指定行数';
+is rows($t.sample(:frac(1), :seed(1))).elems, 4,
+    'sample(:frac(1))：比例 1 取全表';
+is-deeply rows($t.sample(:frac(1), :seed(7))), rows($t.sample(:frac(1), :seed(42))),
+    'sample(:frac, :seed)：可复现';
+throws-like { $t.sample(:n(2), :frac(0.5)) }, Duckula::X::Frame,
+    'sample：同时给 :n 与 :frac 报错';
+throws-like { $t.sample }, Duckula::X::Frame,
+    'sample：两个都不给时报错';
+throws-like { $t.sample(:n(0)) }, Duckula::X::Frame,
+    'sample：:n 非正数报错';
+throws-like { $t.sample(:frac(1.5)) }, Duckula::X::Frame,
+    'sample：:frac 超出范围报错';
+throws-like { $t.sample(:n(1), :seed(-1)) }, Duckula::X::Frame,
+    'sample：:seed 为负报错';
+
+# ================================================================ describe
+
+my $desc = $t.describe;
+
+is $desc.names.Array.elems, 12,
+    'describe：输出固定 12 列';
+is-deeply $desc.names.Array,
+    <column_name column_type min max approx_unique avg std q25 q50 q75 count null_percentage>.Array,
+    'describe：列名与顺序固定';
+is $desc.rows.elems, 3,
+    'describe：每列一行';
+is-deeply $desc.rows.map(*.[0]).Array, <id g v>.Array,
+    'describe：按输入列序列出各列';
+is-deeply $desc.rows[0].Array[1], 'INTEGER',
+    'describe：带出列类型';
+is-deeply $desc.rows.map(*.[10]).Array, [4, 4, 4],
+    'describe：count 列是总行数';
+is-deeply $desc.rows.raku, $t.lazy.describe.collect.rows.raku,
+    'describe：eager 与 lazy 结果一致';
+
+# ================================================================ 组合
+
+is-deeply lrows($lists.filter('id > ?', 1).lazy.explode('x')),
+    rows($lists.filter('id > ?', 1).explode('x')),
+    '组合：filter 之后仍能 explode（lazy 投影进计划树）';
+is-deeply lrows($t.lazy.rename('g' => 'grp').pivot(:on<grp>, :index<id>, :values<v>, :!keep-nulls)),
+    rows($t.rename('g' => 'grp').pivot(:on<grp>, :index<id>, :values<v>, :!keep-nulls)),
+    '组合：rename 之后仍能 pivot';
+is-deeply lrows($wide.lazy.unpivot(<q1 q2>, :index<id>).filter('value > ?', 20)),
+    rows($wide.unpivot(<q1 q2>, :index<id>).filter('value > ?', 20)),
+    '组合：unpivot 之后仍能 filter';
+
+$d.close;
