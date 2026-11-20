@@ -18,7 +18,7 @@ use Duckula::Session;
 #|   $frame.group-by(...).agg(...)     分组聚合（v0.6.0）
 unit module Duckula;
 
-our $VERSION = '0.6.0';
+our $VERSION = '0.6.1';
 
 my Duckula::Session $default;
 

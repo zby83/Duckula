@@ -6,6 +6,15 @@ use Duckula::GroupBy;
 use Duckula::Series;
 use Duckula::X::Frame;
 
+#| DuckDB 里「Raku 没有原生对应类型、被驱动解码成十进制字符串」的类型。
+#|
+#| HUGEINT 是 128 位整数（`sum(bigint)` 的结果就是它），DECIMAL 是定点数。
+#| Raku 的 Int 本来就没有位宽上限、Rat 是精确有理数，所以把字符串还原成
+#| 数值是**无损**的 —— 白白保留字符串只会让 `$g.rows` 里出现 `"450"`。
+my sub looks-typed-numeric(Str:D $t --> Bool) {
+    so $t ~~ /^ [ 'HUGEINT' | 'UHUGEINT' | 'BIGNUM' | 'DECIMAL' ]/;
+}
+
 #| 一张表视图：**真相是 $.relation-sql 这条 SELECT，不是那堆数据**。
 #|
 #| 这样做的原因（ARCHITECTURE.md §9.7）：
@@ -34,10 +43,56 @@ class Duckula::Frame {
         return if $!materialized;
 
         my $res = $!result // $!session.conn.query($!relation-sql);
-        @!names = $res.names;          # names 要在结果 alive 时读
-        @!rows = $res.arrays.List;     # 游标消耗，取全
+        @!names = $res.names.List;      # names 要在结果 alive 时读
+
+        # 优先走 ColumnView：它带 .type，能把 HUGEINT / DECIMAL 这类
+        # 「驱动解码成字符串」的列还原成数值。ColumnView 被
+        # DB_DUCKDB_NO_COLUMN_VIEW=1 整体关掉时退回 arrays。
+        my @views = ();
+        @views = $res.column-views.List if $res.can('column-views');
+
+        if @views.elems && @views.elems == @!names.elems {
+            @!rows = self!rows-from-views(@views);
+        } else {
+            @!rows = $res.arrays.List;  # 游标消耗，取全
+        }
+
         $!result = Nil;
         $!materialized = True;
+    }
+
+    #| 按列取类型化数据再转置成行。
+    method !rows-from-views(@views --> List) {
+        my @cols = @views.map(-> $v { self!decode-column($v) });
+        my Int $n = @cols.elems ?? @cols[0].elems !! 0;
+
+        my @out;
+        for ^$n -> $i {
+            # 行用 Array（和 `Result.arrays` 的返回形态一致），不是 List，
+            # 这样两条物化路径对调用方是同一种东西。
+            @out.push: @cols.map(-> @c { @c[$i] }).Array;
+        }
+        @out.List;
+    }
+
+    method !decode-column($v --> List) {
+        my List $vals = $v.to-list.List;
+
+        my Str $t = ($v.type // '').Str;
+        return $vals unless looks-typed-numeric($t);
+
+        # DECIMAL 走 Rat（精确），整数类走 Int。Raku 的 Int 没有位宽上限，
+        # 128 位的 HUGEINT 也不会溢出。
+        my Bool $decimal = $t.uc.starts-with('DECIMAL');
+
+        # 注意别在 map 块里写 `return` —— 那会从整个方法返回。
+        $vals.map(-> $x {
+            $x ~~ Str
+                ?? ($decimal
+                        ?? ($x ~~ /^ '-'? \d+ ['.' \d+]? $/ ?? $x.Rat !! $x)
+                        !! ($x ~~ /^ '-'? \d+ $/             ?? $x.Int !! $x))
+                !! $x;
+        }).List;
     }
 
     #| 列名，顺序与 SELECT 输出一致。

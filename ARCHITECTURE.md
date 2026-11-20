@@ -303,6 +303,26 @@ Series 是 `ColumnView` 的薄包装，聚合方法直接代理，零计算开�
 字符串（HUGEINT 被解码成十进制文本），现在 `Series.sum` 直接走 `ColumnView.sum`
 走向量内存，BIGINT 列返回真正的 `Int`（实测 `is $s.sum, 600` 且 `.WHAT === Int`）。
 
+#### Frame.rows 的类型还原（v0.6.1）
+
+`Frame!materialize` 原先走 `Result.arrays`，而 `sum(bigint)` 在 DuckDB 里是
+**HUGEINT（128 位整数）**，驱动把它解码成十进制字符串——于是 `$grouped.rows`
+里会出现 `"450"`，分组聚合一看就像 bug。
+
+改成优先走 `ColumnView`：每个视图带 `.type`，据此按列还原：
+
+| DuckDB 类型 | 还原成 | 说明 |
+|---|---|---|
+| `HUGEINT` / `UHUGEINT` / `BIGNUM` | `Int` | Raku 的 Int 无位宽上限，128 位也不溢出（实测 `92233720368547758070` 不失真） |
+| `DECIMAL(p,s)` | `Rat` | 精确有理数，不是浮点 |
+| 其余 | 原样 | `VARCHAR` 本来就是字符；`BIGINT` / `DOUBLE` 驱动已解码正确 |
+
+`DB_DUCKDB_NO_COLUMN_VIEW=1` 关掉视图时自动退回 `arrays` 路径，两条路径的行都是
+`Array`，对调用方形态一致。
+
+**剩下的真实边界**：只有 `ColumnView` 能给出类型，所以 `Result.arrays` 那条退路
+下 HUGEINT 仍然是字符串。这是驱动的解码层行为，不是 Duckula 能修的。
+
 **`head` 走 SQL 而不是 `ColumnView.slice`**：`slice` 返回的是重新解码出来的 view，
 `$.raw` 为 False，而 `ColumnView!agg` 开头就是 `return Any unless $!raw` —— 聚合会直接
 返回空值。所以 `Series.head` 改成 `$!frame.head($n).column($!name)`，多一次查询换回
@@ -603,7 +623,7 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | 复用 `Appender` |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
 
-> v0.6.0 已完成阶段 0、1、2、3，以及阶段 5 的 `group-by` + `agg` + `count`。
+> v0.6.1 已完成阶段 0、1、2、3，以及阶段 5 的 `group-by` + `agg` + `count`。
 > 下一步是 `join`（阶段 5 剩余）或 `LazyFrame` + `collect`（阶段 4）。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。

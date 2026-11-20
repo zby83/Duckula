@@ -123,4 +123,23 @@ is $evil.names[1], q{a"; DROP TABLE t; --}, '恶意别名退化为一个合法�
 is $evil.elems, 2, '恶意别名不影响查询执行';
 lives-ok { $df.elems }, '注入了别名的查询跑完后原表仍在';
 
+# ============ 类型化 rows ============
+# `sum(bigint)` 在 DuckDB 里是 HUGEINT（128 位），驱动原本把它解码成十进制
+# 字符串。Raku 的 Int 没有位宽上限，所以 Frame 现在按 ColumnView.type 还原成
+# 数值 —— 否则 `$g.rows` 里会出现 "450" 这种别扭的东西。
+my $typed = $df.group-by('city').agg(col('amount').sum.alias('total'));
+is $typed.rows[0][1].WHAT.^name, 'Int', 'HUGEINT 聚合结果还原成 Int';
+is $typed.rows[0][0].WHAT.^name, 'Str', 'VARCHAR 列不受影响';
+isa-ok $typed.rows[0], Array, '行仍是 Array（与 arrays 路径形态一致）';
+
+my $wide = $d.sql('select 92233720368547758070::HUGEINT as h');
+is $wide.rows[0][0].WHAT.^name, 'Int', '超出 64 位的 HUGEINT 也是 Int';
+is $wide.rows[0][0], 92233720368547758070, '超出 64 位的值不失真';
+
+my $dec = $d.sql('select 1.5::DECIMAL(10,3) as d');
+is $dec.rows[0][0], 1.5, 'DECIMAL 还原成 Rat';
+
+my $nul = $d.sql('select NULL::BIGINT as n');
+ok !$nul.rows[0][0].defined, 'NULL 仍是未定义值';
+
 done-testing;

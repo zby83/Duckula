@@ -61,9 +61,10 @@ $d.drop-views;
 
 ## 状态
 
+- **v0.6.1**：`Frame.rows` 按 `ColumnView.type` 还原类型——`sum()` 这类 HUGEINT
+  结果不再以字符串出现，DECIMAL 还原成 `Rat`。共 224 项回归测试。
 - **v0.6.0**：分组聚合——`group-by(...).agg(...)` / `.count` / `Frame.agg`（全表），
   `Expr.label` 自动列名、`Expr.is-aggregate` 拦住非聚合表达式、重名与未知列提前报错。
-  累计 217 项回归测试全绿。
 - **v0.5.0**：表达式系统——`col()`、算术 / 比较 / 逻辑运算符重载、字符串方法，
   以及建立在它上面的 `filter` / `with-column` / `sort-values`（全部编译成 SQL）。
 - **v0.4.0**：数据入口与 `Series`——`read-csv` / `read-parquet`（路径走绑定参数）、
