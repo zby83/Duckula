@@ -1,0 +1,120 @@
+use Test;
+use Duckula::Plan;
+use Duckula::Join;
+
+plan 25;
+
+# 别名里带全局序号，逐条比字符串会非常脆 —— 断言前先抹成 `__q`。
+sub n($p) { render-plan($p).subst(/ '__duckula_q' \d+ /, '__q', :g) }
+
+my $src = plan-source('select * from t');
+
+# ---------------------------------------------------------------- 基本形状
+is n($src), 'select * from t',
+    'source：单独一步就原样输出，不平白多一层 SELECT * FROM (…)';
+
+# ---------------------------------------------------------------- 融合
+my $two = plan-filter(plan-filter($src, 'a > 1'), 'b < 2');
+is n($two), 'SELECT * FROM (select * from t) AS __q WHERE (a > 1) AND (b < 2)',
+    '相邻两个 filter 合并成一个 WHERE（不是两层子查询）';
+
+is n(plan-filter($two, 'c = 3')),
+    'SELECT * FROM (select * from t) AS __q '
+    ~ 'WHERE ((a > 1) AND (b < 2)) AND (c = 3)',
+    '三个 filter 也只有一个 WHERE';
+
+my $agg = plan-aggregate(
+    plan-filter($src, 'a > 1'),
+    items => ('"g" AS "g"', 'sum("v") AS "s"'),
+    group => ('"g"',),
+);
+is n($agg),
+    'SELECT "g" AS "g", sum("v") AS "s" FROM (select * from t) AS __q '
+    ~ 'WHERE a > 1 GROUP BY "g"',
+    'filter + group-by 待在同一层 —— 计划树最值的一条';
+
+# 过滤在投影之后就必须物化：WHERE 引用的是投影后的列名
+is n(plan-filter(plan-project($src, items => ('"a" AS "a"',)), 'a > 1')),
+    'SELECT * FROM (SELECT "a" AS "a" FROM (select * from t) AS __q) AS __q WHERE a > 1',
+    'select 之后的 filter 必须物化（列名已经是投影后的）';
+
+is n(plan-project($src, items => ('*', '("v" * 2) AS "v2"'))),
+    'SELECT *, ("v" * 2) AS "v2" FROM (select * from t) AS __q',
+    'with-column 形态：`*` 加一列，不重写整张投影';
+
+is n(plan-project($src, items => ('* EXCLUDE ("v")', '("v" * 2) AS "v"'))),
+    'SELECT * EXCLUDE ("v"), ("v" * 2) AS "v" FROM (select * from t) AS __q',
+    '覆盖同名列：先 EXCLUDE 掉旧列再加回来';
+
+# ---------------------------------------------------------------- 排序 / 截断
+is n(plan-limit(plan-sort($src, order => ('"v" DESC',)), 3)),
+    'SELECT * FROM (select * from t) AS __q ORDER BY "v" DESC LIMIT 3',
+    'sort + limit 同层';
+
+is n(plan-sort(plan-limit($src, 3), order => ('"v"',))),
+    'SELECT * FROM (SELECT * FROM (select * from t) AS __q LIMIT 3) AS __q ORDER BY "v"',
+    'limit 之后的 sort 必须物化（否则取的是别的 3 行）';
+
+is n(plan-limit(plan-limit($src, 10), 5)),
+    'SELECT * FROM (select * from t) AS __q LIMIT 5',
+    '相邻 limit 合并成较小的那个';
+
+is n(plan-limit(plan-limit($src, 10, 2), 5, 1)),
+    'SELECT * FROM (select * from t) AS __q LIMIT 5 OFFSET 3',
+    '相邻 limit 的 offset 相加、limit 取交集';
+
+is n(plan-sort(plan-sort($src, order => ('"a"',)), order => ('"b"',))),
+    'SELECT * FROM (select * from t) AS __q ORDER BY "b"',
+    'sort 套 sort：外层覆盖内层，不多一层子查询';
+
+is n(plan-aggregate(plan-sort($src, order => ('"a"',)),
+                    items => ('count(*) AS "n"',))),
+    'SELECT count(*) AS "n" FROM (SELECT * FROM (select * from t) AS __q ORDER BY "a") AS __q',
+    '聚合之前有 sort 要物化（排序对聚合结果本来就没意义）';
+
+# ---------------------------------------------------------------- 参数
+my $p = plan-source('select * from read_csv_auto(?)', '/tmp/a.csv');
+$p = plan-filter($p, 'x = ?', 42);
+$p = plan-filter($p, 'y = ?', 7);
+is compile-plan($p)[0].subst(/ '__duckula_q' \d+ /, '__q', :g),
+    'SELECT * FROM (select * from read_csv_auto(?)) AS __q WHERE (x = ?) AND (y = ?)',
+    '阈值不固化：`?` 原样留在 SQL 里';
+is-deeply compile-plan($p)[1].Array, ['/tmp/a.csv', 42, 7],
+    '参数顺序与 `?` 出现顺序一致（source 在最前，filter 按合并顺序）';
+
+my $mat = plan-project($p, items => ('"x" AS "x"',));
+is-deeply compile-plan($mat)[1].Array, ['/tmp/a.csv', 42, 7],
+    '物化成子查询后参数顺序仍然一致';
+
+# ---------------------------------------------------------------- 窗口锚定
+my $win = n(plan-project($src,
+    items    => ('rank() OVER (ORDER BY "v" DESC) AS "r"',),
+    anchored => True,
+    anchor   => '__duckula_ord',
+));
+ok $win.contains('row_number() OVER () AS __duckula_ord'), '窗口锚定：内层钉行号';
+ok $win.contains('ORDER BY __duckula_ord'), '窗口锚定：外层按行号排回去';
+ok $win.contains('SELECT * EXCLUDE (__duckula_ord)'), '窗口锚定：辅助列不泄漏到结果里';
+
+# ---------------------------------------------------------------- join
+my %inner = join-layout(<id amount>, <id name>, on => 'id');
+my $jn = Duckula::Plan::Join.new(
+    left => plan-source('select 1'), right => plan-source('select 2'),
+    mode => %inner<mode>, join-sql => %inner<join-sql>,
+    exists-sql => %inner<exists-sql>, on-sql => %inner<on-sql>,
+    items => %inner<items>.List,
+);
+is n($jn),
+    'SELECT l."id" AS "id", l."amount" AS "amount", r."name" AS "name" '
+    ~ 'FROM (select 1) AS l INNER JOIN (select 2) AS r ON l."id" = r."id"',
+    'join 节点：键列只输出一次，右侧同名列加后缀';
+
+my %anti = join-layout(<id>, <id>, on => 'id', how => 'anti');
+is %anti<mode>, 'exists', 'anti 走 EXISTS 而不是 JOIN';
+is %anti<exists-sql>, 'NOT EXISTS', 'anti 是 NOT EXISTS';
+
+# ---------------------------------------------------------------- explain
+my Str $tree = describe-plan($agg);
+ok $tree.contains('aggregate 按 "g"'), 'describe-plan：聚合节点';
+ok $tree.contains('  filter   a > 1'), 'describe-plan：filter 缩进一层';
+ok $tree.contains('    source'), 'describe-plan：source 再缩进一层';

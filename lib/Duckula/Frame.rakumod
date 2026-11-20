@@ -5,6 +5,8 @@ use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
 use Duckula::Series;
+use Duckula::LazyFrame;
+use Duckula::Plan;
 use Duckula::X::Frame;
 
 #| DuckDB 里「Raku 没有原生对应类型、被驱动解码成十进制字符串」的类型。
@@ -215,6 +217,14 @@ class Duckula::Frame {
             relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_slice"
                           ~ $lim
                           ~ " OFFSET (SELECT $skip FROM ({$!relation-sql}) AS __duckula_count)",
+        );
+    }
+
+    #| 转成惰性计划（Polars 的 `lazy()`），之后的算子攒计划树、`collect` 才渲染。
+    method lazy(--> Duckula::LazyFrame) {
+        Duckula::LazyFrame.new(
+            session => $!session,
+            plan    => plan-source($!relation-sql),
         );
     }
 

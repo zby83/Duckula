@@ -1,0 +1,120 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+plan 39;
+
+my $d = duckula;
+
+# 用 values 子查询当数据源，省掉建表（strict 模式默认只放行只读语句）。
+my $e = $d.sql(q{select * from (values
+    (1, 'a', 10), (2, 'a', 20), (3, 'b', 30), (4, 'b', 40), (5, 'a', 50)
+) as t(id, g, v)});
+my $l = $e.lazy;
+
+sub rows($f) { $f.rows.map(*.Array).Array }
+sub lrows($lf) { $lf.collect.rows.map(*.Array).Array }
+
+# ---------------------------------------------------------------- 等价性
+is-deeply lrows($l.filter(col('v') > 15)), rows($e.filter(col('v') > 15)),
+    'filter：结果与 eager 一致';
+is-deeply lrows($l.filter(col('v') > 15).filter(col('g') == 'a')),
+    rows($e.filter(col('v') > 15).filter(col('g') == 'a')),
+    '连续 filter：结果一致';
+is-deeply lrows($l.select('g', 'v')), rows($e.select('g', 'v')),
+    'select：结果一致';
+is-deeply lrows($l.sort-values('v', :desc).limit(2)),
+    rows($e.sort-values('v', :desc).limit(2)),
+    'sort + limit：结果一致';
+is-deeply lrows($l.group-by('g').agg(col('v').sum.alias('s'), len().alias('n'))),
+    rows($e.group-by('g').agg(col('v').sum.alias('s'), len().alias('n'))),
+    'group-by + agg：结果一致';
+is-deeply lrows($l.agg(len().alias('n'), col('v').max.alias('hi'))),
+    rows($e.agg(len().alias('n'), col('v').max.alias('hi'))),
+    '全表 agg：结果一致';
+is-deeply lrows($l.with-column(col('v').sum.over('g').alias('gt'))),
+    rows($e.with-column(col('v').sum.over('g').alias('gt'))),
+    '窗口 with-column：结果一致，且行序不变';
+is-deeply lrows($l.with-column(col('v').rank(:desc).alias('r'))),
+    rows($e.with-column(col('v').rank(:desc).alias('r'))),
+    'rank：结果一致';
+is-deeply lrows($l.with-column((col('v') * 2).alias('v'))),
+    rows($e.with-column((col('v') * 2).alias('v'))),
+    '覆盖同名列：结果一致';
+is-deeply lrows($l.tail(2)), rows($e.tail(2)), 'tail：结果一致';
+is-deeply lrows($l.slice(-2)), rows($e.slice(-2)), '负 slice：结果一致';
+
+my $dep = $d.sql(q{select * from (values
+    ('a', 'eng'), ('b', 'ops'), ('c', 'hr')
+) as t(g, dname)});
+is-deeply lrows($l.join($dep.lazy, on => 'g')),
+    rows($e.join($dep, on => 'g')), 'inner join：结果一致';
+is-deeply lrows($l.join($dep.lazy, on => 'g', :how<left>)),
+    rows($e.join($dep, on => 'g', :how<left>)), 'left join：结果一致';
+is-deeply lrows($l.join($dep.lazy, on => 'g', :how<semi>)),
+    rows($e.join($dep, on => 'g', :how<semi>)), 'semi join（EXISTS）结果一致';
+is-deeply lrows($l.join($dep, on => 'g')),
+    rows($e.join($dep, on => 'g')), 'lazy.join 也接受 eager Frame';
+
+# ---------------------------------------------------------------- 惰性本身
+ok !$l.relation-sql.contains('__duckula_q'),
+    '只 scan 一步：计划直接原样输出，没有多余的一层 SELECT 与别名';
+
+my $chain = $l.filter(col('v') > 5).filter(col('v') < 45).filter(col('g') == 'a');
+is $chain.relation-sql.comb('SELECT').elems, 1,
+    '三个 filter 渲染出一条扁平 SQL（只有一个 SELECT）';
+
+ok $chain.relation-sql.contains('WHERE'), '三个 filter 合进同一个 WHERE';
+
+my $pg = $l.filter(col('v') > 5).group-by('g').agg(col('v').sum.alias('s'));
+is $pg.relation-sql.comb('SELECT').elems, 1,
+    'filter + group-by 也在同一层';
+ok $pg.relation-sql.contains('WHERE') && $pg.relation-sql.contains('GROUP BY'),
+    'filter + group-by：WHERE 与 GROUP BY 同层';
+
+# ---------------------------------------------------------------- 参数不固化
+my $pf = $l.filter('v > ?', 15);
+ok $pf.relation-sql.contains('?'), 'lazy 的 `?` 一直留到 collect，值不进 SQL 文本';
+ok !$pf.relation-sql.contains('15'), '阈值没有出现在 SQL 里';
+is-deeply lrows($pf), rows($e.filter(col('v') > 15)), 'collect 时才绑定参数，结果正确';
+
+# ---------------------------------------------------------------- collect / explain / names
+is-deeply $l.names.Array, <id g v>.Array, 'names 只问 schema，不执行数据查询';
+my $collected = $l.collect;
+is-deeply $collected.names.Array, <id g v>.Array, 'collect 返回真正的 Frame';
+ok $collected.^name eq 'Duckula::Frame', 'collect 的产物是 Frame';
+ok $l.explain.contains('计划：'), 'explain 有计划树';
+ok $l.explain.contains('SQL：'), 'explain 有生成的 SQL';
+ok $l.explain.contains('source'), 'explain 认得出 source 节点';
+
+# 同一份计划 collect 两次结果一样（不做缓存，但也不能出错）
+is-deeply lrows($l.filter(col('v') > 15)), lrows($l.filter(col('v') > 15)),
+    '同一计划重复 collect 结果稳定';
+
+# ---------------------------------------------------------------- scan-csv
+my $csv = $*TMPDIR.add("duckula-lazy-{$*PID}.csv");
+$csv.spurt("id,city,amount\n1,北京,100\n2,上海,250\n3,北京,80\n");
+
+my $lf = $d.scan-csv($csv.Str);
+is-deeply $lf.names.Array, <id city amount>.Array, 'scan-csv：只问 schema 就知道列名';
+is-deeply lrows($lf.filter(col('amount') > 90).group-by('city').agg(col('amount').sum.alias('t'))),
+    rows($d.read-csv($csv.Str).filter(col('amount') > 90)
+            .group-by('city').agg(col('amount').sum.alias('t'))),
+    'scan-csv：结果与 read-csv 一致';
+
+# ---------------------------------------------------------------- sql 边界
+my $sv = $l.filter(col('g') == 'a').sql('select g, count(*) as n from self group by g');
+is-deeply lrows($sv), [['a', 3],], 'lazy.sql：self 绑当前计划，之后还能继续算';
+$d.drop-views;
+
+# ---------------------------------------------------------------- 错误路径
+dies-ok { $l.filter(col('nope') > 1) }, 'filter：未知列（白名单）';
+dies-ok { $l.select('nope') }, 'select：未知列';
+dies-ok { $l.with-column((col('v').sum / len()).alias('x')) },
+    'with-column：聚合混算术（OVER 补不上去）';
+dies-ok { $l.group-by('g').agg(col('v').sum.over()) }, 'agg：拒绝窗口表达式';
+dies-ok { $l.sort-values('nope') }, 'sort-values：未知列';
+dies-ok { $l.head(-1) }, 'head(-1)：报错';
+
+$d.close;
+done-testing;

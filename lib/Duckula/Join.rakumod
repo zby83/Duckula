@@ -51,7 +51,7 @@ my sub unique-name(Str:D $base, %taken, Str:D $suffix --> Str) {
 my sub normalize-keys($on, $lnames, $rnames --> List) {
     # 必须收进数组：`my List $raw = ($on,)` 会被 itemize 成 `$(($on,))`，
     # `for $raw -> $item` 于是把整个 List 绑给 $item，Pair 判断永远为假。
-    # 这个坑在 §8.7 / §8.8 里已经踩过两次，这里是第三次。
+    # 这个坑在 §8.7 / §8.8 里已经踩过三次，这里是第四次。
     my @raw = $on ~~ Positional ?? $on.List !! ($on,);
 
     my Set $ls = $lnames.Set;
@@ -91,18 +91,25 @@ my sub normalize-keys($on, $lnames, $rnames --> List) {
     @out.List;
 }
 
-#| 造一个 join 后的 Frame。
+#| join 的「规格」：校验 + 算出输出列清单和连接条件，但**不拼整条 SQL**。
 #|
-#| `$left` / `$right` 刻意不加类型约束：本模块不能 `use Duckula::Frame`
-#| （Frame 会 `use` 本模块），所以只用它们的公开接口 —— `relation-sql`、
-#| `names`，以及 `derived($sql)` 造下游 Frame。
-sub join-frames(
-    $left,
-    $right,
+#| 抽出来是为了让两条路径共用同一套列名规则（§8.8 那张后缀表）：
+#|   - `join-frames`：Frame 用的字符串拼接路径；
+#|   - `Duckula::LazyFrame.join`：计划树路径，把 items/on-sql 塞进 Plan::Join。
+#|
+#| 返回 Hash：
+#|   mode       => join | cross | exists
+#|   join-sql   => INNER JOIN / LEFT JOIN / …
+#|   exists-sql => EXISTS / NOT EXISTS
+#|   on-sql     => `l."a" = r."b" AND …`
+#|   items      => 输出投影片段（`l."x" AS "x"`, …）
+sub join-layout(
+    $lnames,
+    $rnames,
     :$on,
     Str :$how = 'inner',
     Str :$suffix = '_right',
-    --> Any
+    --> Hash
 ) is export {
     my Str $kind = $how.trim.lc;
 
@@ -112,26 +119,28 @@ sub join-frames(
 
     # 收进数组而不是 `my List $x = ...`：List 赋给标量会被 itemize，
     # `for $x -> $n` 就会把整个 List 绑给 $n 而不是逐个元素。
-    my @lnames = $left.names.List;
-    my @rnames = $right.names.List;
+    my @ln = $lnames.List;
+    my @rn = $rnames.List;
 
     # ---------------- 交叉连接：不要键 ----------------
     if $kind eq 'cross' {
         my %taken;
         my @out;
-        for @lnames -> $n {
+        for @ln -> $n {
             %taken{$n} = True;
             @out.push: 'l.' ~ quote-ident($n) ~ ' AS ' ~ quote-ident($n);
         }
-        for @rnames -> $n {
+        for @rn -> $n {
             my Str $o = unique-name($n, %taken, $suffix);
             @out.push: 'r.' ~ quote-ident($n) ~ ' AS ' ~ quote-ident($o);
         }
 
-        return $left.derived(
-            'SELECT ' ~ @out.join(', ')
-            ~ ' FROM (' ~ $left.relation-sql ~ ') AS l'
-            ~ ' CROSS JOIN (' ~ $right.relation-sql ~ ') AS r'
+        return %(
+            mode       => 'cross',
+            join-sql   => 'CROSS JOIN',
+            exists-sql => '',
+            on-sql     => '',
+            items      => @out.List,
         );
     }
 
@@ -141,7 +150,7 @@ sub join-frames(
                 ~ "or a Pair like ('left-col' => 'right-col')"
     ) unless $on.defined;
 
-    my @pairs = normalize-keys($on, @lnames, @rnames);
+    my @pairs = normalize-keys($on, @ln, @rn);
 
     my Str $on-sql = @pairs.map(-> $p {
         'l.' ~ quote-ident($p[0]) ~ ' = r.' ~ quote-ident($p[1])
@@ -149,10 +158,12 @@ sub join-frames(
 
     # ---------------- 半连接 / 反连接：只输出左表 ----------------
     if %EXISTS-KIND{$kind}:exists {
-        return $left.derived(
-            'SELECT l.* FROM (' ~ $left.relation-sql ~ ') AS l'
-            ~ ' WHERE ' ~ %EXISTS-KIND{$kind}
-            ~ ' (SELECT 1 FROM (' ~ $right.relation-sql ~ ') AS r WHERE ' ~ $on-sql ~ ')'
+        return %(
+            mode       => 'exists',
+            join-sql   => '',
+            exists-sql => %EXISTS-KIND{$kind},
+            on-sql     => $on-sql,
+            items      => ('l.*',),
         );
     }
 
@@ -170,7 +181,7 @@ sub join-frames(
     my %taken;
     my @out;
 
-    for @lnames -> $n {
+    for @ln -> $n {
         %taken{$n} = True;
         my Str $expr = 'l.' ~ quote-ident($n);
         # 注意 `&& %h{$n}:exists` 会被解析成给 `&&` 加副词，必须加括号。
@@ -181,17 +192,55 @@ sub join-frames(
         @out.push: $expr ~ ' AS ' ~ quote-ident($n);
     }
 
-    for @rnames -> $n {
+    for @rn -> $n {
         next if $right-keys{$n};        # 键列已在左边输出过了
         my Str $o = unique-name($n, %taken, $suffix);
         @out.push: 'r.' ~ quote-ident($n) ~ ' AS ' ~ quote-ident($o);
     }
 
-    $left.derived(
-        'SELECT ' ~ @out.join(', ')
-        ~ ' FROM (' ~ $left.relation-sql ~ ') AS l'
-        ~ ' ' ~ %JOIN-SQL{$kind}
-        ~ ' (' ~ $right.relation-sql ~ ') AS r'
-        ~ ' ON ' ~ $on-sql
+    %(
+        mode       => 'join',
+        join-sql   => %JOIN-SQL{$kind},
+        exists-sql => '',
+        on-sql     => $on-sql,
+        items      => @out.List,
     );
+}
+
+#| 造一个 join 后的 Frame。
+#|
+#| `$left` / `$right` 刻意不加类型约束：本模块不能 `use Duckula::Frame`
+#| （Frame 会 `use` 本模块），所以只用它们的公开接口 —— `relation-sql`、
+#| `names`，以及 `derived($sql)` 造下游 Frame。
+sub join-frames(
+    $left,
+    $right,
+    :$on,
+    Str :$how = 'inner',
+    Str :$suffix = '_right',
+    --> Any
+) is export {
+    my %spec = join-layout($left.names.List, $right.names.List, :$on, :$how, :$suffix);
+
+    my Str $ls = $left.relation-sql;
+    my Str $rs = $right.relation-sql;
+    my Str $items = %spec<items>.List.join(', ');
+
+    my Str $sql = do given %spec<mode> {
+        when 'exists' {
+            'SELECT l.* FROM (' ~ $ls ~ ') AS l WHERE ' ~ %spec<exists-sql>
+            ~ ' (SELECT 1 FROM (' ~ $rs ~ ') AS r WHERE ' ~ %spec<on-sql> ~ ')'
+        }
+        when 'cross' {
+            'SELECT ' ~ $items ~ ' FROM (' ~ $ls ~ ') AS l'
+            ~ ' CROSS JOIN (' ~ $rs ~ ') AS r'
+        }
+        default {
+            'SELECT ' ~ $items ~ ' FROM (' ~ $ls ~ ') AS l'
+            ~ ' ' ~ %spec<join-sql> ~ ' (' ~ $rs ~ ') AS r'
+            ~ ' ON ' ~ %spec<on-sql>
+        }
+    };
+
+    $left.derived($sql);
 }

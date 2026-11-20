@@ -91,7 +91,7 @@
 
 DuckETL 的 `App::DuckETL::Planner`（553 行）已验证这条路：Step 建模 → 拓扑排序 → 生成 SQL → Executor 执行。
 
-Duckula 照此建模 LazyFrame：
+Duckula 照此建模 LazyFrame（v0.9.0 已实现，细节见 §8.11）：
 
 ```
 LazyFrame.filter(expr)   → 计划节点（不入库）
@@ -102,7 +102,8 @@ LazyFrame.collect        → 编译成一条 SQL，一次执行
 
 红利：
 - 零计算代码，`join/groupby/window` 全部由 DuckDB 执行器完成。
-- 天然支持 lazy，且能做谓词下推这类优化（把 `filter` 压到 `read-csv` 里）。
+- 天然支持 lazy，且能做结构层面的融合（相邻 filter 合并、filter 与 group-by 同层）。
+  真正的谓词/列裁剪下推不自己写 —— DuckDB 优化器已经在做，重复实现只是自娱。
 - 大表不物化，内存只受 DuckDB 控制。
 
 ### 5.2 `App::DuckETL::SQL` 纯函数层（必须复用）
@@ -183,6 +184,10 @@ use Duckula;
 my $df = duckula.read-csv("orders.csv");        # ✅ v0.4.0
 my $df = duckula.read-parquet("orders.parquet");# ✅ v0.4.0
 my $df = duckula.sql("select * from read_csv_auto('orders.csv')");
+
+# 惰性入口（Polars 的 scan_csv）：只建计划节点，一个字节都不读
+my $lf = duckula.scan-csv("orders.csv");        # ✅ v0.9.0
+my $lf = duckula.scan-parquet("orders.parquet");# ✅ v0.9.0
 ```
 
 `read-csv` / `read-parquet` 的**路径作为绑定参数**传入，不拼进 SQL 文本；
@@ -215,25 +220,41 @@ $df.sql("select city, sum(amount) as total from self group by city");
 ### 8.3 Polars 风格（lazy，collect 才执行）
 
 ```raku
-$df.lazy
-   .filter(col("amount") > 100)
-   .with-column((col("amount") * 1.1).alias("amount_taxed"))
-   .group-by("city")
-   .agg([col("amount").sum.alias("total")])
-   .sort("total", :desc)
-   .limit(10)
-   .collect;
+my $lf = $df.lazy
+   .filter(col('amount') > 100)
+   .with-column((col('amount') * 1.1).alias('taxed'))
+   .group-by('city')
+   .agg(col('amount').sum.alias('total'))
+   .sort-values('total', :desc)
+   .limit(10);
+
+say $lf.explain;      # 计划树 + 生成的 SQL
+my $out = $lf.collect;   # 这里才执行
 ```
 
-**v0.6.0 已实现 eager 版**：`filter` / `with-column` / `sort-values` / `group-by().agg()` 都已可用，
-而且它们是真的 SQL 组合（每次调用只在 `relation-sql` 外面包一层 `SELECT`），所以链式调用不会
-把数据搬进 Raku。还差 `lazy` / `collect` / `limit` / `window`。
+读文件也有惰性入口（Polars 的 `scan_csv`）：
 
 ```raku
-$df.filter(col('amount') > 100)
-   .with-column((col('amount') * 1.1).alias('taxed'))
-   .sort-values('taxed', :desc);
+my $lf = $duckula.scan-csv('orders.csv');   # 一个字节都不读
+say $lf.names;                              # 只问 schema（LIMIT 0）
+say $lf.collect.rows.elems;                 # 这才扫文件
 ```
+
+`Frame` 与 `LazyFrame` 的分工（v0.9.0）：
+
+| | `Frame`（pandas 风格） | `LazyFrame`（Polars 风格） |
+|---|---|---|
+| 真相 | 已经拼好的 SQL 字符串 | 计划树 |
+| 每次算子 | 立刻在外面套一层 `SELECT` | 只加一个计划节点 |
+| SQL 形状 | 十步十层子查询 | 融合后通常只有一层 |
+| 执行时机 | 取数据时（`rows` / `elems`） | 取数据时（`collect`） |
+| 参数绑定 | 拼 SQL 时固化 | 一直留 `?`，`collect` 才绑 |
+
+**两者语义完全一致**：列名白名单、表达式、聚合规则、join 后缀规则、窗口锚定
+都走同一套代码（`GroupBy.spec` / `join-layout` / `Plan::Project`），所以
+`t/12-lazy.rakutest` 直接拿 eager 结果当标准答案逐条对账。
+
+细节见 §8.11。
 
 ### 8.4 表达式
 
@@ -585,6 +606,88 @@ $df.slice(-10);                     # 倒数 10 行
 
 备选的「`tail` 也用 count 子查询」写法会让 CSV/Parquet 被完整扫两遍，所以没选。
 
+### 8.11 计划树与 collect（v0.9.0）
+
+`Frame` 的真相是一条 SQL 字符串，所以每加一个算子就在外面套一层
+`SELECT * FROM (...)`。十步链式就是十层子查询 —— DuckDB 优化器吃得下，
+但日志里没法看、给人 review 更没法看。
+
+`LazyFrame` 改存**计划树**，`collect` 时才一次渲染：
+
+```
+aggregate 按 "g"          ← $lf.group-by('g').agg(...)
+  filter   ("v" > 5)      ← $lf.filter(...)
+    source   SELECT * FROM read_csv_auto(?)
+```
+
+#### 节点
+
+| 节点 | 字段 | 渲染成 |
+|---|---|---|
+| `Source` | `sql`、`params` | `(<sql>) AS <alias>`（裸着就直接输出原 SQL） |
+| `Project` | `items`、`anchored`、`exclude`、`anchor` | `SELECT <items> FROM (<input>)` |
+| `Filter` | `pred`、`params` | 当前层的 `WHERE` |
+| `Aggregate` | `items`、`group` | 当前层的 `SELECT` + `GROUP BY` |
+| `Sort` | `order` | 当前层的 `ORDER BY` |
+| `Limit` | `limit`、`offset` | 当前层的 `LIMIT` / `OFFSET` |
+| `Join` | `left`、`right`、`mode`、`on-sql`、`items` | `JOIN` / `CROSS JOIN` / `WHERE EXISTS` |
+
+渲染器把树自底向上累积成一个 `Query`（还没闭合的 SELECT 的各子句）。
+**能往当前层塞就塞，塞不进去才物化成子查询**：
+
+| 上游状态 | `Filter` | `Project` | `Aggregate` | `Sort` / `Limit` |
+|---|---|---|---|---|
+| 只有 FROM | 加 WHERE | 设 SELECT | 设 SELECT + GROUP BY | 设 ORDER BY / LIMIT |
+| 已投影 / 已分组 | 物化 | 物化 | 物化 | 物化 |
+| 已 LIMIT | — | 保留 | 物化 | 物化 |
+
+于是 `filter().filter().filter().group-by().agg()` 渲染出来**只有一层**
+（`WHERE` 和 `GROUP BY` 同层），而 `select().filter()` 该物化就物化 ——
+因为 `WHERE` 引用的是投影后的列名，不物化会绑错列。
+
+建树时还顺手合并了两种最常见的相邻节点：
+
+- 相邻 `Filter` → 一个 `WHERE a AND b`；
+- 相邻 `Limit` → 小的那个（`LIMIT 10` 套 `LIMIT 5` = `LIMIT 5`，offset 相加）；
+- `Sort` 套 `Sort` → 外层覆盖内层，直接丢掉内层节点。
+
+#### 参数一路不固化
+
+惰性路径下 `?` 从头到尾留在 SQL 里，`collect` 时才交给驱动绑定：
+
+```raku
+my $lf = $duckula.scan-csv($path).filter('amount > ?', 1000);
+$lf.relation-sql;   # ... WHERE amount > ?   ← 1000 不在这里
+$lf.collect;        # 这时才绑
+```
+
+比 eager 路径更严的一条线：eager 为了能重新执行 `relation-sql`，会在拼 SQL
+时就用 `render-bindings` 把值固化进去（转义正确，但值确实进了文本）。
+
+参数顺序靠「深度优先 + 子查询总排在外层子句之前」保证：`Query` 带着
+`params` 一起物化，所以 `(SQL, 参数)` 里 `?` 的出现顺序永远对得上。
+`t/11-plan.rakutest` 里有专门的对账用例。
+
+#### 计划树的边界
+
+有些算子天生要「先知道结果」才能表达，只能在这里断开：
+
+- `tail(n)` / 负 `slice` —— 要先数总行数（§8.10）；
+- `LazyFrame.sql(...)` —— `self` 必须绑成临时视图，而建视图得立刻执行
+  `CREATE VIEW`。所以它会把上游先渲染成 SQL、建好视图（参数此时用
+  `render-bindings` 固化，视图里不能留占位符），再把用户 SQL 包成新的
+  `Source` 节点继续往下攒。
+
+断开不影响正确性，只是那一段不再参与融合。
+
+#### 为什么类里全是标量属性
+
+`Plan` 节点里「一列值」的字段一律写成 `$.items` 而不是 `@.items`：
+`@`-sigil 属性在 `new` 里收到一个 `List` 会被 itemize 成 `((...),)`，
+`@!items.elems` 于是永远等于 1。第一版就把聚合投影拼成了
+`"g" AS "g" sum("v") AS "s"`（逗号没了），而且不报错 —— 是断言比字符串时
+才发现。同 §7.1 那类「静默错」，只是这次栽在属性声明上。
+
 ---
 
 ## 9. SQL 入口与混合查询
@@ -765,11 +868,15 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 `duckdb_extract_statements` + `duckdb_statement_type` 拿 C API 的语句类型做精确判定，
 替代前缀启发式。DB::DuckDB 暂未暴露，需要补 Native 绑定。
 
-### 9.6 惰性模式下怎么办
+### 9.6 惰性模式下怎么办（v0.9.0 落地）
 
-- `Frame.sql(...)`：立即执行（pandas 语义）。
-- `LazyFrame.sql(...)`：只挂一个计划节点，`collect` 时才执行；编译时把上游关系包成
-  `(...) AS __lazy_N` 子查询与用户 SQL 拼接。
+- `Frame.sql(...)`：立即执行（pandas 语义），`self` 绑成临时视图。
+- `LazyFrame.sql(...)`：**建视图这一步立刻做，查询留到 `collect`**。因为
+  `CREATE VIEW` 没法推迟，只能先把上游渲染成 SQL、用 `Session.bind-view` 建好视图
+  （视图里不能有占位符，参数先 `render-bindings` 固化），再把替换过 `self` 的用户
+  SQL 包成一个新的 `Source` 节点。所以它是计划树的一个边界（§8.11）。
+
+顺带：`Session.bind-view` 会把视图登记进 `drop-views` 的名单，长会话记得回收。
 
 ### 9.7 一个副作用要记住
 
@@ -789,16 +896,15 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 | 1 | `Series` 薄包 ColumnView；`Frame` 薄包 Result；`sum/mean/min/max` | ✅ v0.4.0 完成 |
 | 2 | 表达式系统 + `render` 成 SQL；`select` / `filter` / `with-column` | ✅ v0.5.0 完成 |
 | 3 | SQL 入口：`duckula.sql` / `Frame.sql`；占位符扫描器；临时视图管理；参数绑定 + 注入网关 | ✅ v0.3.0 完成 |
-| 4 | `LazyFrame` + 计划节点 + `collect`；谓词下推；`LazyFrame.sql` | 借鉴 `Planner` |
+| 4 | `LazyFrame` + 计划节点 + `collect`；结构融合；`LazyFrame.sql` | ✅ v0.9.0 完成（借鉴 `Planner`） |
 | 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 ｜ 全部完成：`group-by`+`agg` ✅ v0.6.0；`join` ✅ v0.7.0；`limit` / `slice` / `tail` / `window` ✅ v0.8.0 |
 | 6 | Arrow C stream 导出，与 Python 的 pandas / Polars 交换 | 复用 `Arrow` |
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | 复用 `Appender` |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
 
-> v0.8.0 已完成阶段 0、1、2、3，以及阶段 5 的**全部内容**（`group-by` / `agg` /
-> `count` / `join` / `limit` / `slice` / `tail` / `window`）。
-> 阶段 4 的 `LazyFrame` + `collect` 是架构性改动（要把"每步立刻拼 SQL"改成
-> "攒计划树、collect 时一次成型"），值得单独一轮。
+> v0.9.0 已完成阶段 0、1、2、3、4、5。剩下的三块都依赖外部能力：
+> 阶段 6（Arrow C stream）要先给 `DB::DuckDB` 补绑定；阶段 7（写入）要接
+> `Appender`；阶段 8（严格 SQL 安全校验）要绑 `duckdb_extract_statements`。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 

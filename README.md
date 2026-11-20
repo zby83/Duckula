@@ -69,9 +69,22 @@ my $top = $by-city.sql('select city, total from self where total > ?', 1000);
 
 # 9. 临时视图用完可回收（连接关闭时也会自动消失）
 $d.drop-views;
+
+# 10. Polars 风格的惰性路径：只攒计划，collect 才执行
+my $lf = $d.scan-csv('orders.csv')                 # 一个字节都不读
+           .filter(col('amount') > 100)
+           .group-by('city')
+           .agg(col('amount').sum.alias('total'))
+           .sort-values('total', :desc)
+           .limit(10);
+
+say $lf.explain;        # 计划树 + 生成的 SQL（比 eager 的十层子查询干净得多）
+my $out = $lf.collect;  # 这时才真正扫文件
 ```
 
-`LazyFrame` 与写入见路线图。
+`Frame` 与 `LazyFrame` 语义完全一致（同一套列名白名单、表达式、聚合、join 规则），
+区别只在「什么时候拼 SQL」：`Frame` 每一步立刻套一层 `SELECT`，`LazyFrame` 攒计划树、
+`collect` 时融合成一条扁平 SQL。写入见路线图。
 
 ## 设计原则
 
@@ -85,6 +98,13 @@ $d.drop-views;
 
 ## 状态
 
+- **v0.9.0**：阶段 4 —— `LazyFrame` + 计划树 + `collect`。7 种计划节点
+  （source / project / filter / aggregate / join / sort / limit），渲染器把树累积成
+  一个 `Query`：相邻 filter 合并成一个 `WHERE`、filter 与 group-by 待在同一层，
+  该物化时才物化。`explain` 看计划树 + SQL；`scan-csv` / `scan-parquet` 惰性读；
+  `LazyFrame.sql` 走临时视图边界；`?` 参数从头留到 `collect` 才绑定。
+  顺带把 `GroupBy` / `Join` 的校验抽成 `spec` / `join-layout` 供两套 API 共用。
+  共 401 项回归测试。
 - **v0.8.0**：窗口函数与切片——`Expr.over` / `cum-sum` / `cum-max` / `cum-min` /
   `cum-count` / `shift` / `diff` / `rank` / `rolling-sum` / `rolling-mean`；
   `with-column` 支持裸聚合广播、覆盖同名列、窗口后锚回行序；`with-columns` 一次加多列；

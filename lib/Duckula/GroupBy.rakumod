@@ -53,12 +53,14 @@ class Duckula::GroupBy {
     #| 分组键（Expr 列表）。
     method keys(--> List) { @!keys.List }
 
-    #| 执行聚合，返回新的 Frame（仍只是 SQL，不搬数据）。
+    #| 校验聚合并生成输出投影，返回 `%( names => …, items => … )`。
     #|
-    #| 列名规则：显式 `.alias(...)` 优先，否则用 Expr 推出来的名字
-    #| （`col('amount').sum` → `amount_sum`）。推不出来就当场报错，
-    #| 不会让 DuckDB 给一个 `sum("amount")` 这样的怪列名。
-    multi method agg(*@aggs) {
+    #| `items` 是 `expr AS "name"` 的完整投影片段，`names` 是输出列名。
+    #| 抽出来是为了让两条路径共用同一套列名规则（自动命名、重名检测、
+    #| 非聚合/窗口表达式的拒绝）：`Frame` 的字符串拼接，和 `LazyFrame`
+    #| 的计划树节点。两套实现分叉的话，迟早会出现「eager 报错、lazy 不报」
+    #| 这种最难查的不一致。
+    method spec(*@aggs --> Hash) {
         my @flat = self!flatten(@aggs);
         die Duckula::X::Frame.new(reason => 'agg() needs at least one aggregate expression')
             unless @flat.elems;
@@ -107,20 +109,36 @@ class Duckula::GroupBy {
 
         self!check-duplicate(@out-names, 'output column');
 
+        %( names => @out-names.List, items => @out-sql.List );
+    }
+
+    #| 执行聚合，返回新的 Frame（仍只是 SQL，不搬数据）。
+    #|
+    #| 列名规则：显式 `.alias(...)` 优先，否则用 Expr 推出来的名字
+    #| （`col('amount').sum` → `amount_sum`）。推不出来就当场报错，
+    #| 不会让 DuckDB 给一个 `sum("amount")` 这样的怪列名。
+    multi method agg(*@aggs) {
+        my %spec = self.spec(|@aggs);
+        my $frame = $!frame;
+
+        # 计划树路径：LazyFrame 自己接规格去造节点，SQL 留到 collect 才渲染。
+        # 用 `^can` 而不是 `~~ Duckula::LazyFrame` —— 本模块不能 use LazyFrame
+        # （LazyFrame 会 use 本模块），只能问它「认不认这个协议」。
+        return $frame.agg-from-spec(%spec, @!keys.List)
+            if $frame.^can('agg-from-spec');
+
         # 位置分组：`GROUP BY 1, 2` 比重复整段表达式干净，也避免键表达式
         # 里带聚合函数时被 DuckDB 当成 HAVING 语义。
         my Str $group = @!keys.elems
             ?? ' GROUP BY ' ~ (1 .. @!keys.elems).join(', ')
             !! '';
 
-        my $frame = $!frame;
-
         # 走 `$frame.derived($sql)` 而不是 `Duckula::Frame.new(...)`：
         # 本模块不能 `use Duckula::Frame`（会与 Frame 的 use 形成循环），
         # 而 `Duckula::Frame.new` 在编译期会被解析成子例程调用并报
         # 「Could not find symbol '&Frame'」。
         $frame.derived(
-            'SELECT ' ~ @out-sql.join(', ')
+            'SELECT ' ~ %spec<items>.List.join(', ')
             ~ ' FROM (' ~ $frame.relation-sql ~ ') AS __duckula_group'
             ~ $group
         );

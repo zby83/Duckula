@@ -3,6 +3,8 @@ use DB::DuckDB;
 use Duckula::SQL;
 use Duckula::Guard;
 use Duckula::Frame;
+use Duckula::LazyFrame;
+use Duckula::Plan;
 
 #| 一次数据分析会话：一个 DuckDB 连接 + 小写入口 `$session.sql(...)`。
 #|
@@ -38,6 +40,21 @@ class Duckula::Session {
 
     method sandboxed(--> Bool) { $!sandboxed }
 
+    #| 严格模式（默认开）：只放行只读语句。`LazyFrame.sql` 要照着这里的开关
+    #| 决定要不要让用户 `:unsafe` 才行。
+    method strict(--> Bool) { $!strict }
+
+    #| 把一段 SQL 绑成临时视图，返回视图名（登记进 `drop-views` 名单）。
+    #|
+    #| 给 `LazyFrame.sql` 用：惰性路径没法推迟 `CREATE VIEW`，只能在校验通过
+    #| 后立刻建好视图，再把用户 SQL 包成计划节点。
+    method bind-view(Str:D $sql --> Str) {
+        my Str $view = self!view-name;
+        $!conn.execute("CREATE OR REPLACE TEMP VIEW $view AS $sql");
+        @!views.push: $view;
+        $view;
+    }
+
     #| 临时视图的单调命名，避免与用户表撞名。
     method !view-name(--> Str) { '__duckula_view_' ~ (++$!view-seq) }
 
@@ -72,6 +89,22 @@ class Duckula::Session {
     #| 读 Parquet。
     method read-parquet(Str:D $path --> Duckula::Frame) {
         self.sql('SELECT * FROM read_parquet(?)', $path);
+    }
+
+    #| 惰性读 CSV：只建计划节点，一行都不读。`collect` 时才真正扫文件。
+    method scan-csv(Str:D $path --> Duckula::LazyFrame) {
+        Duckula::LazyFrame.new(
+            session => self,
+            plan    => plan-source('SELECT * FROM read_csv_auto(?)', $path),
+        );
+    }
+
+    #| 惰性读 Parquet。
+    method scan-parquet(Str:D $path --> Duckula::LazyFrame) {
+        Duckula::LazyFrame.new(
+            session => self,
+            plan    => plan-source('SELECT * FROM read_parquet(?)', $path),
+        );
     }
 
     #| 在一个 Frame 的上下文里执行 SQL，`self` 指代该 Frame。
