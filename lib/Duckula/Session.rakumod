@@ -61,6 +61,19 @@ class Duckula::Session {
         Duckula::Frame.new(session => self, relation-sql => $relation, result => $res);
     }
 
+    #| 读 CSV/TSV。列名与类型交给 DuckDB 自动推断（sniffing）。
+    #|
+    #| 路径作为**绑定参数**传入，不拼进 SQL 文本 —— 文件名里带单引号也安全
+    #| （已实测 `tmp-o'rders.csv`）。
+    method read-csv(Str:D $path --> Duckula::Frame) {
+        self.sql('SELECT * FROM read_csv_auto(?)', $path);
+    }
+
+    #| 读 Parquet。
+    method read-parquet(Str:D $path --> Duckula::Frame) {
+        self.sql('SELECT * FROM read_parquet(?)', $path);
+    }
+
     #| 在一个 Frame 的上下文里执行 SQL，`self` 指代该 Frame。
     #|
     #| `self` 绑成**临时视图**而不是 FROM 子查询，两个原因（§9.3）：

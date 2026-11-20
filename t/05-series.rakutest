@@ -1,0 +1,89 @@
+use Test;
+use Duckula;
+use Duckula::Session;
+use Duckula::Series;
+use Duckula::X::Frame;
+use Duckula::X::Series;
+
+my Str $csv = 'tmp-series-orders.csv';
+spurt $csv, q:to/CSV/;
+city,amount
+bj,100
+sh,200
+bj,300
+CSV
+
+my $d = Duckula::Session.new;
+
+# ============ read-csv ============
+my $df = $d.read-csv($csv);
+is $df.names.join(','), 'city,amount', 'read-csv 推断出列名';
+is $df.shape.join('x'), '3x2', 'read-csv 行数与列数';
+is $df.rows.elems, 3, 'rows';
+is $df.relation-sql, "SELECT * FROM read_csv_auto('$csv')",
+    '路径以绑定参数传入，再固化成自包含 SQL';
+
+# ============ 取列 -> Series ============
+my $amount = $df{'amount'};
+isa-ok $amount, Duckula::Series, q{$df{'amount'} 返回 Series};
+is $amount.name, 'amount', 'Series 带列名';
+is $amount.elems, 3, 'Series.elems';
+is $amount.count, 3, 'Series.count 数非 NULL';
+
+# ============ 聚合：ColumnView 代理 ============
+is $amount.sum, 600, 'SUM 返回 Int（不再是字符串）';
+is $amount.sum.WHAT, Int, 'SUM 的类型是 Int';
+is $amount.min, 100, 'min';
+is $amount.max, 300, 'max';
+is $amount.mean, 200.0, 'mean';
+is $amount.to-list.raku, '(100, 200, 300)', 'to-list 保持整数类型';
+
+# ============ 按位置 / 多列 ============
+my $first = $df[0];
+is $first.name, 'city', '按索引取列';
+is $first.to-list.raku, '("bj", "sh", "bj")', '字符串列读出字符串';
+
+my $two = $df{'city', 'amount'};
+is $two.elems, 2, '多值下标返回两个 Series（Raku 语义）';
+isa-ok $two[0], Duckula::Series, '多值下标每个都是 Series';
+
+my $sel = $df.select('city', 'amount');
+isa-ok $sel, Duckula::Frame, 'select 返回 Frame';
+is $sel.names.join(','), 'city,amount', 'select 保留传入顺序';
+is $sel.rows.elems, 3, 'select 行数';
+
+my $rev = $df.select('amount', 'city');
+is $rev.names.join(','), 'amount,city', 'select 按传入顺序投影';
+
+# ============ head ============
+my $h = $amount.head(2);
+is $h.elems, 2, 'Series.head(2)';
+is $h.to-list.raku, '(100, 200)', 'Series.head 取舍正确的值';
+is $h.sum, 300, '切片后的聚合仍在同一 result 上';
+throws-like { $amount.head(-1) }, Duckula::X::Series, 'head 拒绝负数';
+
+# ============ 错误处理 ============
+throws-like { $df{'nope'} }, Duckula::X::Frame, '未知列名报错';
+throws-like { $df[9] }, Duckula::X::Frame, '越界索引报错';
+throws-like { $df.select('nope') }, Duckula::X::Frame, 'select 未知列报错';
+throws-like { $df.select() }, Duckula::X::Frame, '空 select 报错';
+
+# 列名注入：quote-ident 转义 + 白名单拒收
+throws-like { $df.select(q{amount"; DROP TABLE t; --}) }, Duckula::X::Frame,
+    '列名注入被白名单挡下';
+is $df.rows.elems, 3, '原 Frame 未被破坏';
+
+# ============ parquet ============
+my Str $pq = 'tmp-series.parquet';
+$d.sql("COPY (SELECT 1 AS a UNION ALL SELECT 2) TO '$pq' (FORMAT PARQUET)", :unsafe);
+my $pf = $d.read-parquet($pq);
+is $pf.names.join(','), 'a', 'read-parquet 列名';
+is $pf{'a'}.sum, 3, 'read-parquet 数据正确';
+
+# ============ 沙箱挡住文件读取 ============
+my $s = Duckula::Session.new(:sandbox);
+throws-like { $s.read-csv($csv) }, Exception, '沙箱内 read-csv 被拒';
+
+unlink $csv;
+unlink $pq;
+done-testing;

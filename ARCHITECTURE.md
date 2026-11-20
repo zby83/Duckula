@@ -150,6 +150,10 @@ Duckula 的计划节点照此建模，白送：序列化、调试打印、跨进
 
 因此 **`Duckula::Series` 若长期持有 ColumnView，必须同时持有 Result 的引用**，否则 GC 掉 Result 就是悬垂指针。
 
+v0.4.0 的实现：`Series` 有两个"保命"属性——`$!result`（钉住 result）与 `$!frame`（来源 Frame，
+给 `head` 之类需要重走 SQL 的操作）。`Frame.column` 每次都会重新 `query` 一次 `relation-sql`
+拿新 Result，因为物化路径已经消耗掉上一个结果集的游标。
+
 另外：`DB_DUCKDB_NO_COLUMN_VIEW=1` 会让 `column-views` 整体回退到 `column-arrays`；非数值类型（VARCHAR / LIST / STRUCT / ENUM / 日期 / interval）的 `$.raw` 为 False，只能懒解码。Series 必须容忍这两条路径。
 
 ### 7.2 `sink` 的 sink-context 陷阱
@@ -176,10 +180,16 @@ multi method sink(Str:D $target, *%opts) { ... }
 ```raku
 use Duckula;
 
-my $df = duckula.read-csv("orders.csv");        # 或 Duckula.read-csv(...)
-my $df = duckula.read-parquet("orders.parquet");
+my $df = duckula.read-csv("orders.csv");        # ✅ v0.4.0
+my $df = duckula.read-parquet("orders.parquet");# ✅ v0.4.0
 my $df = duckula.sql("select * from read_csv_auto('orders.csv')");
 ```
+
+`read-csv` / `read-parquet` 的**路径作为绑定参数**传入，不拼进 SQL 文本；
+带单引号的文件名（`tmp-o'rders.csv`）已实测安全。
+
+> 没有 `Duckula.read-csv` 这种模块级函数：`read-csv` 太通用，不想污染导出的命名空间。
+> 统一走会话：`duckula.read-csv(...)` 或 `Duckula::Session.new.read-csv(...)`。
 
 ### 8.2 pandas 风格（eager，每次操作立即出结果）
 
@@ -187,8 +197,9 @@ my $df = duckula.sql("select * from read_csv_auto('orders.csv')");
 $df.head(5);
 $df.shape;                       # (rows, cols)
 $df.names;                       # 列名
-$df["amount"];                   # 单列 → Series
-$df[["city", "amount"]];         # 多列 → Frame
+$df{'amount'};                   # 单列 → Series（注意是 {} 不是 []，见 8.6）
+$df[0];                          # 按位置取列
+$df.select('city', 'amount');    # 多列 → Frame
 $df.filter({ $^r<amount> > 100 });
 $df.group-by("city").sum("amount");
 $df.sort-values("amount", :desc);
@@ -197,6 +208,9 @@ $df.to-parquet("out.parquet");
 # SQL 直写：self 指当前 Frame（内部落成临时视图，见 §9）
 $df.sql("select city, sum(amount) as total from self group by city");
 ```
+
+> v0.4.0 已实现：`head` / `shape` / `names` / `{'col'}` / `[i]` / `select` / `sql`。
+> `filter` / `group-by` / `sort-values` / `to-parquet` 属阶段 2、5、7。
 
 ### 8.3 Polars 风格（lazy，collect 才执行）
 
@@ -227,12 +241,43 @@ col("created_at").dt.year;
 ### 8.5 Series
 
 ```raku
-my $s = $df["amount"];
+my $s = $df{'amount'};
 $s.sum; $s.mean; $s.min; $s.max; $s.elems;
 $s.head(3); $s.to-list;
 ```
 
-Series 是 `ColumnView` 的薄包装，聚合方法直接代理，零计算开销。
+Series 是 `ColumnView` 的薄包装，聚合方法直接代理，零计算开销。✅ v0.4.0 已实现。
+
+**解决了字符串聚合的旧问题。** v0.3.0 里 `sum(amount)` 经 `Result.arrays` 出来是
+字符串（HUGEINT 被解码成十进制文本），现在 `Series.sum` 直接走 `ColumnView.sum`
+走向量内存，BIGINT 列返回真正的 `Int`（实测 `is $s.sum, 600` 且 `.WHAT === Int`）。
+
+**`head` 走 SQL 而不是 `ColumnView.slice`**：`slice` 返回的是重新解码出来的 view，
+`$.raw` 为 False，而 `ColumnView!agg` 开头就是 `return Any unless $!raw` —— 聚合会直接
+返回空值。所以 `Series.head` 改成 `$!frame.head($n).column($!name)`，多一次查询换回
+raw 列，`$s.head(2).sum` 才能算出东西。
+
+### 8.6 为什么是 `$df{'col'}` 而不是 `$df["col"]`
+
+Raku 的 `[ ]` 是**位置**下标，会把索引先转成 `Int`：
+
+```
+> $df['amount']
+Cannot convert string to number: base-10 number must begin with valid digits or '.' in '<HERE>amount'
+```
+
+实测连 `multi method AT-POS(Str:D $s)` 也救不回来——参数在进方法前就已经变成 `Failure` 了。
+所以 pandas 的 `df["col"]` 在 Raku 里没有对应写法，只能用 `{}` / `<>`：
+
+| 写法 | 结果 |
+|---|---|
+| `$df{'amount'}` / `$df<amount>` | 单列 Series |
+| `$df{'city', 'amount'}` | 两个 Series 的 List（Raku 多值下标语义） |
+| `$df[0]` | 第 0 列的 Series |
+| `$df.select('city', 'amount')` | 多列 Frame |
+
+注意 `$df{'city', 'amount'}` **不是**多列 Frame——Raku 会对每个 key 调一次 `AT-KEY`
+再把结果收集成 List。要多列 Frame 就用 `.select`，语义更明确。
 
 ---
 
@@ -434,8 +479,8 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 
 | 阶段 | 内容 | 依赖 |
 |---|---|---|
-| 0 | 骨架：META6 + `Duckula` 入口 + `read-csv` / `head` / `names` | 纯继承 |
-| 1 | `Series` 薄包 ColumnView；`Frame` 薄包 Result；`sum/mean/min/max` | 纯继承 |
+| 0 | 骨架：META6 + `Duckula` 入口 + `read-csv` / `head` / `names` | ✅ v0.4.0 完成 |
+| 1 | `Series` 薄包 ColumnView；`Frame` 薄包 Result；`sum/mean/min/max` | ✅ v0.4.0 完成 |
 | 2 | 表达式系统 + `render` 成 SQL；`select` / `filter` / `with-column` | 借鉴 `SQL` 纯函数 |
 | 3 | SQL 入口：`duckula.sql` / `Frame.sql`；占位符扫描器；临时视图管理；参数绑定 + 注入网关 | ✅ v0.3.0 完成 |
 | 4 | `LazyFrame` + 计划节点 + `collect`；谓词下推；`LazyFrame.sql` | 借鉴 `Planner` |
@@ -444,8 +489,7 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | 复用 `Appender` |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
 
-> v0.3.0 已完成阶段 3；阶段 0 的 `read-csv` 与阶段 1 的 `Series` 仍未实现——`Frame`
-> 目前只能由 `duckula.sql` 构造，还没有文件读取入口。
+> v0.4.0 已完成阶段 0、1、3；下一步是阶段 2（表达式系统 + `filter` / `with-column`）。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 
