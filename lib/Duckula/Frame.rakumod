@@ -254,6 +254,17 @@ class Duckula::Frame {
         $a.write-ipc($path, :$format);
     }
 
+    #| 编码成内存里的 IPC 字节（默认 `stream` 格式）。
+    #|
+    #| 跨进程交换用这个，而不是 C data interface 的裸指针 —— 指针只在导出
+    #| 它的进程里有效。字节可以写进管道、塞给 `Inline::Python` 里的
+    #| `pa.ipc.open_stream(...)`。
+    method ipc-buf(Str:D :$format = 'stream' --> Buf) {
+        my $a = self.arrow;
+        LEAVE $a.free;
+        $a.ipc-buf(:$format);
+    }
+
     # ---------------------------------------------------------------- 写出
 
     #| 写成 Parquet，返回行数。

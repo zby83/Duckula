@@ -81,6 +81,13 @@ class Duckula::LazyFrame {
         self.collect.write-ipc($path, :$format);
     }
 
+    #| 执行并编码成内存里的 IPC 字节；语义等同 `self.collect.ipc-buf(...)`。
+    #|
+    #| 这是惰性路径唯一的「执行点」——不 collect 就拿不到字节。
+    method ipc-buf(Str:D :$format = 'stream' --> Buf) {
+        self.collect.ipc-buf(:$format);
+    }
+
     # ---------------------------------------------------------------- 写出
 
     #| 渲染出一条**不带占位符**的 SQL，供 `COPY` / `INSERT` 使用。

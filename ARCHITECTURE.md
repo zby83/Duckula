@@ -746,17 +746,18 @@ DuckDB 对不带类型标注的字面量（`values (1,...)`）推断成 INT32，
 
 #### 阶段 6 的剩余部分
 
-已经打通的是"导出去"（schema + array），跨进程的文件级交换见 §8.13。
+已经打通的是"导出去"（schema + array），跨进程的文件级交换见 §8.13，
+反方向（读别人的 IPC 文件）见 §8.15。
 
-C 指针那条路（`ArrowArrayStream`）仍然没做，但结论要修正：它**不是做不了**。
-`ArrowArrayStream` 就是四个函数指针的公开结构，用 C shim 自己组装即可；
-没做的原因不是技术障碍，而是用途太窄 —— 裸指针只在本进程有效，没有
-`Inline::Python` 之类的同进程消费者时，它换不出任何东西。真正解决"跟 Python
-交换"的是 IPC 文件，已在 §8.13 落地。
+C 指针那条路（`ArrowArrayStream`）仍然没做，结论维持不变：它**不是做不了**
+（`ArrowArrayStream` 就是五个函数指针的公开结构，自己组装即可），而是用途太窄
+—— 裸指针只在本进程有效。v0.14.0 给了它一个不需要裸指针的替代：
+`ipc-buf` 把同一份编码结果留在内存里当 `Buf`，`pa.ipc.open_stream(bytes)` 直接读。
+真正解决"跟 Python 交换"的还是字节，不是指针。
 
 `COPY … (FORMAT ARROW)` 依然是堵的：`arrow` 扩展只发布在标准平台，本机的
 `windows_amd64_mingw` 构建在核心仓和社区仓都是 404。这也是 §8.13 自己写
-编码器的直接原因。
+编码器、§8.15 自己写解码器的直接原因。
 
 ### 8.13 Arrow IPC 导出（v0.11.0）
 
@@ -831,8 +832,8 @@ decimal（含 HUGEINT → decimal128(38,0)）、list、struct、map、ENUM。
 
 边界：
 
-- 只写不读。读别人的 Arrow 文件仍走 Parquet（`read-parquet`）。
-- 字典按「每个 chunk 重新发一份」处理，不做 delta。
+- 写读已闭合：v0.14.0 起 `read-arrow` 能把这类文件读回来（§8.15）。
+- 字典按「每个 chunk 重新发一份」处理，不做 delta（读侧支持 delta）。
 - **null 槽对应的物理数据不规范化**：Arrow 规定那里的值未定义，DuckDB 会留下
   上一位的残值。所以同一份数据两次写出的文件**语义相同、大小相同、schema 段
   逐字节相同**，但数据段的 null 槽字节可能不同。要逐字节复现得再多做一遍
@@ -902,6 +903,118 @@ $s.create-table('x', $df);                           # 也接 LazyFrame / SQL �
 `Session.new(:sandbox)` 会 `SET enable_external_access=false`。写文件此时必然失败，
 所以在入口就 `die` 并说清原因（"create it with `Duckula::Session.new(:!sandbox)`"），
 而不是让 DuckDB 抛一句 `Cannot access file`。写表不受影响 —— 表不出库。
+
+---
+
+### 8.15 Arrow IPC 读入（v0.14.0）
+
+```raku
+my $df = $s.read-arrow('out.arrow');                     # file 格式
+my $df = $s.read-arrow('out.arrows');                    # stream 格式，自动识别
+my $df = $s.read-arrow('out.arrow', :name<imported>);
+say $s.describe-arrow('out.arrow').gist;                 # 不读数据，只看骨架
+```
+
+#### 为什么只能自己解
+
+DuckDB 没有 `read_arrow()`。能读 Arrow 的只有两条路，都不通：
+
+| 路 | 为什么不行 |
+|---|---|
+| `arrow` 扩展（`scan_arrow_ipc`） | 只发布在标准平台，`windows_amd64_mingw` 拿不到（同 §8.13） |
+| `duckdb_arrow_array_scan` | 已标 DEPRECATED，且要求调用方亲手构造并维护 `ArrowSchema` / `ArrowArray` 的 C 结构树 |
+
+所以走第三条：**解码成 Raku 值 → `CREATE TEMP TABLE` → Appender 灌入**。代价是
+数据过一次解释器（几十万行/秒量级），换来的是没有裸指针、没有废弃 API，且每个
+不支持的类型都能报出**列名 + Arrow 类型**，而不是一句 `scan failed`。
+
+#### FlatBuffers 读的三个点
+
+写侧是从后往前拼，读侧是顺着偏移跳，难点正好互补：
+
+1. **table 的首字段是有符号 soffset**：`vtable = table_pos - int32(table_pos)`。
+   vtable 在低地址侧时 soffset 为正，负值表示 vtable 在 table 之后。取反会读到
+   邻居 table 的字段表 —— 数字照样读得出来，只是全是别人的。
+2. **缺省字段不占字节**：FlatBuffers 不写默认值，所以「字段偏移为 0」必须回落到
+   该字段的**类型默认值**，而不是 0。踩过的两个具体例子：
+   - `FloatingPoint.precision` 默认是 HALF(0)，float16 的字段根本不出现，
+     用 0 当"缺失"会把它误判成别的精度；
+   - `Date.unit` 默认是 MILLISECOND，所以 date32 必须显式读 unit。
+3. **struct vector 与 table vector 不同**：`FieldNode` / `Buffer` / `Block` 是内联
+   的固定宽度结构（16 / 16 / 24 字节），元素本身没有 uoffset；而 `Field` /
+   `KeyValue` 的元素是 uoffset。混用会整天偏移。
+
+#### 词汇表复用：Type union → format 字符串
+
+`ArrowRead` 不重复定义一套类型系统。`type-format($tag, $type)` 把 FlatBuffers 的
+`Type` union 翻译成 Arrow 的 format 字符串（`l` / `u` / `d:18,4,128` / `tsu:` …），
+再交给写侧的 `Duckula::ArrowIPC::parse-format` 归一成 `%(kind => 'fixed')` 这类
+词汇。于是：
+
+- 解码分支与 `walk-node` 的编码分支一一对称（`fixed` / `utf8` / `list` 三种 buffer
+  布局就是全部）；
+- 写出侧修一个 format 解析 bug，读侧自动跟着修 —— v0.14.0 里 `'e'`（half）的
+  precision 是 0 当假值处理导致漏判，就是这一次两边一起暴露出来的。
+
+#### 列存 → Raku 值
+
+```
+定点宽度（int/float/date/time/timestamp/decimal/interval/fixedsizebinary）
+    buffers: [validity, values]
+bool
+    buffers: [validity, bitmaps]
+utf8 / binary / large*
+    buffers: [validity, offsets, data]
+list / large_list
+    buffers: [validity, offsets] + 子节点递归
+struct / map / fixedsize_list
+    明确 die
+```
+
+`validity` 为空（长度 0）表示「这一列没有 NULL」，不能按"剩余字节"推断 ——
+这正是 `Bytes` 要同时带 `base` 与 `len` 的原因：长度为 0 的合法 buffer 和
+"窗口到末尾"是两件事。
+
+节点与 buffer 是两条独立的流，都按**深度优先前序**排列。少消费一个 buffer，
+后面整条流就错位，症状是"某列的值全变成隔壁列的"。所以这里只能严格按 schema 走。
+
+#### 值怎么进 DuckDB
+
+`Appender` 对 `Bool` / `Int` / `Rat` / `Num` / `Str` / `Blob` 有原生绑定，其它
+走 `.Str`。Arrow 的时间和日期在 Raku 侧先转成 `YYYY-MM-DD[ HH:MM:SS.ffffff]` 文本，
+DuckDB 自己 cast；`List` 转成 `[a, b]` 文本（元素是字符串时加单引号并双写转义）。
+
+两处有意的降级：
+
+| Arrow | DuckDB | 原因 |
+|---|---|---|
+| `Interval` | `VARCHAR` | Appender 的 cast 不支持 `VARCHAR -> INTERVAL`（DuckDB 只实现了 SQL 侧的 cast）。压成整数会丢语义：月不是固定天数 |
+| `Duration` | `BIGINT` | 保留原始计数，单位随 format 字符串给出 |
+
+`Decimal` 不走 `Num`：`1.10` 经 double 会变成 `1.1000000000000000888…`。这里用
+Raku 的任意精度 `Int` 拼出十进制文本（4 个 u32 → 128 位有符号整数），
+`DECIMAL(18,4)` 往返后仍是 `DECIMAL(18,4)`。
+
+#### 临时表与命名
+
+`read-arrow` 是**急切**的：字节必须现在解码，表必须现在建。表名默认
+`__duckula_arrow_N`，进程内单调递增，所以两次导入不会互相覆盖；`:$name` 可指定。
+连接一关表就没了 —— 这是与 `read-parquet`（惰性、SQL 谓词、无中间表）最本质的
+区别，也意味着 Frame 不能跨连接使用。
+
+顺便一个坑：`state Int $seq = 0;` 写在 `do { }` 块里时编号会从 1 重来（每次进入
+都可能是新闭包），第二次导入就覆盖了第一次的表。计数器因此放在模块作用域。
+
+#### 怎么验
+
+`t/17-arrow-read.rakutest`（31 项）：
+
+- **自往返**：18 列覆盖全部标量类型 + `LIST` + `BLOB`，读回后逐列比对
+  `describe` 类型字符串，再用 `EXCEPT ALL` 双向比对每一行；
+- **别人的文件**：pyarrow 写一个 3 批次、含字典列 / list 列 / decimal 列的 250 行
+  文件，我们读回来做聚合断言；
+- **坏输入**：缺文件、非 Arrow 字节、截断文件都必须 die 而不是解出垃圾行；
+- **不支持类型**：Struct 的报错必须带列名。
 
 ---
 
@@ -1161,13 +1274,14 @@ duckdb_extract_statements          拆成 N 条
 | 3 | SQL 入口：`duckula.sql` / `Frame.sql`；占位符扫描器；临时视图管理；参数绑定 + 注入网关 | ✅ v0.3.0 完成 |
 | 4 | `LazyFrame` + 计划节点 + `collect`；结构融合；`LazyFrame.sql` | ✅ v0.9.0 完成（借鉴 `Planner`） |
 | 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 ｜ 全部完成：`group-by`+`agg` ✅ v0.6.0；`join` ✅ v0.7.0；`limit` / `slice` / `tail` / `window` ✅ v0.8.0 |
-| 6 | Arrow 导出，与 Python 的 pandas / Polars 交换 | ✅ 基本完成：schema + array ✅ v0.10.0（§8.12）；Arrow IPC 文件（file / stream）✅ v0.11.0（§8.13）。`ArrowArrayStream` 未做（同进程才有效，见 §8.12 末） |
+| 6 | Arrow 导出，与 Python 的 pandas / Polars 交换 | ✅ 完成：schema + array ✅ v0.10.0（§8.12）；Arrow IPC 文件（file / stream）✅ v0.11.0（§8.13）；`ipc-buf` 内存字节出口 ✅ v0.14.0（裸指针的跨进程替代）。`ArrowArrayStream` 仍未做（同进程才有效，见 §8.12 末） |
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | ✅ v0.12.0 完成（§8.14）：`to-parquet` / `to-csv` / `to-table` / `append-to` + `Session.insert`（复用 `Appender`） |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | ✅ v0.13.0 完成（§9.5.6）：解析器判定 + 写动词扫描两层；DB::DuckDB 1.2.0 提供 `DB::DuckDB::Parser` |
+| 9 | Arrow 读入：解 FlatBuffers + 列解码 + 临时表 | ✅ v0.14.0 完成（§8.15）：`read-arrow` / `describe-arrow`，file / stream 双格式，标量 / 字典 / `List<标量>` 全通 |
 
-> v0.13.0 已完成阶段 0–8，主线计划走完。剩下的是可选项：`ArrowArrayStream`
-> （只为同进程零拷贝消费者存在，见 §8.12 末），以及 Arrow 反向读入（现在读别人的
-> Arrow 文件仍走 Parquet）。
+> v0.14.0 已完成阶段 0–9，Arrow 往返闭合（写 §8.13 / 内存字节 §8.12 / 读 §8.15）。
+> 剩下的都是收益递减项：`ArrowArrayStream`（只为同进程零拷贝消费者存在）、
+> `Struct` / `Map` / `FixedSizeList` 的读入、以及写出时 null 槽清零（为了逐字节复现）。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 
@@ -1177,9 +1291,11 @@ duckdb_extract_statements          拆成 N 条
 
 | 用途 | 路径 |
 |---|---|
-| DuckDB 驱动 | `C:\Users\Admin\DB-DuckDB`（v1.0.1） |
+| DuckDB 驱动 | `C:\Users\Admin\DB-DuckDB`（v1.2.0） |
 | 零拷贝列视图 | `lib/DB/DuckDB/ColumnView.rakumod` |
 | Arrow 零拷贝 | `lib/DB/DuckDB/Arrow.rakumod` |
+| Arrow IPC 规范 | <https://arrow.apache.org/docs/format/Columnar.html> · <https://arrow.apache.org/docs/format/Columnar.html#ipc-file-format> |
+| FlatBuffers 格式 | <https://flatbuffers.dev/internals/>（vtable / soffset 那节） |
 | 结果集接口 | `lib/DB/DuckDB/Result.rakumod` |
 | SQL 纯函数 | `C:\Users\Admin\Documents\Trae-CN\temp_20261103_01\ducketl\lib\App\DuckETL\SQL.rakumod` |
 | 计划器 | 同上 `Planner.rakumod` |

@@ -86,6 +86,21 @@ method write-ipc(Str:D $path, Str:D :$format = 'file' --> Nil) {
     Nil;
 }
 
+#| 编码成内存里的 IPC 字节，交给别的进程 / 别的语言读。
+#|
+#| 与 `write-ipc` 的关系：编码逻辑完全同一份，只是 sink 换成 Buf。默认
+#| `stream` 格式，因为内存里没人需要 footer 索引。
+#|
+#|     my Buf $bytes = $df.arrow.ipc-buf;
+#|     # Python: pa.ipc.open_stream(bytes).read_all()
+#|
+#| 这是 C data interface 裸指针的替代品 —— 裸指针只在导出它的进程里有效，
+#| 字节流则能跨进程。要走零拷贝才需要裸指针。
+method ipc-buf(Str:D :$format = 'stream' --> Buf) {
+    self!check-usable('ipc-buf');
+    Duckula::ArrowIPC::ipc-buf(self, :$format);
+}
+
 #| 释放 schema 与背后的 result；幂等。
 method free(--> Nil) {    return if $!freed;
     $!freed = True;

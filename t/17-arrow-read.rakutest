@@ -1,0 +1,204 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::ArrowRead;
+
+# Arrow IPC 入口：把别人写出的 .arrow / .arrows 读成 Frame。
+#
+# 验四层：
+#   1. metadata 解析（格式识别、批次、字段）；
+#   2. 自往返：我们写的文件读回来，**列类型与每一行值**都必须与原来一致；
+#   3. 别人的文件：有 python + pyarrow 就让它写一个多 batch / 字典 / 嵌套
+#      的文件，我们读 —— 这是唯一能证明「读的不是自己造的口径」的方式；
+#   4. 坏输入：缺文件、非 Arrow 字节、截断文件都必须当场 die，而不是
+#      解出一堆垃圾行。
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+
+my $s = duckula;
+my $dir = $*TMPDIR.add("duckula-arrowread-{$*PID}");
+$dir.mkdir;
+
+END { $dir.dir>>.unlink; $dir.rmdir }
+
+plan 31;
+
+# ---------- 自往返：13 种类型 ----------
+# 两行的类型都写全：`union all` 会把「TINYINT ∪ 9」提升成 INTEGER、
+# 把「UBIGINT ∪ 16」提升成 HUGEINT，那时比的就是 union 之后的类型了。
+my $src = $s.sql(q{select
+    1::TINYINT a, 2::SMALLINT b, 3::INTEGER c, 4::BIGINT d,
+    5::UTINYINT e, 6::USMALLINT f, 7::UINTEGER g, 8::UBIGINT h,
+    1.5::FLOAT i, 2.5::DOUBLE j, true k, 'txt' l,
+    1.25::DECIMAL(18,4) m, DATE '2020-01-01' n,
+    TIMESTAMP '2020-01-01 00:00:00' o, TIME '12:00:00' p,
+    [1,2,3] q, '\x41'::BLOB r
+  union all
+    select 9::TINYINT, 10::SMALLINT, 11::INTEGER, 12::BIGINT,
+           13::UTINYINT, 14::USMALLINT, 15::UINTEGER, 16::UBIGINT,
+           3.5::FLOAT, 4.5::DOUBLE, false, null,
+           null, null, null, null, null, null});
+
+my Str $file-path = $dir.add('roundtrip.arrow').Str;
+$src.write-ipc($file-path);
+
+my $info = describe-ipc($file-path);
+is $info<format>, 'file', 'describe-ipc recognises the file format';
+is $info<batches>, 2, 'describe-ipc counts both batches';
+is $info<rows>, 2, 'describe-ipc counts two rows';
+is $info<fields>.elems, 18, 'describe-ipc lists all 18 fields';
+
+my $back = read-arrow($s, $file-path);
+is $back.names.join(','), $src.names.join(','), 'column names survive the round trip';
+is $back.rows.elems, 2, 'row count survives the round trip';
+
+my sub type-list($sql) {
+    $s.sql("describe select * from ($sql)").rows
+      .map({ "{$_[0]}={$_[1]}" }).join(',');
+}
+is type-list($back.relation-sql), type-list($src.relation-sql),
+   'every column keeps its exact SQL type';
+
+my $only-src = $s.sql("(select * from ({$src.relation-sql})) except all "
+                    ~ "(select * from ({$back.relation-sql}))");
+is $only-src.rows.elems, 0, 'no source row is missing after the round trip';
+my $only-back = $s.sql("(select * from ({$back.relation-sql})) except all "
+                     ~ "(select * from ({$src.relation-sql}))");
+is $only-back.rows.elems, 0, 'no extra row appears after the round trip';
+is $s.sql("select count(*) from ({$back.relation-sql}) where l is null").rows[0][0],
+   1, 'NULL stays NULL';
+
+# ---------- stream 格式 ----------
+my Str $stream-path = $dir.add('roundtrip.arrows').Str;
+$src.write-ipc($stream-path, :format<stream>);
+is describe-ipc($stream-path)<format>, 'stream', 'describe-ipc recognises the stream format';
+is read-arrow($s, $stream-path).rows.elems, 2, 'stream file reads back too';
+
+# ---------- 多批次 ----------
+my Str $big-path = $dir.add('big.arrow').Str;
+my $big = $s.sql('select i, i * 2 as j from range(5000) t(i)');
+$big.write-ipc($big-path);
+ok describe-ipc($big-path)<batches> > 1, 'a 5000-row result spans several batches';
+
+my $big-back = read-arrow($s, $big-path);
+is $big-back.rows.elems, 5000, 'rows from every batch are concatenated';
+is $s.sql("select sum(i) from ({$big-back.relation-sql})").rows[0][0],
+   12497500, 'aggregate over all batches is correct';
+
+# ---------- 字典编码（DuckDB 的 ENUM） ----------
+$s.conn.execute("create type ar_mood as enum ('sad','ok','happy')");
+my Str $enum-path = $dir.add('enum.arrow').Str;
+$s.sql(q{select 'ok'::ar_mood m, 'sad'::ar_mood n from range(3)})
+  .write-ipc($enum-path);
+
+is describe-ipc($enum-path)<fields>[0].dict-id, 0,
+   'an ENUM column is reported as dictionary-encoded';
+my $enum-back = read-arrow($s, $enum-path);
+is $s.sql("select count(*) from ({$enum-back.relation-sql}) where m = 'ok'").rows[0][0],
+   3, 'dictionary indices resolve to their values';
+
+# ---------- 空结果 ----------
+my Str $empty-path = $dir.add('empty.arrow').Str;
+$s.sql(q{select 1::BIGINT a, 'x' b where false}).write-ipc($empty-path);
+my $empty-back = read-arrow($s, $empty-path);
+is $empty-back.rows.elems, 0, 'an empty file yields an empty frame';
+is $empty-back.names.elems, 2, 'an empty file still declares its columns';
+is type-list($empty-back.relation-sql), 'a=BIGINT,b=VARCHAR',
+   'an empty file still declares its types';
+
+# ---------- 临时表命名 ----------
+my $first  = read-arrow($s, $file-path);
+my $second = read-arrow($s, $file-path);
+isnt $first.relation-sql, $second.relation-sql,
+     '每读一次就换一张临时表，两次导入互不覆盖';
+is read-arrow($s, $file-path, :name<my_import>).relation-sql,
+   'SELECT * FROM "my_import"', ':$name 指定表名';
+
+# ---------- 坏输入 ----------
+ok dies({ read-arrow($s, $dir.add('nope.arrow').Str) }), 'a missing file dies';
+my $junk = $dir.add('junk.arrow');
+$junk.spurt('hello world, definitely not arrow');
+ok dies({ read-arrow($s, $junk.Str) }), 'non-Arrow bytes die';
+my Buf $raw = $file-path.IO.slurp(:bin);
+my $cut = $dir.add('cut.arrow');
+$cut.spurt($raw[^100]);
+ok dies({ read-arrow($s, $cut.Str) }), 'a truncated file dies instead of guessing';
+
+# ---------- 用 pyarrow 写的文件（外部实现当裁判） ----------
+{
+    my $has-pyarrow = (try {
+        my $p = run('python', '-c', 'import pyarrow', :out, :err);
+        $p.exitcode == 0;
+    }) // False;
+
+    if $has-pyarrow {
+        my Str $py-path = $dir.add('from-pyarrow.arrow').Str;
+        my Str $script = $dir.add('gen.py').Str;
+        # 用 `Q:to/…/`（不插值）：Python 代码里满是 `{}`，`qq` 会把它们
+        # 当成 Raku 代码块去编译。路径改走 argv。
+        $script.IO.spurt(Q:to/PY/);
+import datetime, decimal
+import sys
+import pyarrow as pa
+import pyarrow.ipc as ipc
+
+out = sys.argv[1]
+schema = pa.schema([
+    ('id', pa.int64()),
+    ('name', pa.string()),
+    ('mood', pa.dictionary(pa.int8(), pa.string())),
+    ('tags', pa.list_(pa.int32())),
+    ('price', pa.decimal128(18, 4)),
+])
+rows = [{
+    'id': i,
+    'name': None if i % 7 == 0 else 'n%d' % i,
+    'mood': ['sad', 'ok', 'happy'][i % 3],
+    'tags': [i, i + 1],
+    'price': decimal.Decimal('1.2345'),
+} for i in range(250)]
+table = pa.Table.from_pylist(rows, schema=schema)
+with ipc.new_file(out, schema) as w:
+    for b in table.to_batches(max_chunksize=100):
+        w.write_batch(b)
+PY
+        my $gen = run('python', $script, $py-path, :out, :err);
+        is $gen.exitcode, 0, 'pyarrow writes a three-batch test file';
+
+        my $py-back = read-arrow($s, $py-path);
+        is $py-back.rows.elems, 250, 'pyarrow file: every row is read';
+
+        my $agg = $s.sql("select count(name) nn, sum(id) sid, sum(price) sp,
+                                 sum(len(tags)) sl, count(distinct mood) nm
+                          from ({$py-back.relation-sql})").rows[0];
+        is $agg[0], 214, 'pyarrow file: NULLs in the string column are kept';
+        is $agg[1], 31125, 'pyarrow file: integers are exact';
+        is $agg[4], 3, 'pyarrow file: dictionary column has 3 distinct values';
+
+        # Struct 是明确不支持的：报错信息必须指出列名与类型
+        my Str $struct-path = $dir.add('struct.arrow').Str;
+        my Str $struct-py = $dir.add('struct.py').Str;
+        $struct-py.IO.spurt(Q:to/SPY/);
+import sys
+import pyarrow as pa
+import pyarrow.ipc as ipc
+
+out = sys.argv[1]
+schema = pa.schema([('s', pa.struct([('x', pa.int32()), ('y', pa.string())]))])
+t = pa.Table.from_pylist([{'s': {'x': 1, 'y': 'a'}}], schema=schema)
+with ipc.new_file(out, schema) as w:
+    w.write_table(t)
+SPY
+        run('python', $struct-py, $struct-path, :out, :err);
+        try { read-arrow($s, $struct-path) };
+        ok $!.defined && $!.message.contains("column 's'"),
+           'an unsupported Struct column names the column';
+    }
+    else {
+        skip 'python/pyarrow not available', 6;
+    }
+}

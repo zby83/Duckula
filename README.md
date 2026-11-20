@@ -96,9 +96,13 @@ $arrow.free;
 $df.write-ipc('out.arrow');                              # file 格式（.arrow/.feather）
 $df.write-ipc('out.arrows', :format<stream>);            # stream 格式，适合管道
 
+#     不想落盘？直接拿字节（默认 stream 格式）
+my Buf $bytes = $df.ipc-buf;
+
 #     Python 侧：
 #     >>> import pyarrow.ipc as ipc
 #     >>> ipc.open_file('out.arrow').read_all().to_pydict()
+#     >>> ipc.open_stream(bytes).read_all()          # 读 ipc-buf 的产物
 
 # 13. 写出去：Parquet / CSV / 真表（数据不出 DuckDB，返回行数）
 $df.to-parquet('out.parquet');                    # 默认 zstd
@@ -116,11 +120,37 @@ $s.classify('SELECT 1');                              # (SELECT)
 $s.classify('SELECT 1; CREATE TABLE t(a INT)');       # (SELECT CREATE)
 $s.classify('PRAGMA database_list');                  # (SELECT)
 $s.sql('INSTALL arrow');                              # 拒：DuckDB parsed it as LOAD
+
+# 15. 读 Arrow IPC：别人（pyarrow / Polars / Duckula 自己）写的文件
+my $raw = $s.read-arrow('out.arrow');                    # file 格式
+my $raw2 = $s.read-arrow('out.arrows');                  # stream 格式，自动识别
+my $raw3 = $s.read-arrow('out.arrow', :name<imported>);  # 指定临时表名
+
+#     数据落进一张 TEMP 表：连接一关就没了，Frame 不能跨连接用
+say $raw.rows;                                           # 已经解好的行
+say $raw.filter(col('amount') > 100).rows;               # 之后的算子照常交给 DuckDB
+
+#     只想看看文件里是什么，不读数据：
+say $s.describe-arrow('out.arrow').gist;                 # format/batches/rows/fields
+#     # 每个字段的 name:format 摘要也能单看：
+say $s.describe-arrow('out.arrow')<fields>>>.gist.join(' | ');
 ```
 
 Arrow IPC 的字节由 Duckula 自己编码（一个最小 FlatBuffers 构造器 + Arrow 的
 Message/Schema/File 布局），**不需要 DuckDB 的 `arrow` 扩展**。覆盖基本类型、
 decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 DictionaryBatch）。
+
+读侧（`Duckula::ArrowRead`）是同一套词汇表反着用：FlatBuffers 的 `Type` union 先
+翻译成 Arrow format 字符串，再交给写侧的 `parse-format` 归一，所以解码分支与编码
+分支一一对称。DuckDB 没有内置的 `read_arrow`（`arrow` 扩展没有 mingw 构建），因此
+这里走「解码成 Raku 值 → `CREATE TEMP TABLE` → Appender 灌入」：没有裸指针、没有
+废弃的 `duckdb_arrow_array_scan`，每个不支持的类型都能报出**列名 + Arrow 类型**。
+标量与 `List<标量>` 全部支持；`Struct` / `Map` / `FixedSizeList` / `Union` 明确报错。
+两处有意的降级：Arrow 的 `Interval` 落成文本（Appender 的 cast 不支持 VARCHAR→INTERVAL），
+`Duration` 落成 `BIGINT`（保留原始计数）。
+
+`ipc-buf` 是 C data interface 裸指针的**跨进程替代品**：指针只在导出它的进程里有
+效，而 IPC 字节可以塞进管道、交给 `Inline::Python` 里的 `pa.ipc.open_stream(...)`。
 
 默认拒绝写操作，而且这个判定**来自 DuckDB 自己的解析器**，不是文本匹配：
 `duckdb_extract_statements` 拆语句、`duckdb_prepared_statement_type` 定类型、
@@ -154,6 +184,15 @@ decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 Diction
 
 ## 状态
 
+- **v0.14.0**：Arrow 往返闭合 —— `ipc-buf` 与 `read-arrow`。
+  `Frame.ipc-buf` / `LazyFrame.ipc-buf` / `Arrow.ipc-buf` 把结果编码成内存里的
+  IPC 字节（默认 stream 格式），与 `write-ipc` 共用同一份编码逻辑、字节逐位相同；
+  这是 C data interface 裸指针的跨进程替代。`Session.read-arrow` 反过来：
+  `Duckula::ArrowRead` 解 FlatBuffers（table/vtable、Schema、RecordBatch、
+  DictionaryBatch、Footer），把列 buffer 解码成 Raku 值，再建 TEMP 表用 Appender
+  灌进去。file / stream 两种格式、多批次、字典（含 delta）、`List<标量>` 全部支持，
+  标量类型往返后**列类型与值都精确一致**。`describe-ipc` 只读骨架不读数据。
+  共 634 项回归测试。
 - **v0.13.0**：阶段 8 收口 —— 判定改由 DuckDB 自己的解析器给出。
   `duckdb_extract_statements` 拆语句、`duckdb_prepared_statement_type` 定类型、
   `duckdb_nparams` 数参数，替换掉前缀启发式与数问号。类型白名单之外再加一层写动词

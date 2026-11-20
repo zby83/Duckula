@@ -309,7 +309,9 @@ my constant %TIME-UNIT   = ('s' => 0, 'm' => 1, 'u' => 2, 'n' => 3);
 #| 把一个 Arrow format 字符串解析成构造 Type table 需要的全部信息。
 #|
 #| `kind` 决定 body 里怎么算 buffer 长度，`tag` 决定 Message 里写哪种 Type。
-sub parse-format(Str:D $f --> Hash) {
+#| 读侧（`Duckula::ArrowRead`）反着用同一个函数：从 FlatBuffers 的 Type
+#| union 拼出 format 字符串，再交给它统一成同一套 `kind` 词汇。
+our sub parse-format(Str:D $f --> Hash) {
     return %(tag => 1, kind => 'null')                    if $f eq 'n';
     return %(tag => 6, kind => 'bool')                    if $f eq 'b';
     return %(tag => 5, kind => 'utf8', width => 4)        if $f eq 'u';
@@ -325,9 +327,14 @@ sub parse-format(Str:D $f --> Hash) {
         return %(tag => 2, kind => 'fixed', bitwidth => $bw,
                  signed => $sgn, bytes => $bw div 8);
     }
-    if %FLOAT-CODES{$f} -> $p {
-        my Int $bytes = $p == 0 ?? 2 !! ($p == 1 ?? 4 !! 8);
-        return %(tag => 3, kind => 'fixed', precision => $p, bytes => $bytes);
+    # 注意：HALF 的 precision 是 0，所以不能写 `if %FLOAT-CODES{$f} -> $p`
+    # —— 那个 0 是假值，会把 'e' 漏进下面的 die。也不能写
+    # `if %FLOAT-CODES{$f}.defined -> $p` —— 那绑定的是 defined 的返回值
+    # （True），不是映射出来的 precision。
+    my $prec = %FLOAT-CODES{$f};
+    if $prec.defined {
+        my Int $bytes = $prec == 0 ?? 2 !! ($prec == 1 ?? 4 !! 8);
+        return %(tag => 3, kind => 'fixed', precision => $prec, bytes => $bytes);
     }
 
     return %(tag => 8, kind => 'fixed', unit => 0, bytes => 4) if $f eq 'tdD';
@@ -781,7 +788,7 @@ sub walk-node($sch, $col, BodyAcc $body --> Nil) {
 }
 
 # ============================================================
-# 对外：写文件
+# 对外：写文件 / 写字节
 # ============================================================
 
 my constant MAGIC = Buf.new(0x41, 0x52, 0x52, 0x4F, 0x57, 0x31);   # "ARROW1"
@@ -792,14 +799,14 @@ sub encapsulated(Buf $meta --> Buf) {
     $head ~ $meta;
 }
 
-#| 把一张 Arrow 视图写成 IPC 文件 / 字节流。
+#| 把一张 Arrow 视图编码成 IPC 字节流，一块一块交给 `&sink`。
 #|
 #| 参数用鸭子类型（只需要 `.schema` 和 `.chunks(&code)`），不 `use`
 #| Duckula::Arrow —— 那个模块会反过来 use 本模块。
 #|
-#|     write-ipc($arrow, 'x.arrow');                  # file 格式（默认）
-#|     write-ipc($arrow, 'x.arrows', :format<stream>); # stream 格式
-our sub write-ipc($arrow, Str:D $path, Str:D :$format = 'file' --> Nil) {
+#| 落盘还是留在内存由 sink 决定，编码逻辑只此一份：`write-ipc` 把块写进
+#| 文件句柄，`ipc-buf` 把块追加进 Buf。
+sub emit-ipc($arrow, Str:D $format, &sink --> Nil) {
     die "arrow-ipc: unknown format '$format' (file|stream)"
         unless $format eq 'file' || $format eq 'stream';
 
@@ -812,17 +819,14 @@ our sub write-ipc($arrow, Str:D $path, Str:D :$format = 'file' --> Nil) {
     my %dict-info;
     for @dicts -> %d { %dict-info{%d<node-addr>} = %d; }
 
-    my $fh = $path.IO.open(:w, :bin);
     my Int $pos = 0;
     my @blocks;
     my @dict-blocks;
 
     my sub put(Buf $b --> Nil) {
-        $fh.write($b);
+        sink($b);
         $pos += $b.elems;
     }
-
-    LEAVE { $fh.close if $fh.defined }
 
     # file 格式开头是 magic + 2 字节补零（magic 本身 6 字节）
     put(MAGIC ~ Buf.new(0, 0)) if $is-file;
@@ -879,4 +883,32 @@ our sub write-ipc($arrow, Str:D $path, Str:D :$format = 'file' --> Nil) {
         put(Buf.new(0xFF, 0xFF, 0xFF, 0xFF) ~ le-bytes(0, 4));
     }
     Nil;
+}
+
+#| 把一张 Arrow 视图写成 IPC 文件。
+#|
+#|     write-ipc($arrow, 'x.arrow');                   # file 格式（默认）
+#|     write-ipc($arrow, 'x.arrows', :format<stream>); # stream 格式
+our sub write-ipc($arrow, Str:D $path, Str:D :$format = 'file' --> Nil) {
+    my $fh = $path.IO.open(:w, :bin);
+    LEAVE { $fh.close if $fh.defined }
+    emit-ipc($arrow, $format, -> Buf $b { $fh.write($b) });
+    Nil;
+}
+
+#| 把一张 Arrow 视图编码成内存里的 IPC 字节。
+#|
+#| 这是给**别的进程**的出口。C data interface 的裸指针只在本进程有效，
+#| 而 IPC 字节是可以塞进管道、写进 socket、交给 `Inline::Python` 的：
+#|
+#|     my Buf $bytes = $df.arrow.ipc-buf;      # stream 格式（默认）
+#|     # Python: pa.ipc.open_stream(bytes).read_all()
+#|
+#| 默认 `stream` 而不是 `file`：在内存里没人需要 footer 索引，而 stream
+#| 格式的开销就是每条 message 一个 8 字节前缀，另外省掉收尾的 magic 和
+#| footer。要随机访问才显式 `:format<file>`。
+our sub ipc-buf($arrow, Str:D :$format = 'stream' --> Buf) {
+    my Buf $out = Buf.new;
+    emit-ipc($arrow, $format, -> Buf $b { $out.append($b) });
+    $out;
 }

@@ -22,7 +22,7 @@ $dir.mkdir;
 
 END { $dir.dir>>.unlink; $dir.rmdir }
 
-plan 26;
+plan 32;
 
 my $base = $d.sql(q{select * from (values
     (1::BIGINT, 'a', 1.5::DOUBLE, true,  DATE '2020-01-02'),
@@ -149,6 +149,26 @@ my $base = $d.sql(q{select * from (values
     ok $pq.IO.s > 0, 'enum file is non-empty';
 }
 
+# ---------- 内存字节出口（ipc-buf） ----------
+{
+    my $a = $base.arrow;
+    my Buf $stream = $a.ipc-buf;
+    ok $stream.elems > 0, 'ipc-buf returns bytes';
+
+    # stream 格式以 EOS 收尾：ffffffff + 长度 0
+    is $stream[*-8 .. *-1].list, (0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0),
+       'stream bytes end with the end-of-stream marker';
+
+    my Buf $file = $a.ipc-buf(:format<file>);
+    is $file[^6].list, 'ARROW1'.ords.List, 'file bytes start with the ARROW1 magic';
+
+    my $p = $dir.add('buf-vs-disk.arrows').Str;
+    $a.write-ipc($p, :format<stream>);
+    is $stream.list eqv slurp($p, :bin).list, True,
+       'ipc-buf and write-ipc produce identical bytes';
+    $a.free;
+}
+
 # ---------- 用 pyarrow 当裁判 ----------
 {
     my $has-pyarrow = (try {
@@ -176,8 +196,23 @@ print(t.to_pydict()["s"] == ["a","bb",None])
         is @lines[1], 'id,s,f,b,dt', 'pyarrow sees the column names';
         is @lines[2], 'True', 'pyarrow reads the integer column';
         is @lines[3], 'True', 'pyarrow reads NULLs in the string column';
+
+        # ipc-buf 的字节交给 pyarrow 的 stream 读器 —— 这条路径不碰裸指针，
+        # 是真正的跨进程入口。
+        my $sp = $dir.add('verify.arrows').Str;
+        $sp.IO.spurt($base.ipc-buf);
+        my $code2 = qq{
+import pyarrow.ipc as ipc
+t = ipc.open_stream(r"$sp").read_all()
+print(t.num_rows)
+print(t.to_pydict()["f"] == [1.5, 2.5, None])
+};
+        my $p2 = run('python', '-c', $code2, :out, :err);
+        my @l2 = $p2.out.lines;
+        is @l2[0], '3', 'pyarrow open_stream reads ipc-buf bytes';
+        is @l2[1], 'True', 'pyarrow open_stream gets the same values';
     }
     else {
-        skip 'python/pyarrow not available', 4;
+        skip 'python/pyarrow not available', 6;
     }
 }

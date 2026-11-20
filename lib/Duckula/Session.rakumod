@@ -6,6 +6,7 @@ use Duckula::Frame;
 use Duckula::LazyFrame;
 use Duckula::Plan;
 use Duckula::Write;
+use Duckula::ArrowRead;
 use Duckula::X::Frame;
 
 #| 一次数据分析会话：一个 DuckDB 连接 + 小写入口 `$session.sql(...)`。
@@ -119,6 +120,34 @@ class Duckula::Session {
             session => self,
             plan    => plan-source('SELECT * FROM read_parquet(?)', $path),
         );
+    }
+
+    #| 读 Arrow IPC 文件（`.arrow` / `.arrows`）。
+    #|
+    #|   my $df = $s.read-arrow('out.arrow');
+    #|   my $df = $s.read-arrow('out.arrows');            # stream 格式
+    #|   my $df = $s.read-arrow('out.arrow', :name<raw>); # 指定临时表名
+    #|
+    #| 与上面两个读入口不同，这条**不是 SQL 谓词**：DuckDB 没有内置的
+    #| `read_arrow`（Arrow 读取要靠没有 mingw 构建的 `arrow` 扩展），所以
+    #| 字节由 `Duckula::ArrowRead` 自己解，解出的行再灌进一张临时表。因此
+    #| 它是急切的 —— Arrow 必须现在就解码，表也就必须现在就建。连接一关，
+    #| 表跟着消失，Frame 不能跨连接使用。
+    method read-arrow(Str:D $path, Str :$name --> Duckula::Frame) {
+        $name.defined
+            ?? Duckula::ArrowRead::read-arrow(self, $path, :$name)
+            !! Duckula::ArrowRead::read-arrow(self, $path);
+    }
+
+    #| 只看一个 IPC 文件的骨架，不读数据。
+    #|
+    #| 返回 `%(format, batches, rows, fields)`；`fields` 是每个字段的
+    #| `name:format` 摘要，`dict-id` 非空说明那列是字典编码的。
+    #|
+    #|   $s.describe-arrow('out.arrow');
+    #|   # {format => file, batches => 2, rows => 4096, fields => [...]}
+    method describe-arrow(Str:D $path --> Hash) {
+        Duckula::ArrowRead::describe-ipc($path);
     }
 
     #| 执行一条**会改数据**的语句，返回受影响行数。
