@@ -1,0 +1,43 @@
+{
+  "name": "Duckula",
+  "version": "0.3.0",
+  "auth": "zef:skyter10086",
+  "authors": [
+    "skyter10086"
+  ],
+  "api": "1",
+  "raku": "6.d",
+  "description": "pandas/Polars-flavoured DataFrame API on DuckDB",
+  "license": "Artistic-2.0",
+  "source-url": "https://gitee.com/skyter10086/duckula.git",
+  "support": {
+    "bugtracker": "https://gitee.com/skyter10086/duckula/issues",
+    "source": "https://gitee.com/skyter10086/duckula.git"
+  },
+  "tags": [
+    "dataframe",
+    "duckdb",
+    "pandas",
+    "polars",
+    "olap",
+    "data-analysis"
+  ],
+  "depends": [
+    "DB::DuckDB:ver<1.0.1+>",
+    "DB:ver<0.5+>",
+    "Alien::Libduckdb:ver<1.1.0>"
+  ],
+  "test-depends": [
+    "Test"
+  ],
+  "provides": {
+    "Duckula": "lib/Duckula.rakumod",
+    "Duckula::SQL": "lib/Duckula/SQL.rakumod",
+    "Duckula::Guard": "lib/Duckula/Guard.rakumod",
+    "Duckula::Session": "lib/Duckula/Session.rakumod",
+    "Duckula::Frame": "lib/Duckula/Frame.rakumod",
+    "Duckula::X::Guard": "lib/Duckula/X/Guard.rakumod",
+    "Duckula::X::SQL": "lib/Duckula/X/SQL.rakumod",
+    "Duckula::X::Frame": "lib/Duckula/X/Frame.rakumod"
+  }
+}

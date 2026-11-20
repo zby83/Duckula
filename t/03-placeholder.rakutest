@@ -1,0 +1,90 @@
+use Test;
+use Duckula::SQL;
+use Duckula::X::SQL;
+
+my $V = '__duckula_view_1';
+
+# ============ replace-bare-ident：该换的 ============
+is replace-bare-ident('select * from self', 'self', $V),
+    "select * from $V", '裸表名';
+
+is replace-bare-ident('select self.city from self', 'self', $V),
+    "select $V.city from $V", '限定列 + 表名';
+
+is replace-bare-ident('select * from self a join self b on a.id = b.id', 'self', $V),
+    "select * from $V a join $V b on a.id = b.id", '两次引用全换';
+
+is replace-bare-ident('select * from SELF', 'self', $V),
+    "select * from $V", '大小写不敏感（SQL 标识符本来就不区分）';
+
+is replace-bare-ident('select * from Self where self.x > 1', 'self', $V),
+    "select * from $V where $V.x > 1", '混合大小写';
+
+is replace-bare-ident('select self', 'self', $V),
+    "select $V", '行尾';
+
+# ============ 该跳过的 ============
+is replace-bare-ident(q{select 'self' as tag from t}, 'self', $V),
+    q{select 'self' as tag from t}, '单引号字符串字面量';
+
+is replace-bare-ident(q{select 'it''s self' as s from t}, 'self', $V),
+    q{select 'it''s self' as s from t}, '带双写单引号转义的字符串';
+
+is replace-bare-ident(q{select "self" from t}, 'self', $V),
+    q{select "self" from t}, '双引号标识符（列名）';
+
+is replace-bare-ident("select 1 -- from self", 'self', $V),
+    "select 1 -- from self", '行注释';
+
+is replace-bare-ident('select /* self */ 1', 'self', $V),
+    'select /* self */ 1', '块注释';
+
+is replace-bare-ident('select $$ self $$ as x', 'self', $V),
+    'select $$ self $$ as x', '$$ 美元引用';
+
+is replace-bare-ident('select $tag$ self $tag$ as x', 'self', $V),
+    'select $tag$ self $tag$ as x', '带标签的美元引用';
+
+# ============ 词边界 ============
+is replace-bare-ident('select * from selfish', 'self', $V),
+    'select * from selfish', '后边界：selfish 不动';
+
+is replace-bare-ident('select * from myself', 'self', $V),
+    'select * from myself', '前边界：myself 不动';
+
+is replace-bare-ident('select t.self from t', 'self', $V),
+    'select t.self from t', '前边界是点：限定的列名 self 不动';
+
+is replace-bare-ident('select self_1 from t', 'self', $V),
+    'select self_1 from t', '后边界是下划线：self_1 不动';
+
+# ============ 不碰占位符 ============
+is replace-bare-ident('select ? from self', 'self', $V),
+    "select ? from $V", '问号占位符不受影响';
+
+is replace-bare-ident('select * from self where a = ?', 'self', $V),
+    "select * from $V where a = ?", '表名换、占位符留';
+
+# ============ render-bindings ============
+is render-bindings('select * from t where a = ? and b = ?', (1, "x'y")),
+    "select * from t where a = 1 and b = 'x''y'", '按序内联并转义';
+
+is render-bindings("select '?' as q, ? as v", (42,)),
+    "select '?' as q, 42 as v", '字符串里的 ? 不算占位符';
+
+is render-bindings('select 1', ()),
+    'select 1', '无参数原样返回';
+
+is render-bindings('select * from t where a = ?', (True,)),
+    'select * from t where a = true', '布尔字面量';
+
+is render-bindings('select * from t where a = ?', (Nil,)),
+    'select * from t where a = NULL', 'Nil -> NULL';
+
+throws-like { render-bindings('select ?', ()) },
+    Duckula::X::SQL, '占位符多于实参';
+
+throws-like { render-bindings('select 1', (2,)) },
+    Duckula::X::SQL, '实参多于占位符';
+
+done-testing;

@@ -1,0 +1,2 @@
+# 统一用 LF：Raku 源码在 MoarVM / rakupp 两个后端上都不该有 CRLF 噪音
+* text=auto eol=lf

@@ -1,0 +1,53 @@
+use Test;
+use Duckula::SQL;
+
+# ============ 标识符 ============
+is quote-ident('amount'), '"amount"', '普通标识符加双引号';
+is quote-ident('a"b'), '"a""b"', '内部双引号被双写';
+is quote-ident('金额'), '"金额"', 'CJK 标识符';
+is quote-ident('amount"; DROP TABLE t; --'),
+   '"amount""; DROP TABLE t; --"',
+   '注入串退化为一个合法标识符';
+
+# ============ 字面量 ============
+is sql-literal(True), 'true', '布尔字面量';
+is sql-literal(42), '42', '整数字面量';
+is sql-literal(1.5), '1.5', '浮点字面量';
+is sql-literal("it's"), "'it''s'", '单引号被双写';
+is sql-literal(<a b>), "['a', 'b']", '数组字面量';
+
+# ============ 占位符计数 ============
+is placeholder-count('select * from t where a = ?'), 1, '一个裸占位符';
+is placeholder-count('select ? + ?'), 2, '两个裸占位符';
+is placeholder-count("select '?' as q"), 0, '字符串里的问号不算';
+is placeholder-count('select "?" from t'), 0, '引号标识符里的问号不算';
+is placeholder-count("select 1 -- ?\n"), 0, '行注释里的问号不算';
+is placeholder-count('select /* ? */ 1'), 0, '块注释里的问号不算';
+is placeholder-count('select $$ ? $$'), 0, '美元引用里的问号不算';
+is placeholder-count('select $tag$ ? $tag$'), 0, '带标签的美元引用里的问号不算';
+is placeholder-count('select $1 + ?'), 1, '位置参数 $1 不算占位符';
+is placeholder-count("select 'it''s ?' || ?"), 1, '转义引号字符串里的问号不算';
+
+# ============ 语句计数 ============
+is statement-count('select 1'), 1, '单语句';
+is statement-count('select 1;'), 1, '尾分号不算第二条';
+is statement-count('select 1; select 2'), 2, '两条语句';
+is statement-count("select ';'"), 1, '字符串里的分号不算';
+is statement-count('select 1 -- ;'), 1, '注释里的分号不算';
+is statement-count(';;'), 0, '只有分号 = 零条语句';
+
+# ============ 只读判定 ============
+ok is-readonly-sql('select * from t'), 'SELECT';
+ok is-readonly-sql('WITH x AS (SELECT 1) SELECT * FROM x'), 'WITH ... SELECT';
+ok is-readonly-sql('VALUES (1)'), 'VALUES';
+ok is-readonly-sql('FROM t'), 'FROM 简写';
+ok is-readonly-sql("select 'drop table t'"), '字符串里的危险词不触发';
+
+nok is-readonly-sql('drop table t'), 'DROP';
+nok is-readonly-sql('DELETE FROM t'), 'DELETE';
+nok is-readonly-sql('insert into t values (1)'), 'INSERT';
+nok is-readonly-sql('WITH x AS (SELECT 1) DELETE FROM t'), 'CTE 包裹的写操作';
+nok is-readonly-sql('EXPLAIN ANALYZE DELETE FROM t'), 'EXPLAIN ANALYZE 会真执行';
+nok is-readonly-sql('copy (select 1) to \'/tmp/x\''), 'COPY ... TO';
+
+done-testing;

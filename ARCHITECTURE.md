@@ -1,0 +1,464 @@
+# Duckula 架构设计
+
+> pandas / Polars 风格的 DataFrame API，跑在 DuckDB 上，用 Raku 写。
+
+---
+
+## 1. 定位
+
+一句话：**Duckula 是 DuckDB 之上的关系算子层与表达式层，对外提供 pandas 和 Polars 两种风味的 API。**
+
+明确**不写**的三件事：
+
+| 不写 | 因为已经有 |
+|---|---|
+| DuckDB FFI / NativeCall 绑定 | `DB::DuckDB::Native`（632 行，C API 全覆盖） |
+| 列式内存模型与零拷贝取值 | `DB::DuckDB::ColumnView`（806 行） |
+| 计算引擎（filter / join / groupby 的实现） | DuckDB 本身就是引擎，翻译成 SQL 交给它 |
+
+明确**只写**的三件事：
+
+1. **表达式系统**（`col("x") + 1` 这类，惰性构建）
+2. **关系算子 → SQL 的编译**（`filter/select/group-by/join/sort/limit`）
+3. **三种入口**（pandas 的 eager 风格 + Polars 的 lazy 风格 + 直接写 SQL）
+
+这个边界的意义：**Duckula 不拥有任何一行数据**。数据永远在 DuckDB 的向量里，Duckula 只拥有"下一步算什么"的描述。
+
+---
+
+## 2. 命名
+
+`Duckula` = **Duck** + **Dracula** 的混成词，取自 1988 年 Cosgrove Hall 动画《Count Duckula》（内地译《怪鸭历险记》，92 年江苏台引进）。
+
+选它的四个理由：
+
+- **Duck** 直接指向 DuckDB，比 `Panduck` 之类只含半只鸭的名字更纯。
+- 词本身就是混成词，天然隐喻"同时兼容两套 API 的缝合体"。
+- 角色设定是家族里的**异类**——素食吸血鬼、不吸血、怕血、讨厌阴森城堡、"不是传统吸血鬼"。这正是"一个不像传统 DataFrame 库的 DataFrame 库"。
+- 无命名冲突：`panduck` 已被 DuckDB 官方社区扩展占用（`INSTALL panduck FROM community`），且 npm / crates.io 各有同名包；`Duckula` 干净。
+
+家族命名：`DB::DuckDB`（驱动）→ `App::DuckETL`（ETL 应用）→ `Duckula`（DataFrame API），三者构成 `Duck*` 系列。
+
+---
+
+## 3. 分层
+
+```
+┌─────────────────────────────────────────────────────────┐
+│ Duckula · 新建                                          │
+│                                                         │
+│   ┌──────────────────┐      ┌──────────────────┐        │
+│   │ Frame / Series   │      │ Expr / LazyFrame │        │
+│   │ pandas 风格门面   │      │ 惰性计划 + SQL 生成│        │
+│   └──────────────────┘      └──────────────────┘        │
+│   ─────────────────────────────────────────────────     │
+│   借鉴 DuckETL：Planner 拓扑排序 · SQL 纯函数 · Step 模型 │
+└──────────────────────────┬──────────────────────────────┘
+                           │  only SQL strings
+┌──────────────────────────▼──────────────────────────────┐
+│ DB::DuckDB 1.0.1 · 直接 use，零改动                      │
+│                                                         │
+│  Result · ColumnView   │   Arrow   │  Appender · Parquet │
+│  零拷贝列视图           │  零拷贝嵌套│  批量写与落盘       │
+└─────────────────────────────────────────────────────────┘
+```
+
+关键约束：**层间只传 SQL 字符串和 Result 引用**，不传数据副本。
+
+---
+
+## 4. 直接复用清单（`use` 即可）
+
+| Duckula 需要 | 从 DB::DuckDB 取 | 备注 |
+|---|---|---|
+| 连接 / 查询 / 执行 | `DB::DuckDB.new(...).connect` → `.query` / `.execute` | 支持 `:stream` 流式结果 |
+| 列数据（零拷贝） | `Result.column-views` → `ColumnView` | 数值型直读向量内存 |
+| 单列取值 | `Result.column($idx)` | 装箱 Array，慢但通用 |
+| 标量聚合 | `ColumnView.sum/min/max/count/mean` | **禁止自己写循环** |
+| 窗口切片 | `ColumnView.slice($from, $count)` | 返回新 view |
+| 空值判定 | `ColumnView.is-null($i)` | |
+| 嵌套类型遍历 | `DB::DuckDB::Arrow` | LIST/STRUCT/MAP 递归，不 stringify |
+| 批量写入 | `Appender.append-rows` / `Connection.insert-rows` | |
+| Parquet 读写 | `Connection.read-parquet` / `write-parquet` / `parquet-schema` | |
+| DBIish 互通 | `DB::DuckDB::Bridge` | 若 Duckula 要暴露到 DB 接口 |
+| 元信息 | `Result.names` / `column-types` | 列名与 SQL 类型 |
+
+---
+
+## 5. 借鉴设计（模式复用，非代码复用）
+
+### 5.1 SQL-first + 惰性计划
+
+DuckETL 的 `App::DuckETL::Planner`（553 行）已验证这条路：Step 建模 → 拓扑排序 → 生成 SQL → Executor 执行。
+
+Duckula 照此建模 LazyFrame：
+
+```
+LazyFrame.filter(expr)   → 计划节点（不入库）
+LazyFrame.group-by(col)  → 计划节点
+LazyFrame.sort(col)      → 计划节点
+LazyFrame.collect        → 编译成一条 SQL，一次执行
+```
+
+红利：
+- 零计算代码，`join/groupby/window` 全部由 DuckDB 执行器完成。
+- 天然支持 lazy，且能做谓词下推这类优化（把 `filter` 压到 `read-csv` 里）。
+- 大表不物化，内存只受 DuckDB 控制。
+
+### 5.2 `App::DuckETL::SQL` 纯函数层（必须复用）
+
+412 行纯函数、无 I/O、无连接句柄：
+
+- `quote-ident(Str)` — 双引号包裹并转义内部 `"`
+- `sql-literal($value)` — Bool/Numeric/Str/Positional 的多重分派
+- `split-target("schema.table")` — 校验并拆分
+- `qualified-target(Str)` — 输出 `"schema"."table"`
+
+原注释明确写了："标识符可含任意字符，Unicode（含 CJK）、空格、引号都安全"。**Duckula 自己拼 SQL 若不复用这套，中文列名一定出事。**
+
+### 5.3 Step 的纯数据建模
+
+`App::DuckETL::Step` 每个步骤都是可 `to-hash` / `from-hash` 往返的纯数据，带 `materialize`（是否落地临时表）与 `depends_on`（依赖）。
+
+Duckula 的计划节点照此建模，白送：序列化、调试打印、跨进程传递。
+
+### 5.4 `from-hash` 白名单校验
+
+`%allowed` 集合 + 未知字段直接 `die`。Duckula 若支持从 JSON / 配置构建 Frame，照抄这个防御式写法。
+
+---
+
+## 6. 明确不继承
+
+| 内容 | 原因 |
+|---|---|
+| `App::DuckETL::TUI`（2736 行） | 产品形态不同 |
+| `App::DuckETL::CLI`（1458 行） | 同上 |
+| `augment class` + `MONKEY-TYPING` 的 DSL 扩展 | 能用但脆弱，预编译/多模块场景易炸 |
+| `IsolatedRun` 进程隔离 | 与 DataFrame 语义无关 |
+| `Store` / `Repo` 元数据层 | ETL 的编排概念，Duckula 不需要 |
+
+---
+
+## 7. 已知坑（动手前必读）
+
+### 7.1 ColumnView 的生命周期（最容易翻车）
+
+`ColumnView` 的指针属于 `duckdb_result`，不是 view 自己。`DB::DuckDB::ColumnView` 的头注释写明：
+
+> The pointers belong to the `duckdb_result`, not to the view. ... Calling `.free` on the result yourself invalidates every view taken from it.
+
+因此 **`Duckula::Series` 若长期持有 ColumnView，必须同时持有 Result 的引用**，否则 GC 掉 Result 就是悬垂指针。
+
+另外：`DB_DUCKDB_NO_COLUMN_VIEW=1` 会让 `column-views` 整体回退到 `column-arrays`；非数值类型（VARCHAR / LIST / STRUCT / ENUM / 日期 / interval）的 `$.raw` 为 False，只能懒解码。Series 必须容忍这两条路径。
+
+### 7.2 `sink` 的 sink-context 陷阱
+
+Raku 在表达式被丢弃时会调用无参 `.sink()`。若类里定义了 `multi method sink($target)`，不加 no-op 候选会报 `Cannot resolve caller sink`。
+
+DuckETL 的 DSL 里留了这条注释，Duckula 写 `$df.sink("table")` 时直接照抄：
+
+```raku
+multi method sink(--> Nil) { }              # 必须有
+multi method sink(Str:D $target, *%opts) { ... }
+```
+
+### 7.3 不要用 `augment class`
+
+见 §6。链式 API 直接在类里定义即可。
+
+---
+
+## 8. API 草案
+
+### 8.1 读取
+
+```raku
+use Duckula;
+
+my $df = duckula.read-csv("orders.csv");        # 或 Duckula.read-csv(...)
+my $df = duckula.read-parquet("orders.parquet");
+my $df = duckula.sql("select * from read_csv_auto('orders.csv')");
+```
+
+### 8.2 pandas 风格（eager，每次操作立即出结果）
+
+```raku
+$df.head(5);
+$df.shape;                       # (rows, cols)
+$df.names;                       # 列名
+$df["amount"];                   # 单列 → Series
+$df[["city", "amount"]];         # 多列 → Frame
+$df.filter({ $^r<amount> > 100 });
+$df.group-by("city").sum("amount");
+$df.sort-values("amount", :desc);
+$df.to-parquet("out.parquet");
+
+# SQL 直写：self 指当前 Frame（内部落成临时视图，见 §9）
+$df.sql("select city, sum(amount) as total from self group by city");
+```
+
+### 8.3 Polars 风格（lazy，collect 才执行）
+
+```raku
+$df.lazy
+   .filter(col("amount") > 100)
+   .with-column((col("amount") * 1.1).alias("amount_taxed"))
+   .group-by("city")
+   .agg([col("amount").sum.alias("total")])
+   .sort("total", :desc)
+   .limit(10)
+   .collect;
+```
+
+### 8.4 表达式
+
+```raku
+col("amount") + 1;
+col("amount") > 100;
+col("city").str.starts-with("北");
+col("amount").sum;
+col("amount").mean;
+col("created_at").dt.year;
+```
+
+每个 Expr 自身持有一段 SQL 片段，`render` 时拼成完整查询。
+
+### 8.5 Series
+
+```raku
+my $s = $df["amount"];
+$s.sum; $s.mean; $s.min; $s.max; $s.elems;
+$s.head(3); $s.to-list;
+```
+
+Series 是 `ColumnView` 的薄包装，聚合方法直接代理，零计算开销。
+
+---
+
+## 9. SQL 入口与混合查询
+
+> 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /
+> `Frame.sql` / 视图管理）、`lib/Duckula/Frame.rakumod`、`Duckula::SQL` 里的
+> `replace-bare-ident` 与 `render-bindings`。回归测试 `t/03-placeholder.rakutest`（25 项）
+> 与 `t/04-sql-entry.rakutest`（29 项）全绿。9.6 的 LazyFrame 版本仍待实现。
+
+### 9.1 结论：不需要 SQL 解析器
+
+DuckDB 自带完整的 ANSI SQL 解析器与优化器。Duckula 要做的所有 SQL 互操作，都能用
+「字符串拼装 + 临时视图」完成，**Raku 侧不解析 SQL 语法**。
+
+需要解析器的只有一种情况：把 SQL 文本反解成 DataFrame 计划节点（SQL → AST → 算子）。
+这条路不建议走——收益为零（DuckDB 已经会优化），成本极高（要自建并维护一个 ANSI 方言
+子集，还要跟着 DuckDB 的语法扩展跑）。Raku 生态现有的 `SQL::Abstract` / `SQL::Builder`
+都是「数据结构 → SQL」的**生成器**，没有成熟的 SQL **文本解析器**，也印证了这件事不值得做。
+
+### 9.2 四种入口
+
+| 场景 | 写法 | 实现 |
+|---|---|---|
+| 纯 SQL | `duckula.sql("select ...")` | 直接 `conn.query`，结果包成 Frame |
+| Frame 上跑 SQL | `$df.sql("... from self ...")` | Frame 落成 TEMP VIEW，`self` 替换为视图名 |
+| SQL 片段作表达式 | `sql-expr("amount * 1.1")` | 片段嵌进 `SELECT ..., <frag> AS alias` |
+| SQL 结果接回 API | `duckula.sql("...").group-by(...)` | 返回的 Frame 带 relation-sql，可继续拼 |
+
+前两种已实现（v0.3.0）：
+
+```raku
+use Duckula;
+
+my $d  = duckula;                                  # 默认会话；隔离用 Duckula::Session.new
+my $f  = $d.sql('select * from t where city = ?', $city);   # 纯 SQL，值走绑定
+my $g  = $f.sql('select city, count(*) as n from self group by city');
+```
+
+**参数只支持位置形式 `?`。** 命名参数（`$name`）不接：`relation-sql` 要能被固化成一
+条自包含的 SQL 塞进临时视图，而位置顺序是确定的，命名参数不是。需要命名参数时，
+在 Raku 侧用变量名对齐位置即可。
+
+`Session` 的三个开关：`:conn`（复用外部连接）、`:sandbox`（切断文件/网络，见 9.5.5）、
+`:strict`（默认 True；设 False 等于每条 SQL 都带 `:unsafe`）。
+
+### 9.3 `self` 绑定：用临时视图，不用子查询
+
+不能把 `self` 替换成 `(SELECT ...) AS __self`，两个硬伤：
+
+- 标准 SQL 要求 FROM 子查询带别名，`self.col` 会变成 `(SELECT ...) AS __self.col`，语法错误；
+- `self` 出现两次（自连接）时子查询会被重复计算。
+
+临时视图没有这两个问题：
+
+```sql
+CREATE OR REPLACE TEMP VIEW __duckula_1 AS <frame 的 relation-sql>;
+-- 用户写:  select city, sum(amount) from self group by city
+-- 替换后:  select city, sum(amount) from __duckula_1 group by city
+```
+
+已在本机 DuckDB 上验证（2026-11-19），四种情形全通：
+
+| 情形 | 结果 |
+|---|---|
+| `FROM __duckula_1` 普通引用 | ✓ |
+| `__duckula_1.city` 限定列 | ✓ |
+| 同视图自连接（引用两次） | ✓ |
+| `duckdb_views()` 可见 | ✓ |
+
+生命周期：TEMP VIEW 是**连接级**的，连接关闭自动消失；Frame 用单调计数器
+`__duckula_N` 命名避免撞名；`CREATE OR REPLACE` 保证重入安全。
+
+### 9.4 占位符替换必须字符串感知
+
+**不能** `$sql.subst('self', $view)`。会误伤五类内容：
+
+| 要跳过的 | 示例 |
+|---|---|
+| 字符串字面量 | `'self'`、`'it''s self'` |
+| 双引号标识符 | `"self"`（这是列名，不该换） |
+| 行注释 | `-- self` |
+| 块注释 | `/* self */` |
+| 美元引用 | `$$ self $$` |
+
+需要的是几十行的扫描器：逐字符走，遇到 `'` / `"` / `--` / `/*` / `$$` 就进入跳过模式，
+只在裸标识符位置替换。写法与 Rakuish 的 `expand-backticks` 同构（同样是字符串感知扫描），
+可直接借鉴那一套状态机。**这是词法扫描，不是解析器**——它不关心 SQL 语法结构。
+
+实现（v0.3.0）：`Duckula::SQL::replace-bare-ident($sql, 'self', $view)`，复用 `code-mask`
+的扫描结果，只在 `mask` 全为 True 的区间内匹配。三条边界规则：
+
+| 规则 | 目的 |
+|---|---|
+| 前一字符不能是标识符字符，也不能是 `.` | `myself`、`t.self`（限定的列名）不动 |
+| 后一字符不能是标识符字符 | `selfish`、`self_1` 不动 |
+| 大小写不敏感 | SQL 标识符本就不区分，`SELF` 与 `self` 等价 |
+
+后一条规则放宽了 `.`，所以 `self.city` → `__duckula_view_1.city` 正是想要的。
+
+### 9.5 防注入：四类威胁与三层防线
+
+> 现状（v0.2.0）：本节的纯函数层与网关已落地，见 `lib/Duckula/SQL.rakumod`、
+> `lib/Duckula/Guard.rakumod`；回归测试 `t/01-sql.rakutest`（36 项）与
+> `t/02-guard.rakutest`（12 项）全部通过。
+
+Duckula 的注入面比传统 Web 应用**更宽**——DuckDB 能读写文件、能出网、能装扩展。所以防护不能只想着 `' OR 1=1`。
+
+#### 9.5.1 威胁模型
+
+| 类型 | 触发方式 | 典型例子 |
+|---|---|---|
+| 值注入 | 字符串插值拼进条件 | `$df.filter("city = '$input'")` |
+| 标识符注入 | 列名 / 表名来自变量 | `$df.select($col)` |
+| 字面量渲染 | 排序 / 选项拼字符串 | `$df.sort("$col $dir")` |
+| 整条 SQL | 用户传完整语句 | `duckula.sql($user_sql)` |
+
+#### 9.5.2 第一层：值永远走参数绑定（默认）
+
+`Connection.query` 内部是 `prepare + execute`：`*@args` 绑到 `?`，`*%args` 绑到 `$name`
+（走 `duckdb_bind_parameter_index`）。**值不经过 SQL 文本**。
+
+```raku
+$df.filter("city = ?", $city);        # 位置参数
+$df.filter("city = $c", :c($city));   # 命名参数
+```
+
+实测（2026-11-20）：把 `"bj'; DROP TABLE t; --"` 当参数传入 → 匹配 0 行，表仍完好。
+
+API 层强制：`filter(Str:D $pred, *@params)` 检查 `?` 个数与 `@params.elems` 是否相等，
+不等直接 die。这样「忘了传参数」和「以为插值能用」都会当场暴露，而不是静默拼成串。
+
+#### 9.5.3 第二层：标识符只走 quote-ident + 白名单
+
+值能绑定，**标识符不能**（SQL 不允许 `SELECT ?` 当列名），只能转义：
+
+```raku
+sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
+```
+
+实测：`amount"; DROP TABLE t; --` → `"amount""; DROP TABLE t; --"`，整体退化为一个合法列名。
+
+再叠一层白名单：`$df.select($col)` 先校验 `$col ∈ $df.names`，未知列直接拒。
+转义保证语法安全，白名单保证语义正确（防止拼错列名被静默当成新列）。
+
+#### 9.5.4 第三层：SQL 直写网关
+
+`duckula.sql(...)` / `$df.sql(...)` 是唯一允许整条 SQL 的入口，必须过三道闸：
+
+| 闸 | 手段 | 实测结果 |
+|---|---|---|
+| 单语句 | 走 `prepare` 路径 | DuckDB 报 `Cannot prepare multiple statements at once!` ✓ |
+| 只读语义 | 前缀只放行 `SELECT` / `WITH` / `VALUES` / `FROM` | 挡住 `DROP` / `DELETE` / `INSERT` |
+| 外部访问 | `SET enable_external_access=false` | 报 `Permission Error ... file system operations are disabled by configuration` ✓ |
+
+默认走安全模式；`duckula.sql($sql, :unsafe)` 才放开，并记一条日志。
+
+#### 9.5.5 DuckDB 特有的攻击面（重点）
+
+这比传统 SQL 注入更值得警惕，因为分析型数据库天生要碰文件：
+
+| 攻击 | 语句 |
+|---|---|
+| 任意文件读 | `read_csv('/etc/passwd')` / `read_text('/etc/shadow')` |
+| 任意文件写 | `COPY (SELECT ...) TO '/path'` |
+| 出网 | `ATTACH 'http://evil/x.db'` |
+| 装扩展 | `INSTALL httpfs; LOAD httpfs` |
+| 跨库 | `ATTACH` 其他库文件 |
+
+**一行 `SET enable_external_access=false` 全部切断**，这是 DuckDB 相对通用 ORM 的红利。
+建议：凡 SQL 来自不可信来源（网表单、配置文件、多租户），构造 Duckula 时默认打开这个开关。
+
+**这个开关是单向的。** 实测 `SET enable_external_access=true` 在运行中的数据库上会报
+`Cannot enable external access while database is running` —— 一旦关掉就回不去。
+所以不要在同一个连接上「先放开一会儿再关上」：需要外部访问的事请在开沙箱之前做完。
+
+#### 9.5.6 严格模式（可选，阶段 8）
+
+`duckdb_extract_statements` + `duckdb_statement_type` 拿 C API 的语句类型做精确判定，
+替代前缀启发式。DB::DuckDB 暂未暴露，需要补 Native 绑定。
+
+### 9.6 惰性模式下怎么办
+
+- `Frame.sql(...)`：立即执行（pandas 语义）。
+- `LazyFrame.sql(...)`：只挂一个计划节点，`collect` 时才执行；编译时把上游关系包成
+  `(...) AS __lazy_N` 子查询与用户 SQL 拼接。
+
+### 9.7 一个副作用要记住
+
+`Frame` 必须始终携带自己的 `relation-sql`（一条 SELECT），哪怕它已经被物化成 Result。
+否则 `$df.sql(...)` 无米下锅。这反过来强化了 SQL-first：**Frame 的真相是那条 SQL，不是那堆数据。**
+
+还有一个连带要求：`relation-sql` 必须是**无参数**的。`CREATE TEMP VIEW ... AS <sql>` 不
+接受绑定参数，所以 `render-bindings` 会用 `sql-literal` 把 `?` 按序内联成字面量，得到
+一条自包含 SQL。执行时仍走真绑定（值不经过 SQL 文本），内联版本只用于回溯引用——
+既保住了防注入，又让链式 `Frame.sql` 永远有米下锅。
+
+## 10. 路线图
+
+| 阶段 | 内容 | 依赖 |
+|---|---|---|
+| 0 | 骨架：META6 + `Duckula` 入口 + `read-csv` / `head` / `names` | 纯继承 |
+| 1 | `Series` 薄包 ColumnView；`Frame` 薄包 Result；`sum/mean/min/max` | 纯继承 |
+| 2 | 表达式系统 + `render` 成 SQL；`select` / `filter` / `with-column` | 借鉴 `SQL` 纯函数 |
+| 3 | SQL 入口：`duckula.sql` / `Frame.sql`；占位符扫描器；临时视图管理；参数绑定 + 注入网关 | ✅ v0.3.0 完成 |
+| 4 | `LazyFrame` + 计划节点 + `collect`；谓词下推；`LazyFrame.sql` | 借鉴 `Planner` |
+| 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 |
+| 6 | Arrow C stream 导出，与 Python 的 pandas / Polars 交换 | 复用 `Arrow` |
+| 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | 复用 `Appender` |
+| 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
+
+> v0.3.0 已完成阶段 3；阶段 0 的 `read-csv` 与阶段 1 的 `Series` 仍未实现——`Frame`
+> 目前只能由 `duckula.sql` 构造，还没有文件读取入口。
+
+每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
+
+---
+
+## 11. 参考索引
+
+| 用途 | 路径 |
+|---|---|
+| DuckDB 驱动 | `C:\Users\Admin\DB-DuckDB`（v1.0.1） |
+| 零拷贝列视图 | `lib/DB/DuckDB/ColumnView.rakumod` |
+| Arrow 零拷贝 | `lib/DB/DuckDB/Arrow.rakumod` |
+| 结果集接口 | `lib/DB/DuckDB/Result.rakumod` |
+| SQL 纯函数 | `C:\Users\Admin\Documents\Trae-CN\temp_20261103_01\ducketl\lib\App\DuckETL\SQL.rakumod` |
+| 计划器 | 同上 `Planner.rakumod` |
+| 链式 DSL 参考 | 同上 `DSL.rakumod` |

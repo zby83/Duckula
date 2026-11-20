@@ -1,0 +1,84 @@
+# Duckula
+
+**pandas / Polars 风格的 DataFrame API，跑在 DuckDB 上，用 Raku 写。**
+
+名字来自 `Duck` + `Dracula`——1988 年动画《Count Duckula》（内地译《怪鸭历险记》）。
+一是指向底层的 DuckDB，二是隐喻"同时兼容 pandas 与 Polars 两套 API 的缝合体"，
+三是那只鸭子本就是家族里的异类：不吸血、爱蔬菜、讨厌阴森城堡。
+
+## 快速上手
+
+```raku
+use Duckula;
+
+my $d = duckula;                                      # 默认会话；隔离用 Duckula::Session.new
+
+# 1. 纯 SQL（值走参数绑定，不拼进文本）
+my $df = $d.sql('select * from read_csv_auto(?) where amount > ?', 'orders.csv', 100);
+
+say $df.names;      # 列名
+say $df.shape;      # (行数, 列数)
+say $df.head(5).rows;
+
+# 2. 在 Frame 上直写 SQL，self 指当前 Frame
+my $by-city = $df.sql('select city, count(*) as n from self group by city order by n desc');
+
+# 3. 临时视图用完可回收（连接关闭时也会自动消失）
+$d.drop-views;
+```
+
+目前只有 SQL 入口可用；`filter` / `select` / `group-by` 等算子与 `read-csv` 见路线图。
+
+## 设计原则
+
+1. **不写 DuckDB 交互** —— 全部复用 [`DB::DuckDB`](https://gitee.com/skyter10086/DB-DuckDB)
+2. **不拥有数据** —— 数据永远在 DuckDB 的向量里，Duckula 只描述"下一步算什么"
+3. **SQL-first** —— 所有算子编译成 SQL，`filter/join/groupby` 由 DuckDB 执行器完成
+4. **SQL 可直写** —— `duckula.sql(...)` / `$df.sql("... from self ...")`，
+   **不写 SQL 解析器**：解析与优化都交给 DuckDB，只做字符串感知的占位符绑定
+5. **默认防注入** —— 值走参数绑定，标识符走 `quote-ident` + 白名单，
+   SQL 直写走网关（单语句 / 只读前缀 / `enable_external_access=false`）
+
+## 状态
+
+- **v0.3.0**：SQL 入口落地——`duckula.sql(...)`、`Frame.sql("... from self ...")`、
+  字符串感知的 `self` 占位符扫描（临时视图绑定，不是子查询）、参数固化、临时视图回收。
+  累计 103 项回归测试全绿。
+- **v0.2.0**：注入防护层——`Duckula::SQL`（转义 / 掩码 / 计数 / 只读判定）+
+  `Duckula::Guard`（单语句 / 只读 / 占位符校验 + 外部访问沙箱）。
+- **v0.1.0**：骨架（`META6.json` + 入口模块 + 加载测试）。
+
+`Series`、`LazyFrame`、`read-csv` 与各算子仍待实现。
+
+路线图见 [ARCHITECTURE.md](ARCHITECTURE.md#10-路线图)。
+
+## 依赖
+
+- Raku 6.d
+- `DB::DuckDB` >= 1.0.1
+- `Alien::Libduckdb` >= 1.1.0
+
+## 开发
+
+```bash
+raku -Ilib -e 'use Duckula; say $Duckula::VERSION'          # 注意 sigil：$Duckula::VERSION
+for f in t/*.rakutest; do raku -Ilib "$f"; done            # 全部回归
+```
+
+安装：
+
+```bash
+zef install .
+```
+
+## 文档
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) —— 架构、复用边界、已知坑、API 草案
+
+## 家族
+
+| 模块 | 职责 |
+|---|---|
+| `DB::DuckDB` | DuckDB 驱动（NativeCall + DB 接口） |
+| `App::DuckETL` | SQL-first ETL，带 TUI |
+| `Duckula` | DataFrame API |

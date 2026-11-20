@@ -1,0 +1,41 @@
+use Test;
+use Duckula::SQL;
+use Duckula::Guard;
+use DB::DuckDB;
+
+# ============ 纯校验（不需要数据库）============
+throws-like { check-sql('drop table t') }, Duckula::X::Guard, 'guard 拒绝 DROP';
+throws-like { check-sql('') }, Duckula::X::Guard, 'guard 拒绝空语句';
+throws-like { check-sql('SELECT 1; DROP TABLE t') }, Duckula::X::Guard, 'guard 拒绝多语句';
+throws-like { check-sql('SELECT * FROM t WHERE city = ?', :params(0)) },
+    Duckula::X::Guard, '占位符数量与参数不匹配';
+lives-ok { check-sql('SELECT * FROM t WHERE city = ?', :params(1)) }, '合法查询通过';
+lives-ok { check-sql('drop table t', :!strict) }, '非严格模式放行写操作';
+
+# ============ 集成（需要 DB::DuckDB）============
+my $db = DB::DuckDB.new;
+$db.execute('CREATE TABLE t (city VARCHAR)');
+$db.execute("INSERT INTO t VALUES ('bj')");
+
+# 1. 参数绑定挡经典注入
+my $evil = "bj'; DROP TABLE t; --";
+is $db.query('SELECT count(*) AS n FROM t WHERE city = ?', $evil).value, 0,
+    '恶意字符串作为参数 -> 匹配 0 行';
+is $db.query('SELECT count(*) AS n FROM t').value, 1,
+    '表仍然完好';
+
+# 2. DuckDB 自己的 prepare 路径挡多语句（即使绕过 guard）
+throws-like { $db.query('SELECT 1; DROP TABLE t') }, Exception,
+    'prepare 拒绝多语句';
+
+# 3. 沙箱切断文件访问
+apply-sandbox($db);
+throws-like { $db.query("SELECT * FROM read_csv('/etc/passwd')") }, Exception,
+    'enable_external_access=false 后 read_csv 被拒';
+
+# 4. 沙箱是单向的：DuckDB 不允许运行时重新打开
+throws-like { $db.execute('SET enable_external_access=true') }, Exception,
+    '外部访问一旦关闭不能在运行时重新打开（DuckDB 硬保险）';
+lives-ok { $db.query('SELECT 1') }, '沙箱内正常查询不受影响';
+
+done-testing;

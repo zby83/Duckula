@@ -1,0 +1,105 @@
+use v6.d;
+use DB::DuckDB;
+use Duckula::SQL;
+use Duckula::Guard;
+use Duckula::Frame;
+
+#| 一次数据分析会话：一个 DuckDB 连接 + 小写入口 `$session.sql(...)`。
+#|
+#| 职责很小，只做四件事：
+#|   1. 管连接（可选复用外部传入的，或自己开一个）；
+#|   2. 把整条 SQL 送过 Duckula::Guard 三道闸，再交给 DuckDB；
+#|   3. 为 `Frame.sql` 的 `self` 占位符分配临时视图名；
+#|   4. 把结果包成 Duckula::Frame（SQL 为真相，数据惰性）。
+#|
+#| 不做：解析 SQL、优化查询、计算。那些都是 DuckDB 的活。
+class Duckula::Session {
+    has $!conn;
+    has Bool $!owns-conn = False;
+    has Bool $!sandboxed = False;
+    has Bool $!strict = True;
+    has Int $!view-seq = 0;
+    has @!views;
+
+    #| :$conn    复用已有连接（DB::DuckDB 实例）；不传则自己开一个
+    #| :$sandbox 立刻切断外部文件/网络访问（见 §9.5.5）
+    #| :$strict  False 表示默认放行写操作（等于每条 SQL 都 :unsafe）
+    submethod BUILD(:$conn, Bool :$sandbox = False, Bool :$strict = True) {
+        $!owns-conn = !$conn.defined;
+        $!conn = $conn // DB::DuckDB.new;
+        $!strict = $strict;
+        if $sandbox {
+            apply-sandbox($!conn);
+            $!sandboxed = True;
+        }
+    }
+
+    method conn(--> Mu) { $!conn }
+
+    method sandboxed(--> Bool) { $!sandboxed }
+
+    #| 临时视图的单调命名，避免与用户表撞名。
+    method !view-name(--> Str) { '__duckula_view_' ~ (++$!view-seq) }
+
+    method !clean(Str:D $sql --> Str) {
+        $sql.trim.subst(/ ';' $ /, '').trim;
+    }
+
+    #| 执行一条独立的 SQL（没有 `self` 上下文）。
+    #|
+    #|   duckula.sql("select * from read_csv_auto('o.csv')");
+    #|   duckula.sql('select * from t where city = ?', $city);
+    #|
+    #| 值走参数绑定，不经过 SQL 文本；`?` 的个数必须与实参一致，否则当场 die。
+    method sql(Str:D $sql, *@args, Bool :$unsafe = False --> Duckula::Frame) {
+        my Str $text = self!clean($sql);
+        check-sql($text, :params(@args.elems), :strict(!$unsafe && $!strict));
+
+        my $res = $!conn.query($text, |@args);
+        my Str $relation = @args.elems ?? render-bindings($text, @args) !! $text;
+
+        Duckula::Frame.new(session => self, relation-sql => $relation, result => $res);
+    }
+
+    #| 在一个 Frame 的上下文里执行 SQL，`self` 指代该 Frame。
+    #|
+    #| `self` 绑成**临时视图**而不是 FROM 子查询，两个原因（§9.3）：
+    #|   - 子查询必须带别名，`self.col` 会变成 `(select ...) AS __v.col`，语法错误；
+    #|   - `self` 出现两次（自连接）时子查询会被重复计算。
+    method sql-on-frame(
+        Duckula::Frame $frame,
+        Str:D $sql,
+        *@args,
+        Bool :$unsafe = False,
+        --> Duckula::Frame
+    ) {
+        my Str $text = self!clean($sql);
+        my Str $view = self!view-name;
+        my Str $bound = replace-bare-ident($text, 'self', $view);
+
+        check-sql($bound, :params(@args.elems), :strict(!$unsafe && $!strict));
+
+        $!conn.execute("CREATE OR REPLACE TEMP VIEW $view AS {$frame.relation-sql}");
+        @!views.push: $view;
+
+        my $res = $!conn.query($bound, |@args);
+        my Str $relation = @args.elems ?? render-bindings($bound, @args) !! $bound;
+
+        Duckula::Frame.new(session => self, relation-sql => $relation, result => $res);
+    }
+
+    #| 丢掉本会话建过的全部临时视图。临时视图本是连接级的，连接一关就消失；
+    #| 这个方法给长期存活的会话用，避免一连串 `Frame.sql` 攒出上百个视图。
+    method drop-views(--> Nil) {
+        for @!views -> $v {
+            $!conn.execute("DROP VIEW IF EXISTS $v");
+        }
+        @!views = ();
+    }
+
+    #| 关闭会话。只关自己开的连接；外部传入的连接仍归调用方所有。
+    method close(--> Nil) {
+        self.drop-views;
+        $!conn.close if $!owns-conn;
+    }
+}

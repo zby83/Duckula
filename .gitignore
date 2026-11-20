@@ -1,0 +1,9 @@
+.precomp/
+**/.precomp/
+*.log
+.DS_Store
+
+# 本地调试残留（一次性探针脚本、临时输出）
+/tmp-*
+/temp/
+/temp-*

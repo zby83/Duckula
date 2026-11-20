@@ -1,0 +1,77 @@
+use Test;
+use Duckula;
+use Duckula::Session;
+use Duckula::X::Guard;
+
+# ============ 默认会话 ============
+is duckula.conn =:= duckula.conn, True, 'duckula() 返回同一个默认会话';
+
+my $d = Duckula::Session.new;
+
+# ============ duckula.sql：纯 SQL 入口 ============
+my $f = $d.sql('select * from (values (1, ?), (2, ?)) as t(x, y)', 10, 20);
+is $f.names.join(','), 'x,y', 'names 取到列名';
+is $f.shape.join('x'), '2x2', 'shape = (rows, cols)';
+is $f.rows.raku, '([1, 10], [2, 20])', 'rows 取到全部数据';
+is $f.elems, 2, 'elems';
+is $f.rows.elems, 2, '重复取数据不重复执行（物化已缓存）';
+
+is $f.relation-sql, 'select * from (values (1, 10), (2, 20)) as t(x, y)',
+    'relation-sql 已把参数固化成自包含 SQL';
+
+is $f.head(1).rows.elems, 1, 'head(1) 在 SQL 层加 LIMIT';
+is $f.head(0).rows.elems, 0, 'head(0) 返回空';
+throws-like { $f.head(-1) }, Duckula::X::Frame, 'head 拒绝负数';
+
+# ============ Frame.sql：self 绑定 ============
+my $g = $f.sql('select count(*) as n from self');
+is $g.rows[0][0].Int, 2, 'self 指代原 Frame';
+
+my $g2 = $f.sql('select self.x from self order by self.x');
+is $g2.rows.map(*[0]).List.raku, '(1, 2)', 'self.col 限定列可解析';
+
+my $g3 = $f.sql('select a.x as ax, b.y as by from self a join self b on a.x = b.x order by a.x');
+is $g3.rows.elems, 2, 'self 出现两次（自连接）正确';
+
+my $g4 = $f.sql(q{select 'self' as tag, count(*) as n from self});
+is $g4.rows[0][0], 'self', '字符串字面量里的 self 不被替换';
+is $g4.rows[0][1].Int, 2, '同一句里的真 self 仍被替换';
+
+my $g5 = $f.sql('select count(*) as n from self -- self');
+is $g5.rows[0][0].Int, 2, '行注释里的 self 不被替换';
+
+my $g6 = $f.sql('select count(*) as n from self where self.x > ?', 1);
+is $g6.rows[0][0].Int, 1, 'Frame.sql 支持参数绑定';
+
+like $g6.relation-sql, /'where' \s+ \S+ '.x > 1' $/,
+    'Frame.sql 的 relation-sql 也固化了参数';
+
+isnt $f.relation-sql, $g.relation-sql, '两个 Frame 的 relation-sql 不同';
+
+# ============ 防护仍然在线 ============
+throws-like { $d.sql('drop table t') }, Duckula::X::Guard, '纯 SQL 入口拒绝 DROP';
+throws-like { $d.sql('select ?', 1, 2) }, Duckula::X::Guard, '占位符数量不匹配被拦';
+throws-like { $f.sql('delete from self') }, Duckula::X::Guard, 'Frame.sql 拒绝写操作';
+lives-ok { $d.sql('with q as (select 1 as a) select * from q') }, 'WITH 查询放行';
+
+# ============ 沙箱 ============
+my $s = Duckula::Session.new(:sandbox);
+ok $s.sandboxed, 'sandbox 标记生效';
+throws-like { $s.sql("select * from read_csv('/etc/passwd')") }, Exception,
+    '沙箱内 read_csv 被拒';
+lives-ok { $s.sql('select 1 as one') }, '沙箱内普通查询正常';
+
+# ============ 视图管理 ============
+my $views = $d.conn.query(
+    q{select count(*) as n from duckdb_views() where view_name like '__duckula_view_%'}
+).value.Int;
+ok $views > 0, "会话攒了 $views 个临时视图";
+
+$d.drop-views;
+is $d.conn.query(
+    q{select count(*) as n from duckdb_views() where view_name like '__duckula_view_%'}
+).value.Int, 0, 'drop-views 清空临时视图';
+
+lives-ok { $f.gist }, 'gist 不崩';
+
+done-testing;

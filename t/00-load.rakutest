@@ -1,0 +1,9 @@
+use Test;
+use Duckula;
+
+plan 2;
+
+ok $Duckula::VERSION.defined, 'Duckula 模块可加载';
+ok &duckula.defined, '导出 duckula() 默认会话入口';
+
+done-testing;
