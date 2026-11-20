@@ -1,0 +1,176 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+plan 47;
+
+my $d = duckula;
+
+# ---------------------------------------------------------------- 测试数据
+# orders: 3 行，dept 99 在 depts 里不存在
+my $orders = $d.sql(q{select * from (values
+    (1, 10, 100), (2, 20, 200), (3, 99, 50)
+) as t(oid, dept_id, amount)});
+
+# depts: 3 行，dept 40 在 orders 里不存在；故意也叫 amount 用来测后缀
+my $depts = $d.sql(q{select * from (values
+    (10, 'eng', 7), (20, 'ops', 9), (40, 'hr', 3)
+) as t(dept_id, dname, amount)});
+
+sub rows-of($f) { $f.rows.map(*.Array).Array }
+
+# ---------------------------------------------------------------- inner
+my $inner = $orders.join($depts, on => 'dept_id');
+
+is-deeply $inner.names.Array, <oid dept_id amount dname amount_right>.Array,
+    'inner：列名 —— 右侧同名列加 _right，键列不重复';
+is $inner.elems, 2, 'inner：只留两边都有的键';
+is-deeply rows-of($inner), [[1, 10, 100, 'eng', 7], [2, 20, 200, 'ops', 9]],
+    'inner：数据正确，右侧 amount 进了 amount_right';
+
+# ---------------------------------------------------------------- left
+my $left = $orders.join($depts, on => 'dept_id', :how<left>);
+is $left.elems, 3, 'left：左表行数不变';
+is-deeply rows-of($left)[2], [3, 99, 50, Any, Any], 'left：未匹配的右侧列为 NULL';
+
+# ---------------------------------------------------------------- right
+my $right = $orders.join($depts, on => 'dept_id', :how<right>);
+is $right.elems, 3, 'right：右表行数';
+is-deeply rows-of($right)[2], [Any, 40, Any, 'hr', 3],
+    'right：未匹配的左侧列为 NULL，但键列用 coalesce 补回来（40 而不是 NULL）';
+
+# ---------------------------------------------------------------- full / outer
+my $full = $orders.join($depts, on => 'dept_id', :how<full>);
+is $full.elems, 4, 'full：两边未匹配的都保留';
+is-deeply rows-of($full).sort({ .[0] // 9999 }).Array,
+    [[1, 10, 100, 'eng', 7], [2, 20, 200, 'ops', 9], [3, 99, 50, Any, Any],
+     [Any, 40, Any, 'hr', 3]],
+    'full：四行俱全，键列两侧都补全';
+
+my $outer = $orders.join($depts, on => 'dept_id', :how<outer>);
+is $outer.elems, 4, ':how<outer> 是 full 的别名';
+
+# ---------------------------------------------------------------- semi / anti
+my $semi = $orders.join($depts, on => 'dept_id', :how<semi>);
+is-deeply $semi.names.Array, <oid dept_id amount>.Array, 'semi：只输出左表的列';
+is $semi.elems, 2, 'semi：只留能匹配上的左表行';
+is-deeply rows-of($semi), [[1, 10, 100], [2, 20, 200]], 'semi：数据正确';
+
+my $anti = $orders.join($depts, on => 'dept_id', :how<anti>);
+is-deeply $anti.names.Array, <oid dept_id amount>.Array, 'anti：只输出左表的列';
+is $anti.elems, 1, 'anti：只留匹配不上的左表行';
+is-deeply rows-of($anti), [[3, 99, 50],], 'anti：数据正确';
+
+# ---------------------------------------------------------------- cross
+my $cross = $orders.join($depts, :how<cross>);
+is $cross.elems, 9, 'cross：3 × 3 笛卡尔积';
+is-deeply $cross.names.Array, <oid dept_id amount dept_id_right dname amount_right>.Array,
+    'cross：没有键，右侧同名列照样加后缀';
+
+# ---------------------------------------------------------------- 异名键（Pair）
+my $d2 = $d.sql(q{select * from (values (10, 'ENG'), (40, 'HR')) as t(did, label)});
+my $pair = $orders.join($d2, on => 'dept_id' => 'did', :how<left>);
+
+is-deeply $pair.names.Array, <oid dept_id amount label>.Array,
+    'Pair 键：右侧键列 did 不重复输出';
+is $pair.elems, 3, 'Pair 键：left 保持左表行数';
+is-deeply rows-of($pair), [[1, 10, 100, 'ENG'], [2, 20, 200, Any], [3, 99, 50, Any]],
+    'Pair 键：异名连接的数据正确';
+
+# ---------------------------------------------------------------- 多键
+my $lost = $d.sql(q{select * from (values (1, 'x', 5), (1, 'y', 6)) as t(k1, k2, v)});
+my $found = $d.sql(q{select * from (values (1, 'x', 'hit'), (1, 'z', 'miss')) as t(k1, k2, tag)});
+
+my $multi = $lost.join($found, on => <k1 k2>);
+is $multi.elems, 1, '多键：只有两个键都相等才匹配';
+is-deeply rows-of($multi), [[1, 'x', 5, 'hit'],], '多键：数据正确';
+
+# ---------------------------------------------------------------- 后缀
+my $sfx = $orders.join($depts, on => 'dept_id', :suffix('_dept'));
+is-deeply $sfx.names.Array, <oid dept_id amount dname amount_dept>.Array,
+    ':suffix 可以自定义';
+
+# 连续加入两张同名表，后缀要能继续叠加而不是撞名
+my $one = $orders.join($depts, on => 'dept_id', :suffix('_r'));
+my $two = $one.join($depts, on => 'dept_id', :suffix('_r'));
+is-deeply $two.names.Array,
+    <oid dept_id amount dname amount_r dname_r amount_r_r>.Array,
+    '后缀叠加：第二次冲突的 amount 变成 amount_r_r，而不是覆盖';
+
+# ---------------------------------------------------------------- 自连接
+my $self = $orders.join($orders, on => 'dept_id');
+is-deeply $self.names.Array, <oid dept_id amount oid_right amount_right>.Array,
+    '自连接：同一张表的两侧列名正确区分';
+is $self.elems, 3, '自连接：每行只匹配到自己';
+
+# ---------------------------------------------------------------- 可组合
+isa-ok $inner, Duckula::Frame, 'join 返回 Frame';
+
+my $filtered = $inner.filter(col('amount') > 150);
+is $filtered.elems, 1, 'join 之后可以 filter';
+
+my $grouped = $left.group-by('dname').agg(col('amount').sum.alias('total'));
+is $grouped.elems, 3, 'join 之后可以 group-by（NULL 组也在）';
+
+my $selected = $inner.select('oid', 'dname');
+is-deeply $selected.names.Array, <oid dname>.Array, 'join 之后可以 select';
+
+my $via-sql = $inner.sql('select oid, upper(dname) as big from self order by oid');
+is-deeply rows-of($via-sql), [[1, 'ENG'], [2, 'OPS']], 'join 结果支持 Frame.sql';
+
+# 上游是 filter 出来的 Frame，join 仍然只拼 SQL
+my $chained = $orders.filter(col('oid') >= 2).join($depts, on => 'dept_id', :how<left>);
+is $chained.elems, 2, 'join 的上游可以是算子的产物';
+
+# ---------------------------------------------------------------- names 只问 schema
+# 右侧是零行的表：列名仍然要正确（schema 不依赖数据），
+# 而且不能因为右侧是空的就把连接键排除错。
+my $empty = $depts.filter(col('dept_id') < 0);
+is $empty.elems, 0, '构造一个零行的右表';
+is-deeply $orders.join($empty, on => 'dept_id', :how<left>).names.Array,
+    <oid dept_id amount dname amount_right>.Array,
+    'names 只看 schema：右表零行时列名依然正确';
+
+# names 可以重复问，且不影响后续物化
+my $stable = $orders.join($depts, on => 'dept_id');
+is-deeply $stable.names.Array, $stable.names.Array, 'names 反复调用结果一致';
+is $stable.elems, 2, 'names 之后再取数据仍然正确';
+
+# ---------------------------------------------------------------- 报错路径
+throws-like { $orders.join($depts, on => 'nope') },
+    Duckula::X::Frame, '未知的左表键报错';
+
+throws-like { $orders.join($d2, on => 'dept_id' => 'zzz') },
+    Duckula::X::Frame, '未知的右表键报错';
+
+throws-like { $orders.join($depts, on => 'dept_id', :how<nope>) },
+    Duckula::X::Frame, '未知的连接类型报错';
+
+throws-like { $orders.join($depts) },
+    Duckula::X::Frame, '非 cross 的 join 缺 :on 报错';
+
+throws-like { $orders.join($depts, on => <dept_id dept_id>) },
+    Duckula::X::Frame, '重复的左表键报错';
+
+# 报错消息要能指路，不能只说「失败」
+my $msg = do {
+    try { $orders.join($depts, on => 'nope') };
+    $!.message;
+};
+like $msg, /'available: oid, dept_id, amount'/,
+    '报错消息列出可用的列名';
+
+# ---------------------------------------------------------------- 注入面
+# 连接键的列名走 quote-ident + 白名单：恶意列名过不了白名单
+throws-like { $orders.join($depts, on => 'x"; DROP TABLE orders; --') },
+    Duckula::X::Frame, '恶意列名被白名单挡住';
+
+# 表仍然完好
+is $orders.elems, 3, '注入尝试之后原表完好无损';
+
+# 恶意别名只能退化成合法列名，不会逃出 AS
+my $evil = $orders.with-column(col('amount').alias('a"; DROP TABLE orders; --'));
+like $evil.names.join(','), / 'DROP TABLE'/, '恶意别名退化成字面列名';
+is $orders.elems, 3, '别名注入之后原表仍完好';
+
+done-testing;

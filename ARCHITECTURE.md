@@ -227,7 +227,7 @@ $df.lazy
 
 **v0.6.0 已实现 eager 版**：`filter` / `with-column` / `sort-values` / `group-by().agg()` 都已可用，
 而且它们是真的 SQL 组合（每次调用只在 `relation-sql` 外面包一层 `SELECT`），所以链式调用不会
-把数据搬进 Raku。还差 `lazy` / `collect` / `join` / `limit`。
+把数据搬进 Raku。还差 `lazy` / `collect` / `limit` / `window`。
 
 ```raku
 $df.filter(col('amount') > 100)
@@ -412,6 +412,84 @@ GROUP BY 1
 
 解法是 `Frame.derived($sql)`：`GroupBy` 只在它握着的上游 frame 上调用这个方法，
 一个 Frame 类型名都不写。以后别的外部模块（Planner、写入器）也照这个模式走。
+
+### 8.8 连接（v0.7.0）
+
+```raku
+$orders.join($depts, on => 'dept_id');                    # 同名键，inner
+$orders.join($depts, on => <dept_id region>);             # 多个同名键
+$orders.join($depts, on => 'dept_id' => 'did');           # 异名键（Pair）
+$orders.join($depts, on => 'dept_id', :how<left>);        # left / right / full / semi / anti
+$orders.join($depts, :how<cross>);                        # 笛卡尔积，不需要 :on
+$orders.join($depts, on => 'dept_id', :suffix('_d'));     # 冲突列的后缀，默认 _right
+```
+
+`:how` 取 `inner`（默认）/ `left` / `right` / `full`（`outer` 同义）/ `semi` / `anti` / `cross`。
+
+**`on => ('a', 'b')` 被理解为两个同名键，不是「左 a 接右 b」** —— 异名必须写 Pair，
+这样两种意图不会混。`on` 归一化后逐条白名单校验（左键必须在左表 `names` 里、
+右键必须在右表 `names` 里、左键不许重复），所以拼错列名当场报错。
+
+#### 拼出的 SQL
+
+```sql
+SELECT l."oid" AS "oid", l."dept_id" AS "dept_id", l."amount" AS "amount",
+       r."dname" AS "dname", r."amount" AS "amount_right"
+FROM (<左 relation-sql>) AS l
+INNER JOIN (<右 relation-sql>) AS r ON l."dept_id" = r."dept_id"
+```
+
+不用 `USING`：`USING` 会按名匹配、拿不到「异名键」和「自定义后缀」。
+手写列清单多几行，但输出列名、顺序、去重规则全在掌控里。
+
+#### 列名规则：只在真冲突时加后缀
+
+| 情况 | 输出 |
+|---|---|
+| 左表列 | 原名 |
+| 右表**键**列 | 不输出（键列只在左侧出现一次，等价 `USING` 语义） |
+| 右表非键列、与左侧不冲突 | 原名 |
+| 右表非键列、与左侧冲突 | `原名 + :suffix`（默认 `_right`） |
+| 后缀叠加后仍冲突 | 继续叠加（`amount_r` → `amount_r_r`） |
+
+不做 pandas 那种「两边都加后缀」：为了 join 一次就把左表的列名全改掉，
+在链式调用里代价太大。
+
+#### `right` / `full` 的键列要 `coalesce`
+
+右连接里未匹配的左行、全连接里两侧未匹配的行，键列必有一侧是 NULL。
+直接用 `l."k"` 会让键列莫名变 NULL（实测过：`right` 连接下 `dept_id` 变成 `Any`）。
+所以这两种情况键列写成 `coalesce(l."k", r."k") AS "k"` —— 这也正是标准 SQL
+`USING` 的语义，只是手写列清单时得自己补。
+
+#### `semi` / `anti` 不是 JOIN
+
+半连接 / 反连接只输出左表的列，用 `WHERE [NOT] EXISTS` 表达：
+
+```sql
+SELECT l.* FROM (<左>) AS l
+WHERE NOT EXISTS (SELECT 1 FROM (<右>) AS r WHERE l."dept_id" = r."dept_id")
+```
+
+#### `names` 改成只问 schema
+
+`join` 要问两次列名（左右各一次）才能拼出输出列清单。原本 `Frame.names` 会
+`!materialize`，也就把整张表拉进 Raku——join 一次等于白读两张表。
+
+现在 `names` 走 `SELECT * FROM (<relation-sql>) LIMIT 0`，只拿 schema 一行不搬，
+并缓存进 `$!names-known`。`select` / `filter` / `group-by` / `join` 都跟着变便宜。
+
+#### 这一节踩到的四个 Raku 坑
+
+| 坑 | 现象 | 对策 |
+|---|---|---|
+| `my List $x = (...,)` 被 itemize | `for $x -> $i` 把整个 List 绑给 `$i`，Pair 判断永远为假 | 收进 `my @x`（本文件第三次踩） |
+| `$bool && %h{$k}:exists` | `You can't adverb &infix:<&&>` | 加括号：`$bool && (%h{$k}:exists)` |
+| `$kind eq 'right' \| 'full'` | 得到 Junction，赋给 `Bool` 类型检查失败 | `$kind ∈ <right full outer>` |
+| `:suffix => '_x'` | 解析成位置 Pair，报 `Cannot resolve caller join` | `:suffix('_x')` 或 `:suffix<_x>` |
+
+第四个尤其值得记：**`:` 开头的命名参数后面不要再跟 `=>`**。`:suffix('_x')` 是
+标准的「冒号对」写法，`suffix => '_x'` 也是，但两者混用会得到一个位置 Pair。
 
 ---
 
@@ -618,13 +696,14 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 | 2 | 表达式系统 + `render` 成 SQL；`select` / `filter` / `with-column` | ✅ v0.5.0 完成 |
 | 3 | SQL 入口：`duckula.sql` / `Frame.sql`；占位符扫描器；临时视图管理；参数绑定 + 注入网关 | ✅ v0.3.0 完成 |
 | 4 | `LazyFrame` + 计划节点 + `collect`；谓词下推；`LazyFrame.sql` | 借鉴 `Planner` |
-| 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 ｜ `group-by`+`agg` ✅ v0.6.0 |
+| 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 ｜ `group-by`+`agg` ✅ v0.6.0；`join` ✅ v0.7.0；`limit` / `window` 待做 |
 | 6 | Arrow C stream 导出，与 Python 的 pandas / Polars 交换 | 复用 `Arrow` |
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | 复用 `Appender` |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
 
-> v0.6.1 已完成阶段 0、1、2、3，以及阶段 5 的 `group-by` + `agg` + `count`。
-> 下一步是 `join`（阶段 5 剩余）或 `LazyFrame` + `collect`（阶段 4）。
+> v0.7.0 已完成阶段 0、1、2、3，以及阶段 5 的 `group-by` + `agg` + `count` + `join`。
+> 阶段 5 还差 `limit` / `window`（都是拼 SQL 的活，代价低）；
+> 阶段 4 的 `LazyFrame` + `collect` 是架构性改动，值得单独一轮。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 

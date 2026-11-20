@@ -16,9 +16,10 @@ use Duckula::Session;
 #|   $frame.sql("... from self ...")   Frame 上跑，self 指当前 Frame
 #|   $frame.filter(...)                pandas / Polars 风格 API
 #|   $frame.group-by(...).agg(...)     分组聚合（v0.6.0）
+#|   $frame.join($other, on => ...)    连接（v0.7.0）
 unit module Duckula;
 
-our $VERSION = '0.6.1';
+our $VERSION = '0.7.0';
 
 my Duckula::Session $default;
 

@@ -3,6 +3,7 @@ use Duckula::SQL;
 use Duckula::Guard;
 use Duckula::Expr;
 use Duckula::GroupBy;
+use Duckula::Join;
 use Duckula::Series;
 use Duckula::X::Frame;
 
@@ -30,6 +31,7 @@ class Duckula::Frame {
 
     has $!result;
     has Bool $!materialized = False;
+    has Bool $!names-known = False;
     has @!names;
     has @!rows;
 
@@ -59,6 +61,27 @@ class Duckula::Frame {
 
         $!result = Nil;
         $!materialized = True;
+        $!names-known = True;
+    }
+
+    #| 只取列名，不取数据。
+    #|
+    #| `SELECT * FROM (...) LIMIT 0` 让 DuckDB 规划一遍并返回 schema，
+    #| 一行都不搬。算子（select / filter / join / group-by）都只要列名，
+    #| 走这条路径才不会为了拿几个名字把整张表拉进 Raku。
+    method !ensure-names(--> Nil) {
+        return if $!names-known;
+
+        # 已经拿到 Result 的话直接读它的 names，省一次查询。
+        if $!result {
+            @!names = $!result.names.List;
+        } else {
+            my $res = $!session.conn.query(
+                "SELECT * FROM ({$!relation-sql}) AS __duckula_names LIMIT 0"
+            );
+            @!names = $res.names.List;
+        }
+        $!names-known = True;
     }
 
     #| 按列取类型化数据再转置成行。
@@ -96,8 +119,10 @@ class Duckula::Frame {
     }
 
     #| 列名，顺序与 SELECT 输出一致。
+    #|
+    #| 只问 schema，不搬数据 —— 所以 `join` 问两次列名也不会把两张表拉下来。
     method names(--> List) {
-        self!materialize;
+        self!ensure-names;
         @!names.List;
     }
 
@@ -285,6 +310,30 @@ class Duckula::Frame {
     #| 内部就是「零个分组键的 group-by」，所以两种写法的语义完全一致。
     method agg(*@aggs --> Duckula::Frame) {
         Duckula::GroupBy.new(frame => self, keys => ()).agg(|@aggs);
+    }
+
+    #| 和另一张表连接，返回新 Frame（仍然只是 SQL）。
+    #|
+    #|   $orders.join($depts, on => 'dept_id');                  # 同名键
+    #|   $orders.join($depts, on => <dept_id region>);           # 多个同名键
+    #|   $orders.join($depts, on => 'dept_id' => 'did');         # 异名键（Pair）
+    #|   $orders.join($depts, on => 'dept_id', :how<left>);
+    #|   $orders.join($depts, on => 'dept_id', :how<anti>);
+    #|   $orders.join($depts, :how<cross>);                      # 笛卡尔积
+    #|
+    #| `:how` 取 inner（默认）/ left / right / full（同 outer）/ semi / anti /
+    #| cross。semi / anti 只输出左表的列。
+    #|
+    #| 列名冲突时右侧列自动加 `:suffix`（默认 `_right`），且只在真的撞名时加。
+    #| 连接键的右侧列不重复输出（和 SQL 的 `USING` 语义一致）。
+    multi method join(
+        Duckula::Frame:D $right,
+        :$on,
+        Str :$how = 'inner',
+        Str :$suffix = '_right',
+        --> Duckula::Frame
+    ) {
+        join-frames(self, $right, :$on, :$how, :$suffix);
     }
 
     #| 按某列排序。列名过 quote-ident + 白名单。

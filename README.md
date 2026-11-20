@@ -40,14 +40,23 @@ say $df.group-by('city', 'kind').agg(col('amount').sum).names;
 # 全表聚合（不分组）
 say $df.agg(len().alias('n'), col('amount').max.alias('hi')).rows;
 
-# 5. 也可以直接写 SQL，self 指当前 Frame
+# 5. 连接（列名只在真冲突时加后缀，默认 _right）
+my $cities = $d.read-csv('cities.csv');                       # city, region
+my $joined = $df.join($cities, on => 'city', :how<left>);     # inner/left/right/full/semi/anti/cross
+say $joined.names;                                            # city,kind,amount,region
+
+# 异名键用 Pair；多个同名键直接列（列名按你的表调整）
+#   $df.join($cities, on => 'city' => 'name');    # 左 city 对右 name
+#   $df.join($cities, on => <city kind>);         # 两个同名键
+
+# 6. 也可以直接写 SQL，self 指当前 Frame
 my $top = $by-city.sql('select city, total from self where total > ?', 1000);
 
-# 6. 临时视图用完可回收（连接关闭时也会自动消失）
+# 7. 临时视图用完可回收（连接关闭时也会自动消失）
 $d.drop-views;
 ```
 
-`join` / `LazyFrame` 与写入见路线图。
+`LazyFrame`、`limit` / `window` 与写入见路线图。
 
 ## 设计原则
 
@@ -61,6 +70,9 @@ $d.drop-views;
 
 ## 状态
 
+- **v0.7.0**：`join` —— `inner` / `left` / `right` / `full` / `semi` / `anti` / `cross`，
+  同名键、多键、异名键（Pair）、自定义后缀；`Frame.names` 改走 `LIMIT 0` 只问 schema。
+  共 271 项回归测试。
 - **v0.6.1**：`Frame.rows` 按 `ColumnView.type` 还原类型——`sum()` 这类 HUGEINT
   结果不再以字符串出现，DECIMAL 还原成 `Rat`。共 224 项回归测试。
 - **v0.6.0**：分组聚合——`group-by(...).agg(...)` / `.count` / `Frame.agg`（全表），
@@ -75,7 +87,7 @@ $d.drop-views;
   `Duckula::Guard`（单语句 / 只读 / 占位符校验 + 外部访问沙箱）。
 - **v0.1.0**：骨架（`META6.json` + 入口模块 + 加载测试）。
 
-`LazyFrame`、`join` / `window` 与写入（Parquet / Appender）仍待实现。
+`LazyFrame`、`limit` / `window` 与写入（Parquet / Appender）仍待实现。
 
 路线图见 [ARCHITECTURE.md](ARCHITECTURE.md#10-路线图)。
 
