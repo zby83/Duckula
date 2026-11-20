@@ -1,0 +1,124 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::ArrowRead;
+
+# read-arrow 的解码缓存。
+#
+# 缓存的是**纯解码产物**（列名 / 类型 / 列值），不含 Buf 窗口、连接或临时表：
+#   - 命中：同一文件第二次读不重解码，仍各自建表 + Appender（表属于连接）；
+#   - 失效：文件 size / mtime 变了就重解；
+#   - 共享：进程级缓存，跨 session 命中也安全；
+#   - 隔离：不同指纹、不同 :name 互不串味。
+#
+# 用 stats 的 hits/misses 直接观测「有没有真重解」，而不是靠计时。
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+
+my $d = duckula;
+my $dir = $*TMPDIR.add("duckula-cache-{$*PID}");
+$dir.mkdir;
+END { $dir.dir>>.unlink; $dir.rmdir }
+
+plan 30;
+
+my Str $p = ($dir.add('data.arrow')).Str;
+my Str $stream = ($dir.add('data.arrows')).Str;
+
+sub rows($f) { $f.rows.map(*.Array).Array }
+
+$d.sql(q{select * from (values
+    (1, 'a', 10), (2, 'b', 20), (3, 'a', 30)
+) as t(id, g, v)}).write-ipc($p, :format<file>);
+
+# ---------- 命中 ----------
+$d.clear-arrow-cache;
+is-deeply $d.arrow-cache-stats, %(hits => 0, misses => 0, entries => 0),
+    'clear-arrow-cache：计数与条目归零';
+
+my $a = $d.read-arrow($p);
+is-deeply $d.arrow-cache-stats, %(hits => 0, misses => 1, entries => 1),
+    '首次读：miss +1，缓存一条';
+is rows($a).elems, 3, '首次读：数据行数正确';
+
+my $b = $d.read-arrow($p);
+is-deeply $d.arrow-cache-stats, %(hits => 1, misses => 1, entries => 1),
+    '第二次读同一文件：hit +1，miss 不变';
+is rows($b), rows($a), '缓存命中：数据与首次完全一致';
+ok $a.relation-sql ne $b.relation-sql,
+    '缓存命中：两次仍指向各自的临时表（表不缓存）';
+is $b.names.Array, <id g v>.Array, '缓存命中：列名正常';
+
+my $c = $d.read-arrow($p, :name<named>);
+is-deeply $d.arrow-cache-stats, %(hits => 2, misses => 1, entries => 1),
+    '指定 :name 再读：同样命中缓存';
+is $c.relation-sql, 'SELECT * FROM "named"', '指定 :name：指向该名字的表';
+is rows($c), rows($a), '指定 :name：数据一致';
+
+# ---------- 跨 session ----------
+my $d2 = Duckula::Session.new;
+my $e = $d2.read-arrow($p);
+is-deeply $d2.arrow-cache-stats, %(hits => 3, misses => 1, entries => 1),
+    '另一个 session 读同一文件：命中进程级缓存（计数全局累积）';
+is rows($e), rows($a), '跨 session 命中：数据一致（各自建表）';
+ok $e.session === $d2, '跨 session：Frame 属于读它的 session';
+$d2.close;
+
+# ---------- 失效 ----------
+$d.sql(q{select * from (values (9, 'z', 99)) as t(id, g, v)})
+  .write-ipc($p, :format<file>);
+my $f = $d.read-arrow($p);
+is-deeply $d.arrow-cache-stats, %(hits => 3, misses => 2, entries => 2),
+    '文件改写后：指纹变，重解（miss +1）';
+is rows($f), [[9, 'z', 99]], '失效后：读到新内容，不是旧缓存';
+
+my $g = $d.read-arrow($p);
+is-deeply $d.arrow-cache-stats, %(hits => 4, misses => 2, entries => 2),
+    '改写后的文件再读：新指纹也命中';
+
+# ---------- 不同格式 / 路径互不串味 ----------
+$d.sql(q{select * from (values (1, 'a', 10), (2, 'b', 20), (3, 'a', 30))
+    as t(id, g, v)}).write-ipc($stream, :format<stream>);
+$d.clear-arrow-cache;
+my $sf = $d.read-arrow($stream);
+is $d.arrow-cache-stats<misses>, 1, 'stream 文件：独立指纹，miss';
+my $sf2 = $d.read-arrow($stream);
+is $d.arrow-cache-stats<hits>, 1, 'stream 文件再读：命中';
+is rows($sf2), rows($sf), 'stream 缓存：数据一致';
+isnt $p, $stream, '两个路径不同（file vs stream 文件）';
+
+# ---------- 嵌套值也走缓存 ----------
+my Str $np = ($dir.add('nested.arrow')).Str;
+$d.sql(q{select * from (values
+    (1, [10,20], {'k': 1}), (2, [30], {'z': 2})
+) as t(id, xs, m)}).write-ipc($np, :format<stream>);
+$d.clear-arrow-cache;
+my $n1 = $d.read-arrow($np);
+my $n2 = $d.read-arrow($np);
+is $d.arrow-cache-stats<hits>, 1, '嵌套类型（List / Map）也命中缓存';
+is rows($n2), rows($n1), '嵌套类型：缓存命中后容器值渲染一致';
+like rows($n1)[0][1], /^ '[' /, '嵌套类型：LIST 仍是 LIST 文本';
+
+# ---------- describe 不受影响 ----------
+is $d.describe-arrow($p)<rows>, 1, 'describe-arrow：缓存开启时仍正常读骨架';
+is rows($d.read-arrow($p)), [[9, 'z', 99]],
+    'describe-arrow 不污染 read-arrow 的缓存';
+
+# ---------- 清空 ----------
+$d.clear-arrow-cache;
+is-deeply $d.arrow-cache-stats, %(hits => 0, misses => 0, entries => 0),
+    '手动清空后：计数与条目再次归零';
+is rows($d.read-arrow($p)), [[9, 'z', 99]], '清空后重读：内容正确';
+is $d.arrow-cache-stats<misses>, 1, '清空后重读：重新 miss';
+
+# ---------- 错误路径 ----------
+$d.clear-arrow-cache;
+ok dies({ $d.read-arrow(($dir.add('missing.arrow')).Str) }),
+    '文件不存在：仍报错，且不计入缓存';
+is $d.arrow-cache-stats<entries>, 0, '不存在的文件不进缓存';
+
+$d.close;

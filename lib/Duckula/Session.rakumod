@@ -139,6 +139,20 @@ class Duckula::Session {
             !! Duckula::ArrowRead::read-arrow(self, $path);
     }
 
+    #| 解码缓存的命中/未命中/条目数。
+    #|
+    #| 同一文件重复 `read-arrow` 时，字节解码只做一次 —— 这里能看到效果：
+    #| 第一次 misses+1，之后同一份文件（指纹不变）hits 递增。
+    #| 缓存是**进程级**的（解码结果是纯值，与连接无关），跨 session 也共享。
+    method arrow-cache-stats(--> Hash) {
+        Duckula::ArrowRead::arrow-cache-stats();
+    }
+
+    #| 清空解码缓存并重置计数。想强制重读文件内容、或释放缓存内存时用。
+    method clear-arrow-cache(--> Nil) {
+        Duckula::ArrowRead::clear-arrow-cache();
+    }
+
     #| 只看一个 IPC 文件的骨架，不读数据。
     #|
     #| 返回 `%(format, batches, rows, fields)`；`fields` 是每个字段的

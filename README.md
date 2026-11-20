@@ -184,6 +184,15 @@ decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 Diction
 `ipc-buf` 是 C data interface 裸指针的**跨进程替代品**：指针只在导出它的进程里有
 效，而 IPC 字节可以塞进管道、交给 `Inline::Python` 里的 `pa.ipc.open_stream(...)`。
 
+同一份 Arrow 文件反复 `read-arrow` 时，FlatBuffers 解析与逐 cell 解码只做一次：
+缓存的是纯解码产物（列名 / 类型 / 列值），按「路径 + 字节数 + mtime」判失效，
+进程内跨 session 共享；建表与 Appender 仍按各自连接重做。可观测与手动清理：
+
+```
+say $s.arrow-cache-stats;   # {hits => 3, misses => 1, entries => 1}
+$s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
+```
+
 默认拒绝写操作，而且这个判定**来自 DuckDB 自己的解析器**，不是文本匹配：
 `duckdb_extract_statements` 拆语句、`duckdb_prepared_statement_type` 定类型、
 `duckdb_nparams` 数参数。所以 `PRAGMA database_list` 这种只读语句能放行（正则时代
@@ -216,6 +225,12 @@ decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 Diction
 
 ## 状态
 
+- **v0.18.0**：`read-arrow` 解码缓存。重复的 `read-arrow` 不再重解 FlatBuffers：
+  进程级缓存纯解码产物（`names` / `types` / `cols`），按「绝对路径 + 字节数 +
+  mtime」判失效，跨 session 共享（解码结果与连接无关）。刻意**不**缓存字节窗口
+  （`Buf`/`Bytes`/`Tbl`，会把整个文件钉在内存）、schema 对象、临时表（属于连接）。
+  命中后仍各自建表 + Appender，上限 8 个文件 FIFO 淘汰，`Lock` 保护。新增
+  `$s.arrow-cache-stats` / `$s.clear-arrow-cache`。共 812 项回归测试。
 - **v0.17.0**：阶段 11 第二批 —— 重塑与概览。五个动词在 `Frame` 与 `LazyFrame`
   上各一套、语义一致：`explode`（列表列展开，默认保留空列表/NULL 为一行 NULL，
   多列按位置 zip）、`unpivot`（宽转长，走 DuckDB 原生 UNPIVOT）、`pivot`（长转宽，

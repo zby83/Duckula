@@ -21,9 +21,10 @@ use Duckula::Session;
 #|                                     drop / drop-nulls / fill-nulls / cast）
 #|   $frame.pivot(...) / .unpivot(...) 长宽互转（v0.17.0，另有 explode / sample /
 #|                                     describe）
+#|   $s.read-arrow(...)               Arrow 文件导入（v0.18.0 起带解码缓存）
 unit module Duckula;
 
-our $VERSION = '0.17.0';
+our $VERSION = '0.18.0';
 
 my Duckula::Session $default;
 

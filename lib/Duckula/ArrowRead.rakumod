@@ -924,21 +924,86 @@ sub dict-map(@fields --> Hash) {
 #| 就覆盖了第一次的表。
 my Int $arrow-seq = 0;
 
-#| 把 IPC 文件读成一张 Frame。
-#|
-#|     my $df = $s.read-arrow('out.arrow');
-#|     my $df = duckula.read-arrow('out.arrows');
-#|
-#| 数据会落进一张**临时表**（`CREATE TEMP TABLE`），Frame 的 SQL 指向它，
-#| 所以随后的算子全部由 DuckDB 执行。与 `read-parquet` 不同，这里是急切
-#| 的：Arrow 的字节必须现在就解码，临时表也就必须现在就建。连接一关，
-#| 表跟着消失，Frame 不能跨连接使用。
-#|
-#| `:$name` 指定表名；不传就用 `__duckula_arrow_N`（进程内单调递增）。
-our sub read-arrow($session, Str:D $path, Str :$name --> Duckula::Frame) is export {
-    die Duckula::X::Frame.new(reason => "read-arrow: no such file '$path'")
-        unless $path.IO.f;
+# ============================================================
+# 解码缓存
+# ============================================================
 
+#| 指纹 → 解码产物。缓存项形如 `%(names => [...], types => [...], cols => [...])`。
+#|
+#| 只缓存**纯 Raku 值**：列名、DuckDB 类型串、逐列解码后的值。刻意不缓存
+#| `Buf` / `Bytes` / `Tbl` —— 那些是字节窗口，持有底层 Buf，属于「解码过程」
+#| 而非「解码结果」；留着它们等于把整个文件钉在内存里。也不缓存连接或表：
+#| 那些是 session 私有的，见下面 `read-arrow` 的注释。
+my %DECODE-CACHE;
+my Lock $CACHE-LOCK .= new;
+my Int $CACHE-HITS = 0;
+my Int $CACHE-MISSES = 0;
+my @CACHE-ORDER;                 # FIFO 淘汰顺序
+my constant $CACHE-CAP = 8;      # 最多留几个文件的解码结果
+
+#| 文件指纹：绝对路径 + 字节数 + mtime。
+#|
+#| 为什么不用内容哈希：那要先 slurp 整个文件，而 slurp 正是缓存想省掉的一部分
+#| （虽然解码比 slurp 贵得多）。size + mtime 是标准的「文件变没变」判据，
+#| 对「写完立刻再读」也够用 —— 写文件必然更新这两者之一。
+#|
+#| 用绝对路径作键的一部分：相对路径从不同 cwd 指向同一个文件会被当成两个
+#| 键（浪费但不错误），反过来同名不同路径串味才是真问题。
+my sub file-fingerprint(Str:D $path --> Str) {
+    my $io = $path.IO;
+    $io.absolute ~ '\0' ~ $io.s ~ '\0' ~ $io.modified.Str;
+}
+
+#| 查缓存，未命中记一次 miss。命中返回 Hash，否则返回 Nil。
+my sub cache-get(Str:D $key) {
+    my $hit;
+    $CACHE-LOCK.protect: {
+        if %DECODE-CACHE{$key}:exists {
+            $CACHE-HITS++;
+            $hit = %DECODE-CACHE{$key};
+        }
+        else {
+            $CACHE-MISSES++;
+        }
+    }
+    $hit;
+}
+
+#| 存缓存。超过上限按 FIFO 淘汰最老的条目 —— 解码结果是全部行数据，
+#| 不加约束的话长期运行的进程会一直攒着，这不是"优化"而是内存泄漏。
+my sub cache-put(Str:D $key, $entry --> Nil) {
+    $CACHE-LOCK.protect: {
+        unless %DECODE-CACHE{$key}:exists {
+            @CACHE-ORDER.push($key);
+            if @CACHE-ORDER.elems > $CACHE-CAP {
+                my Str $oldest = @CACHE-ORDER.shift;
+                %DECODE-CACHE{$oldest}:delete;
+            }
+        }
+        %DECODE-CACHE{$key} = $entry;
+    }
+}
+
+#| 运行时观测缓存效果（命中/未命中/当前条目数）。
+our sub arrow-cache-stats(--> Hash) is export {
+    $CACHE-LOCK.protect: {
+        %( hits => $CACHE-HITS, misses => $CACHE-MISSES,
+           entries => %DECODE-CACHE.elems );
+    }
+}
+
+#| 清空解码缓存（拿到新计数器的干净起点，测试与手动释放内存都用）。
+our sub clear-arrow-cache(--> Nil) is export {
+    $CACHE-LOCK.protect: {
+        %DECODE-CACHE = ();
+        @CACHE-ORDER = ();
+        $CACHE-HITS = 0;
+        $CACHE-MISSES = 0;
+    }
+}
+
+#| 纯解码：IPC 字节 → 可缓存的列值。不碰 session / 连接 / 临时表。
+my sub decode-arrow(Str:D $path --> Hash) {
     my Buf $raw = $path.IO.slurp(:bin);
     die Duckula::X::Frame.new(reason => "read-arrow: '$path' is empty")
         unless $raw.elems >= 8;
@@ -1030,19 +1095,53 @@ our sub read-arrow($session, Str:D $path, Str :$name --> Duckula::Frame) is expo
         }
     }
 
-    # ---- 建表并灌数据 ----
+    # 列名归一（空名补 column_N、重名加后缀）与 DuckDB 类型都要在解码时
+    # 算好：它们依赖 AField 对象，而 AField 不进缓存。
     my @names = @fields.map(*.name);
     for ^@names.elems -> int $i {
-        # Arrow 允许空列名，DuckDB 不允许；重名也照 Arrow 的顺序加后缀
         @names[$i] = "column_$i" unless @names[$i].chars;
         my Int $dup = @names[^$i].grep(* eq @names[$i]).elems;
         @names[$i] = @names[$i] ~ "_$dup" if $dup;
     }
+    my @types = @fields.map({ duck-type($_) });
+
+    %( names => @names.List, types => @types.List, cols => @cols.List );
+}
+
+#| 把 IPC 文件读成一张 Frame。
+#|
+#|     my $df = $s.read-arrow('out.arrow');
+#|     my $df = duckula.read-arrow('out.arrows');
+#|
+#| 数据会落进一张**临时表**（`CREATE TEMP TABLE`），Frame 的 SQL 指向它，
+#| 所以随后的算子全部由 DuckDB 执行。与 `read-parquet` 不同，这里是急切
+#| 的：Arrow 的字节必须现在就解码，临时表也就必须现在就建。连接一关，
+#| 表跟着消失，Frame 不能跨连接使用。
+#|
+#| `:$name` 指定表名；不传就用 `__duckula_arrow_N`（进程内单调递增）。
+our sub read-arrow($session, Str:D $path, Str :$name --> Duckula::Frame) is export {
+    die Duckula::X::Frame.new(reason => "read-arrow: no such file '$path'")
+        unless $path.IO.f;
+
+    my Str $key = file-fingerprint($path);
+    my $decoded = cache-get($key);
+    unless $decoded.defined {
+        $decoded = decode-arrow($path);
+        cache-put($key, $decoded);
+    }
+
+    # ---- 建表并灌数据 ----
+    # 这一步**不缓存**：TEMP 表属于当前连接，连接一关就没了；换个 session
+    # 就是另一张表。缓存的是上面的纯解码结果，所以跨 session 命中时只需
+    # 重新建表 + Appender，不必再解一遍字节。
+    my @names = $decoded<names>.List;
+    my @types = $decoded<types>.List;
+    my @cols  = $decoded<cols>.List;
 
     my Str $table = $name // ('__duckula_arrow_' ~ (++$arrow-seq));
 
-    my Str $cols-sql = @fields.pairs.map(-> $p {
-        quote-ident(@names[$p.key]) ~ ' ' ~ duck-type($p.value)
+    my Str $cols-sql = @names.kv.map(-> $i, $n {
+        quote-ident($n) ~ ' ' ~ @types[$i]
     }).join(', ');
 
     $session.conn.execute(
@@ -1055,7 +1154,7 @@ our sub read-arrow($session, Str:D $path, Str :$name --> Duckula::Frame) is expo
         for 0, $chunk ...^ $rows -> int $start {
             my Int $stop = min($start + $chunk, $rows);
             my @slice = ($start ..^ $stop).map: -> int $r {
-                [ (^@fields.elems).map({ cell(@cols[$_][$r]) }) ]
+                [ (^@names.elems).map({ cell(@cols[$_][$r]) }) ]
             };
             $session.insert($table, @slice);
         }

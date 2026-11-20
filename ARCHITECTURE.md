@@ -1227,6 +1227,36 @@ eager/lazy 的 schema 天然一致。
 
 回归 `t/19-reshape.rakutest`（52 项）；双后端各 782 项全绿。
 
+### 8.18 read-arrow 解码缓存（v0.18.0）
+
+`read-arrow` 的瓶颈不在 DuckDB，而在自己解 FlatBuffers + 逐 cell 解码
+（几十万行/秒量级）。同一份文件反复导入时，这段纯计算没必要重做。
+
+**缓存的是纯解码产物，不是表，也不是字节**：`%(names, types, cols)`。
+判据是「什么能跨 session 共享」——
+
+| 产物 | 能否缓存 | 原因 |
+|---|---|---|
+| `Buf` / `Bytes` / `Tbl` | ✗ | 字节窗口持有底层 Buf，等于把整个文件钉在内存 |
+| `AField` / schema | ✗ | 只在解码期用（算类型、字典映射），产物是类型串就够 |
+| 列名 / 类型串 / 列值 | ✓ | 纯 Raku 值，不引用连接、Buf 或进程外资源 |
+| 临时表 / Frame | ✗ | TEMP 表属于连接，连接一关就没了 |
+
+`decode-arrow($path)` 被抽成纯函数（只 slurp + 解析 + 解码），`read-arrow`
+查缓存、未命中才调它；拿到产物后**每次都重新建表 + Appender 灌入**——
+这部分依赖具体连接，无法共享，但也比解码便宜得多。跨 session 命中时只
+省解码，各自建表，Frame 仍归属于读它的 session。
+
+**指纹 = 绝对路径 + 字节数 + mtime**。不用内容哈希：那要先 slurp 整个
+文件，而 slurp 正是缓存想省掉的一部分。size + mtime 足以识别「写完又读」
+这类常见变化；测试实测改写文件后指纹变、重解、读到新内容。
+
+进程级缓存上限 8 个文件，FIFO 淘汰（解码结果是全部行数据，不设上限就从
+优化变成内存泄漏）。`Lock` 保护 hits/misses/entries 计数和读写。公开
+`$session.arrow-cache-stats` / `$session.clear-arrow-cache` 供观测与手动释放。
+
+回归 `t/20-arrow-cache.rakutest`（30 项）；双后端各 812 项全绿。
+
 ---
 
 ## 9. SQL 入口与混合查询
@@ -1492,10 +1522,13 @@ duckdb_extract_statements          拆成 N 条
 | 10 | 嵌套类型与字节可复现 | ✅ v0.15.0 完成：`Struct` / `Map` / `List<Struct>` 读入（§8.15）；写出侧 null 槽归一，同一份数据必写出同一串字节（§8.13） |
 | 11 | 清洗与重塑：拼接 / 去重 / 频次 / 改名 / 删列 / 空值 / 类型转换 / 长宽互转 / 展开 / 采样 / 概览 | ✅ v0.16.0 第一批（§8.16）：`concat` `unique` `value-counts` `rename` `drop` `drop-nulls` `fill-nulls` `cast`；✅ v0.17.0 第二批（§8.17）：`pivot` `unpivot` `explode` `sample` `describe` |
 
-> v0.17.0 完成了阶段 0–11 的全部内容，Arrow 读写闭环 + 日常清洗 / 重塑动词齐了。
+| 12 | `read-arrow` 解码缓存 | ✅ v0.18.0 完成（§8.18）：进程级缓存纯解码产物，按「路径 + size + mtime」失效，跨 session 共享；FIFO 上限 8 个文件 |
+
+> v0.18.0 完成了阶段 0–12 的全部内容。阶段 11 的日常动词齐了，阶段 12
+> 把 Arrow 反复导入的解码开销也缓存掉了。
 > 剩下的按「收益递减」排列：`ArrowArrayStream`（只为同进程零拷贝消费者存在，
 > 字节流已覆盖它唯一的实际用途）、`FixedSizeList` / `Union` / `RunEndEncoded`
-> 的读入，以及把 `Session.read-arrow` 的解码结果缓存下来（现在每次导入都要重解一遍）。
+> 的读入。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 
