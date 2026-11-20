@@ -1,6 +1,7 @@
 use v6.d;
 use DB::DuckDB::Arrow;
 use Duckula::X::Frame;
+use Duckula::ArrowIPC;
 
 #| Arrow 视图：一张 Frame 的类型描述（`Schema`）加上逐块的数据（`Chunk`）。
 #|
@@ -70,9 +71,23 @@ method chunks(&code --> Nil) {
     Nil;
 }
 
+#| 写成 Arrow IPC 文件，交给 pyarrow / polars / DuckDB 直接读。
+#|
+#| 这是跨进程交换的出口：C data interface 的裸指针只在本进程有效，而 IPC
+#| 文件是自描述的字节能落到磁盘。`file` 格式（.arrow / .feather）带 footer
+#| 索引、可随机访问；`stream` 格式（.arrows）只是一串 message 加结尾标记，
+#| 适合管道。
+#|
+#|     $df.arrow.write-ipc('out.arrow');
+#|     $df.arrow.write-ipc('out.arrows', :format<stream>);
+method write-ipc(Str:D $path, Str:D :$format = 'file' --> Nil) {
+    self!check-usable('write-ipc');
+    Duckula::ArrowIPC::write-ipc(self, $path, :$format);
+    Nil;
+}
+
 #| 释放 schema 与背后的 result；幂等。
-method free(--> Nil) {
-    return if $!freed;
+method free(--> Nil) {    return if $!freed;
     $!freed = True;
     $!schema.free if $!schema.defined;
     my $r = $!result;

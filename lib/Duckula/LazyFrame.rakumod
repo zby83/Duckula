@@ -75,6 +75,11 @@ class Duckula::LazyFrame {
         self.collect.arrow;
     }
 
+    #| 执行并直接写成 Arrow IPC 文件；语义等同 `self.collect.write-ipc(...)`。
+    method write-ipc(Str:D $path, Str:D :$format = 'file' --> Nil) {
+        self.collect.write-ipc($path, :$format);
+    }
+
     #| 计划树 + 生成的 SQL，一次看全。
     #|
     #| 有它就是计划树相对 eager 路径最直接的收益：出问题时不用再从

@@ -242,6 +242,17 @@ class Duckula::Frame {
         Duckula::Arrow.from-frame(self);
     }
 
+    #| 直接把结果写成 Arrow IPC 文件（`.arrow` / `.feather`）。
+    #|
+    #| 等价于 `self.arrow.write-ipc($path, :$format)`，只是省掉自己收尾。
+    #| 产物是自描述字节，pyarrow / polars / 任何 Arrow 实现都能直接读 ——
+    #| 跨进程交换走这条路，不用 DuckDB 的 `arrow` 扩展。
+    method write-ipc(Str:D $path, Str:D :$format = 'file' --> Nil) {
+        my $a = self.arrow;
+        LEAVE $a.free;
+        $a.write-ipc($path, :$format);
+    }
+
     #| 在当前 Frame 上执行一段 SQL，`self` 指代它自己。
     #| 绑定方式见 Session.sql-on-frame（临时视图，不是子查询）。
     method sql(Str:D $sql, *@args, *%named, Bool :$unsafe = False --> Duckula::Frame) {

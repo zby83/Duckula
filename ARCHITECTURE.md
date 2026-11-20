@@ -746,12 +746,104 @@ DuckDB 对不带类型标注的字面量（`values (1,...)`）推断成 INT32，
 
 #### 阶段 6 的剩余部分
 
-已经打通的是"导出去"（schema + array）。还差两块，都不在 Duckula 这一层：
+已经打通的是"导出去"（schema + array），跨进程的文件级交换见 §8.13。
 
-- **Arrow C stream**：`duckdb_v2_arrow_result_to_arrow_c_stream` 在本机 dll 里有符号，
-  但公开头文件里查不到，签名只能猜；`duckdb_query_arrow` 那一套在 v1.4 起已废弃。
-- **跨进程交换**：`COPY … (FORMAT ARROW)` 需要 `arrow` 扩展（本机装不上），
-  所以文件级别的交换走 Parquet（`read-parquet` / `scan-parquet` 已可用）。
+C 指针那条路（`ArrowArrayStream`）仍然没做，但结论要修正：它**不是做不了**。
+`ArrowArrayStream` 就是四个函数指针的公开结构，用 C shim 自己组装即可；
+没做的原因不是技术障碍，而是用途太窄 —— 裸指针只在本进程有效，没有
+`Inline::Python` 之类的同进程消费者时，它换不出任何东西。真正解决"跟 Python
+交换"的是 IPC 文件，已在 §8.13 落地。
+
+`COPY … (FORMAT ARROW)` 依然是堵的：`arrow` 扩展只发布在标准平台，本机的
+`windows_amd64_mingw` 构建在核心仓和社区仓都是 404。这也是 §8.13 自己写
+编码器的直接原因。
+
+### 8.13 Arrow IPC 导出（v0.11.0）
+
+```raku
+$df.write-ipc('out.arrow');                    # file 格式：magic + messages + footer
+$df.write-ipc('out.arrows', :format<stream>);  # stream 格式：messages + EOS
+```
+
+产物是自描述字节能，pyarrow / polars / 任何 Arrow 实现都能直接打开：
+
+```python
+import pyarrow.ipc as ipc
+t = ipc.open_file('out.arrow').read_all()
+```
+
+#### 为什么要自己写编码器
+
+`COPY … TO … (FORMAT ARROW)` 需要 DuckDB 的 `arrow` 扩展，而该扩展只发布在标准
+平台 —— 本机 `windows_amd64_mingw` 构建去核心仓和社区仓拿都是 404。但 Arrow IPC
+的格式本身是完全公开的：一串「continuation + metadata(FlatBuffers) + body」，外加
+file 格式的 footer 索引。
+
+而写入所需的原材料，DuckDB 已经全给了：`duckdb_to_arrow_schema` 给格式字符串与
+children，`duckdb_data_chunk_to_arrow` 给 buffer 裸指针与长度。缺的只有
+**FlatBuffers 序列化**这一层。于是 `lib/Duckula/ArrowIPC.rakumod` 里手写了一个
+最小构造器（table / struct / vector / string / union），再按 Arrow 的
+`Message.fbs` / `Schema.fbs` / `File.fbs` 摆布局。
+
+#### 三层结构
+
+| 层 | 内容 |
+|---|---|
+| `FlatBuf` | 从后往前写的最小 FlatBuffers 构造器：`start-table` / `slot` / `end-table`、`start-vector` / `end-vector`、`prepend-string`、`finish` |
+| 表布局 | `parse-format` 把 Arrow format 字符串翻成 Type union 标签；`build-field` / `build-schema` / `build-record-batch` / `footer-message` |
+| 封装 | `BodyAcc` 收集 FieldNode 与 buffer 描述并拼 body；`write-ipc` 负责 message 封装、footer、EOS |
+
+#### 六个布局坑（都是「报错指向别处」型）
+
+1. **soffset 的方向**：vtable 在 table 的**低地址**侧，所以存的是
+   `vtable_off - table_off`。写反了表头照样能被当成数字读出来，但字段全错位，
+   症状是 pyarrow 说「Old metadata version not supported」。
+2. **vtable 字段表被 itemize**：`my @slots = %t<slots>` 会把 Array 再套一层，
+   取出来是 `[[...]]`，于是 vtable 里只剩一个字段。`TblState` 用标量属性持有
+   Array 就是为了躲这个。
+3. **`Date.unit` 的默认值是 MILLISECOND**，不是 DAY。省略不写等于声明 date64，
+   4 字节的 date32 会被按 8 字节读，日期飞到几千年后。
+4. **`Block` 的填充位置**：`{int64 offset; int32 metaDataLength; int64 bodyLength}`
+   里 4 字节填充在 metaDataLength **之后**。从后往前写时若只靠 `align(8)` 自动补，
+   填充会落在 offset 和 metaDataLength 之间。
+5. **body 尾部要补到 8 字节**：否则下一条 message 的起点不正，报「Unaligned block」。
+6. **位图尾部高位要清零**：有效位与 bool 数据都是位图，最后那个字节里超出
+   `n` 的高位在 Arrow 里未定义，DuckDB 会留着上一位的残值。
+
+#### 字典（ENUM）
+
+DuckDB 的 ENUM 在 C data interface 里是「索引数组 + `dictionary` 指针」：
+列的 format 是 `C`（uint8），值类型在 `dictionary` 指向的 schema 里（`u`）。
+这里有两处必须一起对上：
+
+- `Field.type` 要写**值类型**（utf8），索引类型放在
+  `DictionaryEncoding.indexType`；照列自己的 `C` 写，pyarrow 会认为字典值是 uint8。
+- 字典值本身要作为 `DictionaryBatch`（`MessageHeader` = 2）发出去，且必须排在
+  第一条引用它的 `RecordBatch` 之前。
+
+顺带一条硬的：`Map` 的 `entries` 必须不可空，`entries.key` 也必须不可空，
+少一条 pyarrow 直接拒收（「Map's keys must be non-nullable」）。
+
+#### 覆盖范围与已知边界
+
+已覆盖：全部整型/浮点、varchar、blob、bool、date、time、timestamp、interval、
+decimal（含 HUGEINT → decimal128(38,0)）、list、struct、map、ENUM。
+
+边界：
+
+- 只写不读。读别人的 Arrow 文件仍走 Parquet（`read-parquet`）。
+- 字典按「每个 chunk 重新发一份」处理，不做 delta。
+- **null 槽对应的物理数据不规范化**：Arrow 规定那里的值未定义，DuckDB 会留下
+  上一位的残值。所以同一份数据两次写出的文件**语义相同、大小相同、schema 段
+  逐字节相同**，但数据段的 null 槽字节可能不同。要逐字节复现得再多做一遍
+  null 槽清零，目前没做。
+
+#### 怎么验
+
+`t/14-arrow-ipc.rakutest` 分两层：先断言文件结构（magic、footer 自洽、EOS、
+continuation），再**让 pyarrow 当裁判**把数据读回来比对。第二层是本机装了
+`python` + `pyarrow` 才跑，没有就 `skip` —— 结构断言能证明"我们写的和读的一致"，
+只有外部实现能证明"字节真的符合规范"。
 
 ---
 
@@ -963,14 +1055,14 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 | 3 | SQL 入口：`duckula.sql` / `Frame.sql`；占位符扫描器；临时视图管理；参数绑定 + 注入网关 | ✅ v0.3.0 完成 |
 | 4 | `LazyFrame` + 计划节点 + `collect`；结构融合；`LazyFrame.sql` | ✅ v0.9.0 完成（借鉴 `Planner`） |
 | 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 ｜ 全部完成：`group-by`+`agg` ✅ v0.6.0；`join` ✅ v0.7.0；`limit` / `slice` / `tail` / `window` ✅ v0.8.0 |
-| 6 | Arrow C stream 导出，与 Python 的 pandas / Polars 交换 | 🟡 半完成：schema + array 导出 ✅ v0.10.0（§8.12）；C stream 与文件级交换见 §8.12 末 |
+| 6 | Arrow 导出，与 Python 的 pandas / Polars 交换 | ✅ 基本完成：schema + array ✅ v0.10.0（§8.12）；Arrow IPC 文件（file / stream）✅ v0.11.0（§8.13）。`ArrowArrayStream` 未做（同进程才有效，见 §8.12 末） |
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | 复用 `Appender` |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
 
-> v0.10.0 已完成阶段 0、1、2、3、4、5，以及阶段 6 的导出那一半
-> （`DB::DuckDB` 1.1.0 补齐了 ArrowSchema 与反向导入，Duckula 在这之上做
-> `Frame.arrow`）。剩下的：阶段 6 的 C stream / 文件级交换、阶段 7（写入，接
-> `Appender`）、阶段 8（严格 SQL 安全校验，要绑 `duckdb_extract_statements`）。
+> v0.11.0 已完成阶段 0–5，以及阶段 6 的导出（schema + array + Arrow IPC 文件）。
+> 剩下的：阶段 7（写入，接 `Appender`）、阶段 8（严格 SQL 安全校验，要绑
+> `duckdb_extract_statements`），以及可选的 `ArrowArrayStream`（只为同进程
+> 零拷贝消费者存在，见 §8.12 末）。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 

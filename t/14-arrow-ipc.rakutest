@@ -1,0 +1,183 @@
+use v6.d;
+use Test;
+use Duckula;
+
+# Arrow IPC 出口：自己写 FlatBuffers，不依赖 DuckDB 的 arrow 扩展。
+#
+# 这里验三层：
+#   1. 文件结构本身（magic、footer 自洽、EOS）；
+#   2. 我们自己的编码是确定性的、两种格式的 schema 段一致；
+#   3. 如果本机有 python + pyarrow，就让它当裁判把数据读回来比对 ——
+#      这是唯一能证明字节真的符合规范的方式，没有就跳过。
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+
+my $d = duckula;
+my $dir = $*TMPDIR.add("duckula-ipc-{$*PID}");
+$dir.mkdir;
+
+END { $dir.dir>>.unlink; $dir.rmdir }
+
+plan 26;
+
+my $base = $d.sql(q{select * from (values
+    (1::BIGINT, 'a', 1.5::DOUBLE, true,  DATE '2020-01-02'),
+    (2::BIGINT, 'bb', 2.5::DOUBLE, false, DATE '2020-01-03'),
+    (3::BIGINT, NULL, NULL,        NULL,  NULL)
+) as t(id, s, f, b, dt)});
+
+# ---------- 结构 ----------
+{
+    my $p = $dir.add('a.arrow').Str;
+    my $a = $base.arrow;
+    lives-ok { $a.write-ipc($p) }, 'write-ipc writes a file';
+    $a.free;
+
+    ok $p.IO.e, 'file exists';
+    my $bytes = $p.IO.slurp(:bin);
+    ok $bytes.elems > 64, 'file is non-trivial';
+
+    is $bytes.subbuf(0, 8).decode('latin-1'), "ARROW1\0\0",
+        'file starts with the magic and two pad bytes';
+    is $bytes.subbuf(*-6).decode('latin-1'), 'ARROW1',
+        'file ends with the magic';
+
+    # <footer><int32 长度><magic>
+    my $flen = $bytes.subbuf(*-10, 4).reverse.map({ .Int }).reduce({ $^a * 256 + $^b });
+    my $footer-start = $bytes.elems - 10 - $flen;
+    ok $footer-start > 0, 'footer length points inside the file';
+    is $bytes.subbuf($footer-start + $flen, 4).reverse.map({ .Int }).reduce({ $^a * 256 + $^b }),
+       $flen, 'footer length field is symmetric';
+
+    # root uoffset 必须指向 footer 内部，而不是文件头 —— 写成有符号偏移
+    # 是最早那个 bug 的症状。
+    my $root = $bytes.subbuf($footer-start, 4).reverse.map({ .Int }).reduce({ $^a * 256 + $^b });
+    ok $root > 0 && $root < $flen, 'footer root offset lands inside the footer';
+}
+
+# ---------- stream 格式 ----------
+{
+    my $p = $dir.add('a.arrows').Str;
+    my $a = $base.arrow;
+    $a.write-ipc($p, :format<stream>);
+    $a.free;
+
+    my $bytes = $p.IO.slurp(:bin);
+    isnt $bytes.subbuf(0, 6).decode('latin-1'), 'ARROW1',
+        'stream format has no leading magic';
+    is $bytes.subbuf(*-8).List.join(','), '255,255,255,255,0,0,0,0',
+        'stream ends with the EOS marker';
+    is $bytes.subbuf(0, 4).List.join(','), '255,255,255,255',
+        'each message starts with the continuation marker';
+}
+
+# ---------- 错误处理 ----------
+{
+    my $a = $base.arrow;
+    nok dies({ $a.write-ipc($dir.add('x.arrow').Str) }), 'file format is accepted';
+    ok dies({ $a.write-ipc($dir.add('y.bin').Str, :format<parquet>) }),
+        'unknown format is rejected';
+    $a.free;
+    ok dies({ $a.write-ipc($dir.add('z.arrow').Str) }),
+        'write-ipc after free() dies';
+}
+
+# ---------- 确定性 ----------
+{
+    my $p1 = $dir.add('d1.arrow').Str;
+    my $p2 = $dir.add('d2.arrow').Str;
+    for $p1, $p2 -> $p {
+        my $a = $base.arrow;
+        $a.write-ipc($p);
+        $a.free;
+    }
+    # 逐字节可复现只对 metadata 成立：Arrow 明确规定 null 槽对应的数据是
+    # 未定义的（DuckDB 会留下上一位的残值），所以断言整个文件相同是在
+    # 要求一件格式并不保证的事。schema 段必须稳定 —— 缓存和 diff 都靠它。
+    sub schema-region(Buf $b --> Buf) {
+        my $mlen = $b.subbuf(12, 4).reverse.map({ .Int }).reduce({ $^a * 256 + $^b });
+        $b.subbuf(0, 16 + $mlen);
+    }
+    ok schema-region($p1.IO.slurp(:bin)) eqv schema-region($p2.IO.slurp(:bin)),
+        'the schema message is byte-identical across writes';
+    is $p1.IO.s, $p2.IO.s, 'both writes land on the same total size';
+
+    # 两种格式的 schema message 应该逐字节相同（只是外层封装不同）
+    my $s1 = $dir.add('s1.arrows').Str;
+    my $a = $base.arrow;
+    $a.write-ipc($s1, :format<stream>);
+    $a.free;
+    my $f = $p1.IO.slurp(:bin);
+    my $s = $s1.IO.slurp(:bin);
+    is-deeply $s.subbuf(0, 64).List, $f.subbuf(8, 64).List,
+        'schema message bytes match across formats';
+}
+
+# ---------- 类型覆盖 ----------
+{
+    my $df = $d.sql(q{select
+        1::TINYINT a, 2::SMALLINT b, 3::INTEGER c, 4::BIGINT d,
+        5::UTINYINT e, 6::USMALLINT f, 7::UINTEGER g, 8::UBIGINT h,
+        1.5::FLOAT i, 2.5::DOUBLE j, true k, 'txt' l,
+        1.25::DECIMAL(18,4) m, DATE '2020-01-01' n,
+        TIMESTAMP '2020-01-01 00:00:00' o, TIME '12:00:00' p,
+        [1,2,3] q, {'x': 1} r, MAP {'k': 1} s, '\x41'::BLOB t});
+    my $path = $dir.add('types.arrow').Str;
+    my $a = $df.arrow;
+    lives-ok { $a.write-ipc($path) }, 'every supported type encodes';
+    $a.free;
+    ok $path.IO.s > 0, 'typed file is non-empty';
+}
+
+# ---------- 空结果 / 字典 ----------
+{
+    my $p = $dir.add('empty.arrow').Str;
+    my $a = $d.sql(q{select 1::BIGINT a, 'x' b where false}).arrow;
+    lives-ok { $a.write-ipc($p) }, 'zero-row result still writes a schema';
+    $a.free;
+
+    $d.conn.execute("create type ipc_mood as enum ('sad','ok','happy')");
+    my $q = $d.sql(q{select 'ok'::ipc_mood m from range(3)});
+    my $pq = $dir.add('enum.arrow').Str;
+    my $aq = $q.arrow;
+    lives-ok { $aq.write-ipc($pq) }, 'ENUM (dictionary) encodes';
+    $aq.free;
+    ok $pq.IO.s > 0, 'enum file is non-empty';
+}
+
+# ---------- 用 pyarrow 当裁判 ----------
+{
+    my $has-pyarrow = (try {
+        my $p = run('python', '-c', 'import pyarrow', :out, :err);
+        $p.exitcode == 0;
+    }) // False;
+
+    if $has-pyarrow {
+        my $data = $dir.add('verify.arrow').Str;
+        my $a = $base.arrow;
+        $a.write-ipc($data);
+        $a.free;
+
+        my $code = qq{
+import pyarrow.ipc as ipc
+t = ipc.open_file(r"$data").read_all()
+print(t.num_rows, t.num_columns)
+print(",".join(t.schema.names))
+print(t.to_pydict()["id"] == [1,2,3])
+print(t.to_pydict()["s"] == ["a","bb",None])
+};
+        my $proc = run('python', '-c', $code, :out, :err);
+        my @lines = $proc.out.lines;
+        is @lines[0], '3 5', 'pyarrow sees 3 rows and 5 columns';
+        is @lines[1], 'id,s,f,b,dt', 'pyarrow sees the column names';
+        is @lines[2], 'True', 'pyarrow reads the integer column';
+        is @lines[3], 'True', 'pyarrow reads NULLs in the string column';
+    }
+    else {
+        skip 'python/pyarrow not available', 4;
+    }
+}

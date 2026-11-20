@@ -91,7 +91,19 @@ $arrow.chunks(-> $chunk {
     say $chunk.column(0).ints;     # 按 schema 的类型选 .ints / .int32s / .strs ...
 });
 $arrow.free;
+
+# 12. 落成 Arrow IPC 文件：跨进程交给 pyarrow / Polars
+$df.write-ipc('out.arrow');                              # file 格式（.arrow/.feather）
+$df.write-ipc('out.arrows', :format<stream>);            # stream 格式，适合管道
+
+#     Python 侧：
+#     >>> import pyarrow.ipc as ipc
+#     >>> ipc.open_file('out.arrow').read_all().to_pydict()
 ```
+
+Arrow IPC 的字节由 Duckula 自己编码（一个最小 FlatBuffers 构造器 + Arrow 的
+Message/Schema/File 布局），**不需要 DuckDB 的 `arrow` 扩展**。覆盖基本类型、
+decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 DictionaryBatch）。
 
 `Frame` 与 `LazyFrame` 语义完全一致（同一套列名白名单、表达式、聚合、join 规则），
 区别只在「什么时候拼 SQL」：`Frame` 每一步立刻套一层 `SELECT`，`LazyFrame` 攒计划树、
@@ -110,6 +122,11 @@ $arrow.free;
 
 ## 状态
 
+- **v0.11.0**：阶段 6 收口 —— Arrow IPC 导出。`write-ipc($path, :$format<file|stream>)`
+  把结果直接写成 Arrow IPC 字节（`Duckula::ArrowIPC`：自写 FlatBuffers 构造器 +
+  Message/Schema/RecordBatch/Footer 布局 + DictionaryBatch）。绕开 `COPY … FORMAT
+  ARROW` 对 `arrow` 扩展的依赖（该扩展只在标准平台发布）。全类型覆盖，产物用
+  pyarrow 26 逐值验证。共 457 项回归测试。
 - **v0.10.0**：阶段 6 的第一半 —— Arrow 出口。`Frame.arrow` / `LazyFrame.arrow`
   返回 `Duckula::Arrow`：`.schema` 是整表类型描述（含嵌套结构），`.chunks` 逐块给
   2048 行的 Arrow array，`.fields` / `.format-of` 查类型，`free` 幂等。依赖
