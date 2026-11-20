@@ -1,0 +1,97 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::X::Frame;
+use Duckula::X::Guard;
+
+# ============ 表达式渲染（纯字符串）============
+is col('amount').render, '"amount"', 'col() 立刻过 quote-ident';
+is col(q{weird"col}).render, '"weird""col"', '列名里的双引号被双写';
+is (col('a') + 1).render, '("a" + 1)', '算术：列 + 字面量';
+is (1 + col('a')).render, '(1 + "a")', '算术：字面量 + 列（左结合也支持）';
+is (col('a') * 2 + 1).render, '(("a" * 2) + 1)', '优先级靠括号表达';
+is (col('a') / col('b')).render, '("a" / "b")', '列 / 列';
+is (-col('x')).render, '(-"x")', '一元负号';
+
+is (col('age') > 18).render, '("age" > 18)', '比较 >';
+is (18 < col('age')).render, '(18 < "age")', '比较 <（反向）';
+is (col('n') == 0).render, '("n" = 0)', 'Raku 的 == 映射到 SQL 的 =';
+is (col('n') != 0).render, '("n" <> 0)', 'Raku 的 != 映射到 SQL 的 <>';
+
+is ((col('a') > 1) & (col('b') < 2)).render,
+    '(("a" > 1) AND ("b" < 2))', '逻辑与';
+is ((col('a') > 1) | (col('b') < 2)).render,
+    '(("a" > 1) OR ("b" < 2))', '逻辑或';
+is col('flag').not.render, '(NOT "flag")', '取反用 .not 方法';
+
+is col('city').starts-with('北').render,
+    q{starts_with("city", '北')}, '字符串前缀';
+is col('city').contains('京').render,
+    q{contains("city", '京')}, '字符串包含';
+is col('city').upper.render, 'upper("city")', 'upper';
+is col('city').length.render, 'length("city")', 'length';
+
+is col('amount').sum.render, 'sum("amount")', '聚合渲染';
+is col('amount').mean.render, 'avg("amount")', 'mean 映射到 avg';
+
+# ============ 表达式元信息 ============
+is col('a').columns.keys.join(','), 'a', 'columns 记录引用列';
+is (col('a') + col('b') * 2).columns.keys.sort.join(','), 'a,b', '组合表达式合并列集合';
+is (col('a') + 1).columns.keys.join(','), 'a', '字面量不贡献列名';
+is (col('a') * 1.1).alias('x').as, 'x', 'alias 记录别名';
+is (col('a') * 1.1).alias('x').render, '("a" * 1.1)', 'alias 不改变渲染结果';
+
+# ============ 集成 ============
+my $d = Duckula::Session.new;
+my $df = $d.sql(q{select * from (values (1, 'bj', 100), (2, 'sh', 200), (3, 'bj', 400))
+                          as t(x, city, amount)});
+
+my $f = $df.filter(col('amount') > 100);
+is $f.rows.elems, 2, 'filter(Expr) 过滤行数';
+is $f.rows.map(*[0]).List.raku, '(2, 3)', 'filter(Expr) 过滤正确的行';
+
+my $frag = $df.filter('city = ?', 'bj');
+is $frag.rows.map(*[0]).List.raku, '(1, 3)', 'filter(片段, 参数) 走绑定';
+
+my $logic = $df.filter((col('city').starts-with('b')) & (col('amount') >= 400));
+is $logic.rows.map(*[0]).List.raku, '(3,)', '逻辑组合生效';
+
+my $w = $df.with-column((col('amount') * 2).alias('doubled'));
+is $w.names.join(','), 'x,city,amount,doubled', 'with-column 追加列';
+is $w.rows.map(*[3]).List.raku, '(200, 400, 800)', 'with-column 计算正确';
+
+my $w2 = $df.with-column(col('city').upper, :name<city_up>);
+is $w2.rows.map(*[3]).List.raku, '("BJ", "SH", "BJ")', 'with-column 支持 :name 且能盖过已有列名';
+
+my $s = $df.sort-values('amount', :desc);
+is $s.rows.map(*[0]).List.raku, '(3, 2, 1)', 'sort-values 降序';
+is $df.sort-values('amount').rows.map(*[0]).List.raku, '(1, 2, 3)', 'sort-values 默认升序';
+
+my $chain = $df.filter(col('x') >= 2)
+               .with-column((col('amount') / col('x')).alias('ratio'))
+               .sort-values('ratio', :desc);
+is $chain.names.join(','), 'x,city,amount,ratio', '链式调用保持列序';
+is $chain.rows.map(*[0]).List.raku, '(3, 2)', '链式调用结果正确';
+
+# 过滤后仍可继续用 SQL
+is $chain.sql('select count(*) as n from self').rows[0][0].Int, 2,
+    '算子产出的 Frame 仍支持 Frame.sql';
+
+# ============ 错误处理 ============
+throws-like { $df.filter(col('nope') > 1) }, Duckula::X::Frame,
+    'filter 引用未知列被拒';
+throws-like { $df.with-column(col('nope') * 2, :name<z>) }, Duckula::X::Frame,
+    'with-column 引用未知列被拒';
+throws-like { $df.with-column(col('x') * 2) }, Duckula::X::Frame,
+    'with-column 缺别名被拒';
+throws-like { $df.sort-values('nope') }, Duckula::X::Frame,
+    'sort-values 未知列被拒';
+
+throws-like { $df.filter('x = 1; DROP TABLE t') }, Duckula::X::Guard,
+    'filter 片段夹带多语句被拒';
+throws-like { $df.filter('x = ?') }, Duckula::X::Guard,
+    'filter 片段占位符与实参不匹配被拒';
+throws-like { $df.filter('') }, Duckula::X::Guard,
+    'filter 空片段被拒';
+
+done-testing;

@@ -17,7 +17,7 @@ use Duckula::Session;
 #|   $frame.filter(...)                pandas / Polars 风格 API（阶段 1 起）
 unit module Duckula;
 
-our $VERSION = '0.4.0';
+our $VERSION = '0.5.0';
 
 my Duckula::Session $default;
 

@@ -1,5 +1,7 @@
 use v6.d;
 use Duckula::SQL;
+use Duckula::Guard;
+use Duckula::Expr;
 use Duckula::Series;
 use Duckula::X::Frame;
 
@@ -121,6 +123,83 @@ class Duckula::Frame {
             :$!session,
             relation-sql => "SELECT {@picked.join(', ')} "
                           ~ "FROM ({$!relation-sql}) AS __duckula_select",
+        );
+    }
+
+    #| 表达式引用的列必须在 names 里，否则拼错的列名会被 DuckDB 静默当成
+    #| 「未知标识符」报错，或者更糟——在外层子查询里意外绑定到别的列。
+    method !check-columns(Set $cols, Str:D $op --> Nil) {
+        return unless $cols.elems;
+        my Set $known = self.names.Set;
+        for $cols.keys.sort -> $c {
+            die Duckula::X::Frame.new(
+                reason => "$op refers to unknown column '$c'; "
+                        ~ "available: {self.names.join(', ')}"
+            ) unless $known{$c};
+        }
+    }
+
+    #| 过滤行。表达式版本，列名已在 col() 里过 quote-ident：
+    #|
+    #|   $df.filter(col('amount') > 100);
+    #|   $df.filter((col('city').starts-with('北')) & (col('amount') > 100));
+    multi method filter(Duckula::Expr:D $pred --> Duckula::Frame) {
+        self!check-columns($pred.columns, 'filter');
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_filter "
+                          ~ "WHERE {$pred.render}",
+        );
+    }
+
+    #| 过滤行。SQL 片段版本，值必须走 `?` 绑定：
+    #|
+    #|   $df.filter('city = ?', $city);
+    #|
+    #| 片段里的列名是裸写的（这是受信代码入口），但值和语句边界仍然受网关保护：
+    #| 不许夹带多条语句，`?` 个数必须与实参一致。
+    multi method filter(Str:D $pred, *@args --> Duckula::Frame) {
+        check-fragment($pred, :params(@args.elems));
+        my Str $p = @args.elems ?? render-bindings($pred, @args) !! $pred;
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_filter "
+                          ~ "WHERE $p",
+        );
+    }
+
+    #| 新增（或覆盖）一列：
+    #|
+    #|   $df.with-column((col('amount') * 1.1).alias('amount_taxed'));
+    #|   $df.with-column(col('city').upper, :name<city_up>);
+    multi method with-column(Duckula::Expr:D $e, Str :$name --> Duckula::Frame) {
+        my $raw = $name // $e.as;
+        die Duckula::X::Frame.new(
+            reason => 'with-column needs an alias: '
+                    ~ 'use .alias("name") on the expression or pass :name<name>'
+        ) unless $raw.defined && $raw.Str ne '';
+        my Str $n = $raw.Str;
+
+        self!check-columns($e.columns, 'with-column');
+
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => "SELECT *, {$e.render} AS {quote-ident($n)} "
+                          ~ "FROM ({$!relation-sql}) AS __duckula_with",
+        );
+    }
+
+    #| 按某列排序。列名过 quote-ident + 白名单。
+    multi method sort-values(Str:D $column, Bool :$desc = False --> Duckula::Frame) {
+        my Set $known = self.names.Set;
+        die Duckula::X::Frame.new(
+            reason => "no column named '$column'; available: {self.names.join(', ')}"
+        ) unless $known{$column};
+
+        Duckula::Frame.new(
+            :$!session,
+            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_sort "
+                          ~ "ORDER BY {quote-ident($column)}" ~ ($desc ?? ' DESC' !! ''),
         );
     }
 

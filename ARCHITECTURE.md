@@ -225,18 +225,53 @@ $df.lazy
    .collect;
 ```
 
+**v0.5.0 已实现 eager 版**：`filter` / `with-column` / `sort-values` 都已可用，而且它们是
+真正的 SQL 组合（每次调用只在 `relation-sql` 外面包一层 `SELECT`），所以链式调用不会
+把数据搬进 Raku。还差 `lazy` / `collect` / `group-by` / `agg` / `limit`。
+
+```raku
+$df.filter(col('amount') > 100)
+   .with-column((col('amount') * 1.1).alias('taxed'))
+   .sort-values('taxed', :desc);
+```
+
 ### 8.4 表达式
 
 ```raku
-col("amount") + 1;
-col("amount") > 100;
-col("city").str.starts-with("北");
-col("amount").sum;
-col("amount").mean;
-col("created_at").dt.year;
+col("amount") + 1;                  # ("amount" + 1)
+col("amount") > 100;                # ("amount" > 100)
+col("city").starts-with("北");      # starts_with("city", '北')
+col("city").contains("京");         # contains("city", '京')
+col("amount").sum;                 # sum("amount")
+col("amount").mean;                # avg("amount")
+col("flag").not;                   # (NOT "flag")
 ```
 
-每个 Expr 自身持有一段 SQL 片段，`render` 时拼成完整查询。
+每个 Expr 自身持有一段 SQL 片段，`render` 时拼成完整查询。v0.5.0 已实现。
+
+**Expr 自带 `$.columns`，这是防注入的关键。** 表达式是拼出来的，Frame 拿到的只是
+一段字符串，没法再反解出列名。所以每个 Expr 在构造时就把「引用了哪些列」记进一个
+`Set`，Frame 执行前拿它和 `names` 对账——拼错列名当场报错，而不是让 DuckDB 在外层
+子查询里默默绑定到别的列。
+
+#### Raku 运算符重载的三个坑
+
+这些是实现时才发现的，重写一遍还会再撞：
+
+| 坑 | 现象 | 对策 |
+|---|---|---|
+| `prefix:<!>` 不能重载 | `Too many symbols provided for categorical of type prefix; needs only 1` | 取反写成 `.not` 方法 |
+| 类别内前向引用崩 resolver | `Use of Nil in string context` + `Cannot unbox a type object (Nil) to a str`，不是友好报错 | 别让 `A` 的方法返回类型指向后面才定义的 `B` |
+| 插值里的 `$fn(...)` | `No such method 'CALL-ME' for string 'sum'` | 写成 `$fn ~ '(' ~ $!sql ~ ')'` |
+
+第三个特别阴——`"$fn({$!sql})"` 看起来像模板插值，但 Raku 会把 `$fn(...)` 当成函数调用
+去执行，而 `$fn` 只是个 Str。
+
+#### 为什么是 `.starts-with` 而不是 `.str.starts-with`
+
+原本想做 `.str` 二级对象（更像 Polars），但它会引入 `Duckula::Expr` → `Duckula::ExprStr`
+的跨类前向引用，直接触发上表第二条。改成扁平的 `col('city').starts-with('北')`，
+反而更短。
 
 ### 8.5 Series
 
@@ -481,7 +516,7 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 |---|---|---|
 | 0 | 骨架：META6 + `Duckula` 入口 + `read-csv` / `head` / `names` | ✅ v0.4.0 完成 |
 | 1 | `Series` 薄包 ColumnView；`Frame` 薄包 Result；`sum/mean/min/max` | ✅ v0.4.0 完成 |
-| 2 | 表达式系统 + `render` 成 SQL；`select` / `filter` / `with-column` | 借鉴 `SQL` 纯函数 |
+| 2 | 表达式系统 + `render` 成 SQL；`select` / `filter` / `with-column` | ✅ v0.5.0 完成 |
 | 3 | SQL 入口：`duckula.sql` / `Frame.sql`；占位符扫描器；临时视图管理；参数绑定 + 注入网关 | ✅ v0.3.0 完成 |
 | 4 | `LazyFrame` + 计划节点 + `collect`；谓词下推；`LazyFrame.sql` | 借鉴 `Planner` |
 | 5 | `join` / `group-by` / `sort` / `limit` / `window` | 阶段 2-4 |
@@ -489,7 +524,8 @@ sub quote-ident(Str:D $n --> Str) { '"' ~ $n.subst('"', '""', :g) ~ '"' }
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | 复用 `Appender` |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | 阶段 3 |
 
-> v0.4.0 已完成阶段 0、1、3；下一步是阶段 2（表达式系统 + `filter` / `with-column`）。
+> v0.5.0 已完成阶段 0、1、2、3；下一步是阶段 4（`LazyFrame` + `collect`）或
+> 阶段 5（`join` / `group-by` / `window`），两者可以并行推进。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 

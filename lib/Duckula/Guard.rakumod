@@ -50,6 +50,33 @@ our sub check-sql(
     }
 }
 
+#| 校验一段 SQL **片段**（谓词、投影表达式），不是完整语句。
+#|
+#| 与 check-sql 的区别：片段没有 `SELECT` 开头，无法做只读判定，也拿不到
+#| 表名，所以只做两件能做的事——不许夹带多条语句，占位符必须和实参对齐。
+#| 「只读」在这里由调用方保证：片段最终会被拼进 `SELECT ... WHERE <片段>`。
+our sub check-fragment(Str:D $sql, Int :$params = 0 --> Nil) is export {
+    die Duckula::X::Guard.new(reason => 'empty SQL fragment')
+        unless so $sql.trim.chars;
+
+    my Int $stmts = statement-count($sql);
+    if $stmts > 1 {
+        die Duckula::X::Guard.new(
+            reason => "fragment contains $stmts statements; "
+                    ~ 'only a single expression is allowed'
+        );
+    }
+
+    my Int $found = placeholder-count($sql);
+    if $found != $params {
+        die Duckula::X::Guard.new(
+            reason => "placeholder mismatch: fragment has $found '?' but $params "
+                    ~ 'parameter(s) were bound; pass values as bind parameters '
+                    ~ 'instead of interpolating them into the fragment'
+        );
+    }
+}
+
 #| 给连接打开沙箱。切断 DuckDB 的文件读写、网络访问与扩展安装：
 #|   read_csv('/etc/passwd') / COPY ... TO / ATTACH 'http://...' / INSTALL ...
 our sub apply-sandbox($conn, Bool :$allow-external = False --> Nil) is export {

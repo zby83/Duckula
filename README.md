@@ -10,33 +10,33 @@
 
 ```raku
 use Duckula;
+use Duckula::Expr;
 
 my $d = duckula;                                      # 默认会话；隔离用 Duckula::Session.new
 
 # 1. 读文件（路径走参数绑定）
 my $df = $d.read-csv('orders.csv');
-# 或直接写 SQL：my $df = $d.sql('select * from read_csv_auto(?) where amount > ?', 'orders.csv', 100);
 
 say $df.names;         # 列名
 say $df.shape;         # (行数, 列数)
-say $df.head(5).rows;
 
 # 2. 取列 -> Series（注意是 {} 不是 []，Raku 的 [] 只收 Int）
 my $amount = $df{'amount'};
 say $amount.sum;       # 走向量内存，整数列返回 Int
-say $amount.mean;
-say $amount.to-list;
 
-say $df.select('city', 'amount').names;
+# 3. 表达式与算子（全部编译成 SQL，数据不搬进 Raku）
+my $hot = $df.filter((col('amount') > 100) & (col('city').starts-with('北')))
+             .with-column((col('amount') * 1.1).alias('amount_taxed'))
+             .sort-values('amount', :desc);
 
-# 3. 在 Frame 上直写 SQL，self 指当前 Frame
-my $by-city = $df.sql('select city, count(*) as n from self group by city order by n desc');
+# 4. 也可以直接写 SQL，self 指当前 Frame
+my $by-city = $hot.sql('select city, count(*) as n from self group by city order by n desc');
 
-# 4. 临时视图用完可回收（连接关闭时也会自动消失）
+# 5. 临时视图用完可回收（连接关闭时也会自动消失）
 $d.drop-views;
 ```
 
-`filter` / `group-by` / `sort-values` 与 Polars 风格懒执行见路线图。
+`group-by` / `join` / `LazyFrame` 与写入见路线图。
 
 ## 设计原则
 
@@ -50,16 +50,18 @@ $d.drop-views;
 
 ## 状态
 
+- **v0.5.0**：表达式系统——`col()`、算术 / 比较 / 逻辑运算符重载、字符串方法，
+  以及建立在它上面的 `filter` / `with-column` / `sort-values`（全部编译成 SQL）。
+  累计 184 项回归测试全绿。
 - **v0.4.0**：数据入口与 `Series`——`read-csv` / `read-parquet`（路径走绑定参数）、
   `$df{'col'}` → Series（ColumnView 薄包，聚合零拷贝）、`$df[0]`、`$df.select(...)`。
-  `Series.sum` 不再返回字符串。累计 140 项回归测试全绿。
 - **v0.3.0**：SQL 入口——`duckula.sql(...)`、`Frame.sql("... from self ...")`、
   字符串感知的 `self` 占位符扫描（临时视图绑定，不是子查询）、参数固化、临时视图回收。
 - **v0.2.0**：注入防护层——`Duckula::SQL`（转义 / 掩码 / 计数 / 只读判定）+
   `Duckula::Guard`（单语句 / 只读 / 占位符校验 + 外部访问沙箱）。
 - **v0.1.0**：骨架（`META6.json` + 入口模块 + 加载测试）。
 
-`LazyFrame`、表达式系统、`filter` / `group-by` / `join` 与写入（Parquet / Appender）仍待实现。
+`LazyFrame`、`group-by` / `agg` / `join` 与写入（Parquet / Appender）仍待实现。
 
 路线图见 [ARCHITECTURE.md](ARCHITECTURE.md#10-路线图)。
 
