@@ -145,7 +145,8 @@ decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 Diction
 分支一一对称。DuckDB 没有内置的 `read_arrow`（`arrow` 扩展没有 mingw 构建），因此
 这里走「解码成 Raku 值 → `CREATE TEMP TABLE` → Appender 灌入」：没有裸指针、没有
 废弃的 `duckdb_arrow_array_scan`，每个不支持的类型都能报出**列名 + Arrow 类型**。
-标量与 `List<标量>` 全部支持；`Struct` / `Map` / `FixedSizeList` / `Union` 明确报错。
+标量、`List`、`Struct`、`Map` 及其任意互相嵌套全部支持（`Map` 就按
+`List<Struct>` 解）；`FixedSizeList` / `Union` / `RunEndEncoded` 明确报错。
 两处有意的降级：Arrow 的 `Interval` 落成文本（Appender 的 cast 不支持 VARCHAR→INTERVAL），
 `Duration` 落成 `BIGINT`（保留原始计数）。
 
@@ -184,6 +185,16 @@ decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 Diction
 
 ## 状态
 
+- **v0.15.0**：嵌套类型读入 + 字节可复现。`read-arrow` 现在能读 `Struct` /
+  `Map` / `List<Struct>` / 结构套结构：`Map` 在 Arrow 里就是
+  `List<Struct<key, value>>`，entries 直接复用 Struct 的解码分支，因此没有新增
+  一套类型系统。渲染回 DuckDB 时三种容器各用它能 cast 的形式（`[..]` /
+  `{'k': v}` / `{k=v}`），转义按 DuckDB 自己打印 VARCHAR 的规矩（反斜杠双写、
+  单引号写成 `\'`）—— 混用 SQL 标准的单引号双写不会报错，只会静默给出错误的
+  字符串。写出侧同时补了 **null 槽归一**：定长槽清零、位图空值位清零、变长槽
+  清掉旧数据并把 offset 改成「长度 0」、复合类型把父级的空传给子级，于是同一份
+  逻辑数据必然写出逐字节相同的文件（CASE 出来的列、过滤后的列与源列三者字节
+  一致）。共 649 项回归测试。
 - **v0.14.0**：Arrow 往返闭合 —— `ipc-buf` 与 `read-arrow`。
   `Frame.ipc-buf` / `LazyFrame.ipc-buf` / `Arrow.ipc-buf` 把结果编码成内存里的
   IPC 字节（默认 stream 格式），与 `write-ipc` 共用同一份编码逻辑、字节逐位相同；

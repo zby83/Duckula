@@ -832,12 +832,15 @@ decimal（含 HUGEINT → decimal128(38,0)）、list、struct、map、ENUM。
 
 边界：
 
-- 写读已闭合：v0.14.0 起 `read-arrow` 能把这类文件读回来（§8.15）。
+- 写读已闭合：v0.14.0 起 `read-arrow` 能把这类文件读回来（§8.15），v0.15.0 起
+  `struct` / `map` 也在读侧落地。
 - 字典按「每个 chunk 重新发一份」处理，不做 delta（读侧支持 delta）。
-- **null 槽对应的物理数据不规范化**：Arrow 规定那里的值未定义，DuckDB 会留下
-  上一位的残值。所以同一份数据两次写出的文件**语义相同、大小相同、schema 段
-  逐字节相同**，但数据段的 null 槽字节可能不同。要逐字节复现得再多做一遍
-  null 槽清零，目前没做。
+- **null 槽已规范化**（v0.15.0）：Arrow 规定空值那一格的内容未定义，DuckDB 目前
+  多数时候会顺手清掉，但规范不保证、不同版本不一致。写出侧现在显式做一遍归一 ——
+  定长槽清零、位图的空值位清零、变长槽先清掉自己占的那段数据再把 offset 改成
+  「长度 0」、复合类型把父级的空传给子级。于是**同一份逻辑数据必然写出逐字节
+  相同的文件**，与算子顺序、物理布局、DuckDB 版本都无关。代价是写出时多一次
+  线性扫（只扫空值槽，非空行完全不碰）。
 
 #### 怎么验
 
@@ -906,7 +909,7 @@ $s.create-table('x', $df);                           # 也接 LazyFrame / SQL �
 
 ---
 
-### 8.15 Arrow IPC 读入（v0.14.0）
+### 8.15 Arrow IPC 读入（v0.14.0 起，v0.15.0 补齐嵌套）
 
 ```raku
 my $df = $s.read-arrow('out.arrow');                     # file 格式
@@ -967,9 +970,26 @@ utf8 / binary / large*
     buffers: [validity, offsets, data]
 list / large_list
     buffers: [validity, offsets] + 子节点递归
-struct / map / fixedsize_list
+struct
+    buffers: [validity] + 各子节点递归（无 offsets）
+map
+    buffers: [validity, int32 offsets] + entries 子节点（一个 Struct）
+fixedsize_list / union
     明确 die
 ```
+
+`struct` 与 `map` 是 v0.15.0 补上的，两者都不改变上面那套流式消费的规矩：
+
+- **struct** 自己没有 offsets，一个 FieldNode + 一个 validity，然后各子列按声明
+  顺序各来一遍；子列长度与父列相同，所以逐行拼值即可。
+- **map** 在 Arrow 里就是 `List<Struct<key, value>>` —— 只有 offsets 要自己读，
+  entries 整个交给 `decode-field` 当 Struct 解。这是规范省下来的力气：`KeyValue`
+  不是新类型，是 struct 的一个特例。
+- 元素大小写回时靠 `StructVal` / `MapVal`：**不能**用 Raku 的 `Hash`，因为它
+  不保证遍历顺序，而 STRUCT 字面量必须按 schema 的顺序写字段名；Map 的键也不
+  一定是字符串。两个类都只装一个 Array，属性用标量 `$.vals` /
+  `$.pairs` —— `@`-sigil 属性装 Array 会被 itemize 一层，取出来就成了「一个
+  元素的数组」。
 
 `validity` 为空（长度 0）表示「这一列没有 NULL」，不能按"剩余字节"推断 ——
 这正是 `Bytes` 要同时带 `base` 与 `len` 的原因：长度为 0 的合法 buffer 和
@@ -982,7 +1002,26 @@ struct / map / fixedsize_list
 
 `Appender` 对 `Bool` / `Int` / `Rat` / `Num` / `Str` / `Blob` 有原生绑定，其它
 走 `.Str`。Arrow 的时间和日期在 Raku 侧先转成 `YYYY-MM-DD[ HH:MM:SS.ffffff]` 文本，
-DuckDB 自己 cast；`List` 转成 `[a, b]` 文本（元素是字符串时加单引号并双写转义）。
+DuckDB 自己 cast。
+
+三种容器都渲染成 DuckDB **能 cast 回来**的文本：
+
+| 类型 | 写法 |
+|---|---|
+| `LIST` | `[1, 2, NULL]` |
+| `STRUCT` | `{'name': <value>, ...}` |
+| `MAP` | `{'key'=<value>, ...}` |
+
+这里的转义规则不是 SQL 标准的「单引号双写」，而是 DuckDB 自己打印 VARCHAR 时
+用的那一套：**反斜杠双写、单引号写成 `\'`**。两种写法混用不会报错，只会静默
+给出错误的字符串（`'q''r'` 被读成 `qr`），所以必须与打印格式对齐。
+
+`MAP` 尤其要注意：`MAP {…}` 前缀和 `k:v` 冒号只在小写 SQL 字面量里成立，
+`VARCHAR -> MAP` 的 cast 只认 `{k=v}`。
+
+`BLOB` 在容器里也走 `\xNN` 转义 —— 而它得先经过容器字面量自身那一层反转义
+（`\x00` 在那一层会被吃成 `x00`，字节就变成字面量 `x00`），所以反斜杠同样要
+双写，`quoted-str` 一视同仁。
 
 两处有意的降级：
 
@@ -1007,14 +1046,19 @@ Raku 的任意精度 `Int` 拼出十进制文本（4 个 u32 → 128 位有符�
 
 #### 怎么验
 
-`t/17-arrow-read.rakutest`（31 项）：
+`t/17-arrow-read.rakutest`（40 项）：
 
 - **自往返**：18 列覆盖全部标量类型 + `LIST` + `BLOB`，读回后逐列比对
   `describe` 类型字符串，再用 `EXCEPT ALL` 双向比对每一行；
+- **嵌套自往返**：`STRUCT` / `MAP` / `LIST<STRUCT>` / 结构套结构，比对类型、
+  双向 `EXCEPT ALL`、以及 `s.x` / `m['k']` / `ls[2].u` / `ns.a.p` 的叶子值；
 - **别人的文件**：pyarrow 写一个 3 批次、含字典列 / list 列 / decimal 列的 250 行
-  文件，我们读回来做聚合断言；
+  文件，我们读回来做聚合断言；再写一个 struct / list<struct> / map 且三层 NULL
+  位置不同的文件，逐行比对；
 - **坏输入**：缺文件、非 Arrow 字节、截断文件都必须 die 而不是解出垃圾行；
-- **不支持类型**：Struct 的报错必须带列名。
+- **不支持类型**：`FixedSizeList` 的报错必须带列名。这个断言逼出一个改动 ——
+  类型不支持的判定发生在 schema 解析阶段，那时只有 tag 数字，所以
+  `parse-field` 要把它接住再抛一次，把列名补进去。
 
 ---
 
@@ -1278,10 +1322,13 @@ duckdb_extract_statements          拆成 N 条
 | 7 | 写入：`Appender` 批量写、Parquet / CSV 落盘 | ✅ v0.12.0 完成（§8.14）：`to-parquet` / `to-csv` / `to-table` / `append-to` + `Session.insert`（复用 `Appender`） |
 | 8 | 严格 SQL 安全校验（`duckdb_extract_statements` 绑定） | ✅ v0.13.0 完成（§9.5.6）：解析器判定 + 写动词扫描两层；DB::DuckDB 1.2.0 提供 `DB::DuckDB::Parser` |
 | 9 | Arrow 读入：解 FlatBuffers + 列解码 + 临时表 | ✅ v0.14.0 完成（§8.15）：`read-arrow` / `describe-arrow`，file / stream 双格式，标量 / 字典 / `List<标量>` 全通 |
+| 10 | 嵌套类型与字节可复现 | ✅ v0.15.0 完成：`Struct` / `Map` / `List<Struct>` 读入（§8.15）；写出侧 null 槽归一，同一份数据必写出同一串字节（§8.13） |
 
-> v0.14.0 已完成阶段 0–9，Arrow 往返闭合（写 §8.13 / 内存字节 §8.12 / 读 §8.15）。
-> 剩下的都是收益递减项：`ArrowArrayStream`（只为同进程零拷贝消费者存在）、
-> `Struct` / `Map` / `FixedSizeList` 的读入、以及写出时 null 槽清零（为了逐字节复现）。
+> v0.15.0 已完成阶段 0–10，Arrow 的读写与嵌套类型都闭合了
+> （写 §8.13 / 内存字节 §8.12 / 读 §8.15）。
+> 剩下的都是收益递减项：`ArrowArrayStream`（只为同进程零拷贝消费者存在，
+> 字节流已覆盖它唯一的实际用途）、`FixedSizeList` / `Union` / `RunEndEncoded` 的读入，
+> 以及把 `Session.read-arrow` 的解码结果缓存下来（现在每次导入都要重解一遍）。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 

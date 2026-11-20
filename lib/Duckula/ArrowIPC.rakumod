@@ -692,13 +692,37 @@ class BodyAcc {
         @!nodes.push: ($length, $null-count);
     }
 
-    #| 追加一个 buffer（8 字节对齐），记下 (offset, length)。
+    # ---- 就地改写（给 null 槽规范化用）----
+
+    method byte-at(Int $pos --> Int) { $!data[$pos] }
+
+    method zero-range(Int $off, Int $from, Int $to --> Nil) {
+        for $from ..^ $to -> int $k { $!data[$off + $k] = 0 }
+    }
+
+    method zero-slots(Int $off, Int $w, $undef --> Nil) {
+        for $undef.keys -> $i { self.zero-range($off, $i * $w, ($i + 1) * $w) }
+    }
+
+    method clear-bits(Int $off, $undef --> Nil) {
+        for $undef.keys -> $i {
+            my Int $b = $off + ($i div 8);
+            $!data[$b] = $!data[$b] +& ~(1 +< ($i % 8));
+        }
+    }
+
+    method write-offset(Int $off, Int $i, Int $v, Int $w --> Nil) {
+        my Buf $b = le-bytes($v, $w);
+        for ^$w -> int $k { $!data[$off + $i * $w + $k] = $b[$k] }
+    }
+
+    #| 追加一个 buffer（8 字节对齐），记下 (offset, length)，返回 offset。
     #|
     #| `:$bits` 给位图类 buffer（有效位、bool 数据）用：末尾那个字节里超出
     #| `$bits` 的高位在 Arrow 里是未定义的，DuckDB 会原样留着上一位的残留。
     #| 不清掉的话同一份数据两次写出的字节就不同 —— 内容合法但不可复现，
     #| 校验和、缓存、逐字节对比全都会失效。
-    method add(Pointer $p, Int $len, Int :$bits --> Nil) {
+    method add(Pointer $p, Int $len, Int :$bits --> Int) {
         while $!data.elems % 8 > 0 { $!data.push: 0 }
         my Int $off = $!data.elems;
         if $len > 0 && $p.defined && $p.Int {
@@ -714,6 +738,7 @@ class BodyAcc {
             }
         }
         @!descs.push: ($off, $len);
+        $off;
     }
 
     #| 补齐到 8 字节。IPC 要求每条 message 的 body 长度是 8 的倍数，
@@ -729,6 +754,13 @@ class BodyAcc {
     method bytes(--> Buf)    { $!data }
 }
 
+#| 读变长类型 offsets 的第 `k` 个值。
+sub off-at(Pointer $p, Int $k, Int $width --> Int) {
+    return 0 unless $p.defined && $p.Int;
+    return $width == 8 ?? nativecast(CArray[int64], $p)[$k]
+                        !! nativecast(CArray[int32], $p)[$k];
+}
+
 #| 读变长类型 offsets 的最后一个值，用来算数据段真实长度。
 sub last-offset(Pointer $p, Int $n, Int $width --> Int) {
     return 0 unless $p.defined && $p.Int;
@@ -740,7 +772,24 @@ sub last-offset(Pointer $p, Int $n, Int $width --> Int) {
 #|
 #| 顺序必须和 schema 的字段顺序完全一致，否则 pyarrow 会把 offset 和
 #| 数据段错配 —— 报错往往指向别处，很难查。
-sub walk-node($sch, $col, BodyAcc $body --> Nil) {
+#|
+#| # null 槽规范化
+#|
+#| Arrow 规定「空值所在的那一格内容未定义」，所以缓冲区里那一格可以是任何
+#| 垃圾 —— DuckDB 目前的实现多数时候会顺手清掉，但规范并不保证，也不同版本
+#| 一致。唯一能确定的是「语义相同」，不是「字节相同」。
+#|
+#| 于是这里在拷贝之后做一遍归一：
+#|
+#| * 定长：null 槽那 `$w` 字节清零；
+#| * 位图（bool 数据）：null 位清零；
+#| * 变长：先把 null 槽真正指向的那段数据清零，再把它的 offset 改成
+#|   「长度 0」（`off[i] = off[i+1]`），于是连未被引用的空洞都不存在；
+#| * 复合类型：父级为空时，子级对应的槽同样是未定义的，用 `$mask`
+#|   把这份「未定义」传下去。
+#|
+#| 归一之后同一份数据必然写出逐字节相同的文件。
+sub walk-node($sch, $col, BodyAcc $body, $mask? --> Nil) {
     my Str $fmt = $sch.format;
     my %t = parse-format($fmt);
     my Int $n = $col.length;
@@ -749,35 +798,74 @@ sub walk-node($sch, $col, BodyAcc $body --> Nil) {
     $body.node($n, $nc);
 
     # 有效位图：没有空值就写一条 0 长度的 buffer
-    $body.add($col.buffer(0), $nc > 0 ?? (($n + 7) div 8) !! 0, bits => $n);
+    my Int $vlen = $nc > 0 ?? (($n + 7) div 8) !! 0;
+    my Int $voff = $body.add($col.buffer(0), $vlen, bits => $n);
+
+    # 逻辑上未定义的槽 = 自己为空 ∪ 父级为空
+    my Set $undef = Set.new;
+    if $vlen {
+        my @nulls;
+        for ^$n -> int $i {
+            my Int $bit = $body.byte-at($voff + ($i div 8)) +& (1 +< ($i % 8));
+            @nulls.push: $i unless $bit;
+        }
+        $undef = Set.new(@nulls);
+    }
+    $undef = $undef (|) $mask if $mask.defined;
 
     given %t<kind> {
         when 'null' { }
 
         when 'bool' {
-            $body.add($col.buffer(1), ($n + 7) div 8, bits => $n);
+            my Int $boff = $body.add($col.buffer(1), ($n + 7) div 8, bits => $n);
+            $body.clear-bits($boff, $undef) if $undef.elems;
         }
 
         when 'fixed' {
-            $body.add($col.buffer(1), $n * %t<bytes>);
+            my Int $w = %t<bytes>;
+            my Int $off = $body.add($col.buffer(1), $n * $w);
+            $body.zero-slots($off, $w, $undef) if $undef.elems;
         }
 
         when 'utf8' | 'binary' {
             my Int $w = %t<width>;
-            my Int $last = last-offset($col.buffer(1), $n, $w);
-            $body.add($col.buffer(1), ($n + 1) * $w);
-            $body.add($col.buffer(2), $last);
+            my $op = $col.buffer(1);
+            my Int $last = last-offset($op, $n, $w);
+            my Int $ooff = $body.add($op, ($n + 1) * $w);
+            my Int $doff = $body.add($col.buffer(2), $last);
+            for $undef.keys -> $i {
+                my Int $a = off-at($op, $i, $w);
+                my Int $b = off-at($op, $i + 1, $w);
+                $body.zero-range($doff, $a, $b) if $b > $a;
+                $body.write-offset($ooff, $i, $b, $w);
+            }
         }
 
         when 'list' | 'map' | 'struct' {
+            my $kid-mask;
             if %t<kind> ne 'struct' {
                 my Int $w = %t<width>;
-                $body.add($col.buffer(1), ($n + 1) * $w);
+                my $op = $col.buffer(1);
+                my Int $ooff = $body.add($op, ($n + 1) * $w);
+                my @kid-undef;
+                for $undef.keys -> $i {
+                    my Int $a = off-at($op, $i, $w);
+                    my Int $b = off-at($op, $i + 1, $w);
+                    @kid-undef.append: $a ..^ $b;
+                    # 空容器覆盖的元素区间可以是任意垃圾，缩成「不占格子」
+                    $body.write-offset($ooff, $i, $b, $w);
+                }
+                $kid-mask = Set.new(@kid-undef) if @kid-undef.elems;
             }
+            elsif $undef.elems {
+                # Struct 的子列与父列等长，索引直接对上
+                $kid-mask = $undef;
+            }
+
             my @kids = $col.children;
             my @sch-kids = $sch.children;
             for ^@kids.elems -> int $i {
-                walk-node(@sch-kids[$i], @kids[$i], $body);
+                walk-node(@sch-kids[$i], @kids[$i], $body, $kid-mask);
             }
         }
 

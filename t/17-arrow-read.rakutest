@@ -25,7 +25,7 @@ $dir.mkdir;
 
 END { $dir.dir>>.unlink; $dir.rmdir }
 
-plan 31;
+plan 40;
 
 # ---------- 自往返：13 种类型 ----------
 # 两行的类型都写全：`union all` 会把「TINYINT ∪ 9」提升成 INTEGER、
@@ -100,6 +100,52 @@ is describe-ipc($enum-path)<fields>[0].dict-id, 0,
 my $enum-back = read-arrow($s, $enum-path);
 is $s.sql("select count(*) from ({$enum-back.relation-sql}) where m = 'ok'").rows[0][0],
    3, 'dictionary indices resolve to their values';
+
+# ---------- Struct / Map ----------
+# 这两类在 Arrow 里是「一个节点 + 若干子节点」，buffer 流依然是深度优先前序，
+# 少消费一条后面整条流就错位，所以每种嵌套形状都要真的解一遍。
+my Str $lb = '{';
+my Str $rb = '}';
+my Str $q  = "'";
+my Str $bs = chr(92);
+
+$s.conn.execute('create table ar_nest (id integer, x integer, y varchar, k integer)');
+{
+    my $ap = $s.conn.appender('ar_nest');
+    $ap.append-row([1, 10, 'a', 1]);
+    $ap.append-row([2, Any, 'b' ~ $bs ~ 'b', 2]);
+    $ap.append-row([3, Any, Any, Any]);
+    $ap.flush;
+}
+
+# 用列拼出嵌套值，避免在 SQL 里写字面量（反斜杠/引号在字面量里和容器里
+# 的转义规则不一致，正是被测代码要处理的那件事）。
+my Str $nest-sql = 'select id, '
+    ~ $lb ~ $q ~ 'x' ~ $q ~ ': x, ' ~ $q ~ 'y' ~ $q ~ ': y' ~ $rb ~ ' s, '
+    ~ 'case when k is null then NULL else map([' ~ $q ~ 'k' ~ $q ~ '], [k * 10]) end m, '
+    ~ '[' ~ $lb ~ $q ~ 'u' ~ $q ~ ': id' ~ $rb ~ ', ' ~ $lb ~ $q ~ 'u' ~ $q ~ ': id * 2' ~ $rb ~ '] ls, '
+    ~ $lb ~ $q ~ 'a' ~ $q ~ ': ' ~ $lb ~ $q ~ 'p' ~ $q ~ ': id' ~ $rb ~ $rb ~ ' ns '
+    ~ 'from ar_nest';
+my $nest = $s.sql($nest-sql);
+my Str $nest-path = $dir.add('nest.arrow').Str;
+$nest.write-ipc($nest-path);
+my $nest-back = read-arrow($s, $nest-path);
+
+is type-list($nest-back.relation-sql), type-list($nest.relation-sql),
+   'STRUCT / MAP / LIST<STRUCT> keep their exact types';
+is $s.sql("(select * from ({$nest.relation-sql})) except all "
+        ~ "(select * from ({$nest-back.relation-sql}))").rows.elems,
+   0, 'no nested row is missing after the round trip';
+is $s.sql("(select * from ({$nest-back.relation-sql})) except all "
+        ~ "(select * from ({$nest.relation-sql}))").rows.elems,
+   0, 'no extra nested row appears after the round trip';
+
+my @src-nest = $s.sql("select s.x, s.y, m['k'] from ({$nest.relation-sql})").rows;
+my @got-nest = $s.sql("select s.x, s.y, m['k'] from ({$nest-back.relation-sql})").rows;
+is @got-nest.raku, @src-nest.raku, 'struct fields and map lookups match value for value';
+is @got-nest[1][1], 'b' ~ $bs ~ 'b', 'a backslash inside a struct survives the round trip';
+is $s.sql("select ls[2].u, ns.a.p from ({$nest-back.relation-sql}) where id = 1").rows.raku,
+   '([2, 1],)', 'list of struct and nested struct keep their leaves';
 
 # ---------- 空结果 ----------
 my Str $empty-path = $dir.add('empty.arrow').Str;
@@ -179,26 +225,56 @@ PY
         is $agg[1], 31125, 'pyarrow file: integers are exact';
         is $agg[4], 3, 'pyarrow file: dictionary column has 3 distinct values';
 
-        # Struct 是明确不支持的：报错信息必须指出列名与类型
-        my Str $struct-path = $dir.add('struct.arrow').Str;
-        my Str $struct-py = $dir.add('struct.py').Str;
-        $struct-py.IO.spurt(Q:to/SPY/);
+        # 嵌套类型：pyarrow 写 struct / map / list<struct>，我们读回来核对叶子值
+        my Str $nest-py-path = $dir.add('nest-py.arrow').Str;
+        my Str $nest-py = $dir.add('nest_gen.py').Str;
+        $nest-py.IO.spurt(Q:to/NPY/);
 import sys
 import pyarrow as pa
 import pyarrow.ipc as ipc
 
 out = sys.argv[1]
-schema = pa.schema([('s', pa.struct([('x', pa.int32()), ('y', pa.string())]))])
-t = pa.Table.from_pylist([{'s': {'x': 1, 'y': 'a'}}], schema=schema)
+schema = pa.schema([
+    ('st', pa.struct([('a', pa.int32()), ('b', pa.struct([('p', pa.string())]))])),
+    ('ls', pa.list_(pa.struct([('u', pa.int64())]))),
+    ('mp', pa.map_(pa.string(), pa.int32())),
+])
+rows = [
+    {'st': {'a': 1, 'b': {'p': 'x'}}, 'ls': [{'u': 1}, {'u': 2}], 'mp': [('k', 1), ('j', 2)]},
+    {'st': {'a': None, 'b': None}, 'ls': [], 'mp': []},
+    {'st': None, 'ls': None, 'mp': None},
+]
+t = pa.Table.from_pylist(rows, schema=schema)
 with ipc.new_file(out, schema) as w:
     w.write_table(t)
-SPY
-        run('python', $struct-py, $struct-path, :out, :err);
-        try { read-arrow($s, $struct-path) };
-        ok $!.defined && $!.message.contains("column 's'"),
-           'an unsupported Struct column names the column';
+NPY
+        run('python', $nest-py, $nest-py-path, :out, :err);
+        my $nest-py-back = read-arrow($s, $nest-py-path);
+        my @np = $s.sql("select st.a, st.b.p, ls[2].u, mp['k'] from ({$nest-py-back.relation-sql})").rows;
+        is @np[0].Array.raku, [1, 'x', 2, 1].raku, 'pyarrow struct / list-of-struct / map decode';
+        is @np[1].Array.raku, [Any, Any, Any, Any].raku, 'pyarrow struct with NULL leaves stays NULL';
+        is @np[2].Array.raku, [Any, Any, Any, Any].raku, 'pyarrow NULL struct / list / map stay NULL';
+
+        # fixed_size_list 仍明确不支持：报错里必须带列名与类型
+        my Str $fsl-path = $dir.add('fsl.arrow').Str;
+        my Str $fsl-py = $dir.add('fsl_gen.py').Str;
+        $fsl-py.IO.spurt(Q:to/FSL/);
+import sys
+import pyarrow as pa
+import pyarrow.ipc as ipc
+
+out = sys.argv[1]
+schema = pa.schema([('f', pa.list_(pa.int32(), 2))])
+t = pa.Table.from_pylist([{'f': [1, 2]}], schema=schema)
+with ipc.new_file(out, schema) as w:
+    w.write_table(t)
+FSL
+        run('python', $fsl-py, $fsl-path, :out, :err);
+        my Str $msg = '';
+        try { read-arrow($s, $fsl-path); CATCH { default { $msg = .message } } }
+        ok $msg.contains("column 'f'"), 'an unsupported FixedSizeList still names the column';
     }
     else {
-        skip 'python/pyarrow not available', 6;
+        skip 'python/pyarrow not available', 9;
     }
 }

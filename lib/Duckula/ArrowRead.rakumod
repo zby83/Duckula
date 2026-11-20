@@ -27,8 +27,10 @@ use Duckula::X::Frame;
 #| # 支持范围
 #|
 #| 标量全部支持（含 Decimal / 各种日期时间单位 / 字典编码的 ENUM）；
-#| `List` 支持到「元素是标量」这一层。`Struct` / `Map` / `FixedSizeList` /
-#| `Union` 明确报错 —— 宁可说清楚不支持，也不要静默读成一片 NULL。
+#| `List`、`Struct`、`Map` 任意互相嵌套（`Map` 就是 `List<Struct>` 的特例，
+#| entries 直接复用 Struct 的解码分支）。`FixedSizeList` / `Union` /
+#| `RunEndEncoded` 明确报错 —— 宁可说清楚是哪一列不支持，也不要静默读成
+#| 一片 NULL。
 unit module Duckula::ArrowRead;
 
 # ============================================================
@@ -254,8 +256,28 @@ sub type-format(Int $tag, $t --> Str) {
         when 20 { 'U' }                                          # LargeUtf8
         when 21 { '+L' }                                         # LargeList
         default {
-            die "arrow-read: unsupported Arrow type tag $tag "
-              ~ '(Struct/Map/FixedSizeList/Union are not implemented yet)';
+            die "arrow-read: unsupported Arrow type tag $tag";
+        }
+    }
+}
+
+#| Type union 里还没实现的 tag 叫什么。报错要能指出「哪一种」，
+#| 光给个数字没法判断是自己写错了还是版本不支持。
+sub tag-name(Int $tag --> Str) {
+    %(14 => 'Union', 16 => 'FixedSizeList', 22 => 'LargeListView',
+      23 => 'ListView', 24 => 'RunEndEncoded'){$tag} // "type tag $tag";
+}
+
+#| `type-format` 的包装：失败时把列名补进去。
+#|
+#| 类型不支持的判定在 schema 解析阶段就发生了，那时候只有 tag 数字；
+#| 但用户要看的是「哪一列」—— 所以在这里接住再抛一次。
+sub field-format(Str $name, Int $tag, $type --> Str) {
+    return type-format($tag, $type);
+    CATCH {
+        default {
+            die "arrow-read: column '$name' is an Arrow {tag-name($tag)}, "
+              ~ 'which this version does not read';
         }
     }
 }
@@ -277,8 +299,10 @@ sub parse-field(Tbl $t --> AField) {
     my @kids;
     for ^$n -> int $i { @kids.push: parse-field($t.vec-tbl(5, $i)) }
 
+    my Str $name = $t.str(0, '');
+
     AField.new(
-        name    => $t.str(0, ''),
+        name    => $name,
         nullable => $t.bool(1, False),
         type-id => $tag,
         type    => $type,
@@ -286,7 +310,7 @@ sub parse-field(Tbl $t --> AField) {
         dict-id => $dict.defined ?? $dict.i64(0) !! Nil,
         dict-index-type => $index-type,
         dict-ordered => $dict.defined ?? $dict.bool(2, False) !! False,
-        format  => type-format($tag, $type),
+        format  => field-format($name, $tag, $type),
     );
 }
 
@@ -390,6 +414,50 @@ our sub describe-ipc(Str:D $path --> Hash) is export {
         batches => $batches,
         rows    => $rows,
     );
+}
+
+# ============================================================
+# 复合值：Struct / Map
+# ============================================================
+
+#| Arrow 的一个 Struct 值。
+#|
+#| 不用 Raku 的 `Hash` 装：Hash 的遍历顺序没有保证，而 STRUCT 的字面量
+#| 必须按 schema 的顺序写字段名。`names` 在解码时就解析好（空名 / 重名
+#| 都按位置补），这样渲染时只剩拼字符串。
+class StructVal {
+    has $.names;
+    has $.vals;
+
+    method gist(--> Str) {
+        '{' ~ $.names.kv.map(-> $i, $n { "$n: {$.vals[$i].gist}" }).join(', ') ~ '}'
+    }
+}
+
+#| Arrow 的一个 Map 值：有序的 (键, 值) 对。
+#|
+#| 键可以是任意类型，所以不能用 `Hash`；用 `Pair` 保留键值对本身。
+#| 注意属性是标量 `$.pairs` 而不是 `@.pairs` —— `@`-sigil 属性装 Array
+#| 会被 itemize 一层，取出来是「一个元素的数组」，遍历就成了垃圾。
+class MapVal {
+    has $.pairs;
+
+    method gist(--> Str) {
+        '{' ~ $.pairs.map({ "{$_.key.gist}={$_.value.gist}" }).join(', ') ~ '}'
+    }
+}
+
+#| STRUCT 的字段名：空的按位置补 `f0`，重名的加后缀 —— DuckDB 两样都不收。
+sub struct-names(AField $f --> List) {
+    my @names;
+    for @($f.children).kv -> $i, $c {
+        my Str $n = $c.name;
+        $n = "f$i" unless $n.chars;
+        my Int $dup = @names.grep(* eq $n).elems;
+        $n = $n ~ "_$dup" if $dup;
+        @names.push: $n;
+    }
+    @names.List;
 }
 
 # ============================================================
@@ -635,9 +703,51 @@ sub decode-plain(AField $f, %t, Cursor $c, %dicts --> Array) {
         return @out.Array;
     }
 
-    die "arrow-read: column '{$f.name}' is an Arrow {%t<kind> eq 'struct' ?? 'Struct'
-        !! (%t<kind> eq 'map' ?? 'Map' !! "'{$f.format}'")}, which this version "
-        ~ 'does not read';
+    # Struct 自己没有 offsets：一个 FieldNode、一个 validity，然后是各子列
+    # 按声明顺序的节点与 buffer。子列长度与父列相同，逐行拼成一条值。
+    if $kind eq 'struct' {
+        my Bytes $valid = $c.buf;
+        my @names = struct-names($f);
+        my @kids = @($f.children).map({ decode-field($_, $c, %dicts) });
+        my @out;
+        for ^$len -> int $i {
+            unless bit-at($valid, $i) { @out.push: Any; next }
+            @out.push: StructVal.new(
+                names => @names.Array,
+                vals  => @kids.map(*[$i]).Array,
+            );
+        }
+        return @out.Array;
+    }
+
+    # Map 在 Arrow 里的物理布局就是 `List<Struct<key, value>>`：validity +
+    # int32 offsets，然后是一个 entries 子节点。所以这里只有 offsets 要自己
+    # 读，entries 整个交给 decode-field 当 Struct 解。
+    if $kind eq 'map' {
+        my Bytes $valid = $c.buf;
+        my Bytes $offs = $c.buf;
+        my Int $w = %t<width>;
+        my sub off(Int $k --> Int) {
+            $w == 4 ?? $offs.u32($k * 4) !! $offs.u64($k * 8);
+        }
+        my @entries = decode-field($f.children[0], $c, %dicts);
+        my @out;
+        for ^$len -> int $i {
+            unless bit-at($valid, $i) { @out.push: Any; next }
+            my @pairs;
+            for off($i) ..^ off($i + 1) -> int $k {
+                my $e = @entries[$k];
+                # entries 在规范里必须不可空，但坏文件可能有 —— 别崩，留空对
+                next unless $e.defined;
+                @pairs.push: $e.vals[0] => $e.vals[1];
+            }
+            @out.push: MapVal.new(pairs => @pairs.Array);
+        }
+        return @out.Array;
+    }
+
+    die "arrow-read: column '{$f.name}' is an Arrow {$f.format}, which this "
+      ~ 'version does not read';
 }
 
 #| 解码一列（含字典列）。返回值里 `Any` 表示 NULL。
@@ -684,6 +794,21 @@ sub duck-type(AField $f --> Str) {
         when 'utf8'   { return 'VARCHAR' }
         when 'binary' { return 'BLOB' }
         when 'list'   { return duck-type($f.children[0]) ~ '[]' }
+        when 'struct' {
+            my @names = struct-names($f);
+            my @kids = @($f.children);
+            return 'STRUCT()' unless @kids.elems;
+            return 'STRUCT(' ~ @kids.kv.map(-> $i, $c {
+                quote-ident(@names[$i]) ~ ' ' ~ duck-type($c)
+            }).join(', ') ~ ')';
+        }
+        when 'map' {
+            my @kids = @($f.children);
+            die "arrow-read: column '{$f.name}' is a Map without an entries field"
+                unless @kids.elems && @(@kids[0].children).elems >= 2;
+            return 'MAP(' ~ duck-type(@kids[0].children[0]) ~ ', '
+                          ~ duck-type(@kids[0].children[1]) ~ ')';
+        }
 
         default {
             given %t<tag> {
@@ -727,29 +852,56 @@ sub duck-type(AField $f --> Str) {
 # 值 -> Appender 能吃的形状
 # ============================================================
 
-#| 把一个值渲染成 DuckDB 的字面量文本，供 LIST / STRUCT 用。
+#| 把一个字符串写成 DuckDB 容器字面量里的样子。
 #|
-#| Appender 对 `Str` 有原生绑定，所以标量不需要经过这里 —— 只有 `Array`
-#| （LIST 列）这种它没有专门接口的值才要文本化。
-sub text-of($v --> Str) {
+#| 规矩不是 SQL 标准的「单引号双写」，而是 DuckDB 自己打印 VARCHAR 时的
+#| 转义：反斜杠双写、单引号写成 `\'`。两种写法混用不会报错，只会**静默
+#| 给出错误的字符串**（`'q''r'` 被读成 `qr`），所以必须与打印格式对齐，
+#| 反过来的 cast 才认得回去。
+sub quoted-str(Str $s --> Str) {
+    "'" ~ $s.subst('\\', '\\\\', :g).subst("'", "\\'", :g) ~ "'";
+}
+
+#| 把一个值渲染成 DuckDB 的字面量文本，供 LIST / STRUCT / MAP 用。
+#|
+#| 三种容器各有各的写法，都是 DuckDB **能 cast 回来**的形式：
+#|
+#|     LIST    [1, 2, NULL]
+#|     STRUCT  {'name': <value>, ...}
+#|     MAP     {'key'=<value>, ...}
+#|
+#| 注意 MAP 不能用 `MAP {…}` 前缀，也不能用冒号 —— 那两种只在 SQL 字面量
+#| 里成立，`VARCHAR -> MAP` 的 cast 只认 `{k=v}` 这种「打印出来的形式」。
+sub render($v --> Str) {
+    return 'NULL' unless $v.defined;
     given $v {
-        when Str  { "'" ~ $v.subst("'", "''", :g) ~ "'" }
-        when Bool { $v ?? 'true' !! 'false' }
-        when Blob {
-            my Str $h = $v.map({ sprintf('\\x%02X', $_) }).join;
-            "'$h'";
+        when StructVal {
+            '{' ~ $v.names.kv.map(-> $i, $n {
+                quoted-str($n) ~ ': ' ~ render($v.vals[$i])
+            }).join(', ') ~ '}';
         }
-        default { $v.Str }
+        when MapVal {
+            '{' ~ $v.pairs.map({ quoted-str($_.key.Str) ~ '=' ~ render($_.value) }).join(', ') ~ '}';
+        }
+        when Array { '[' ~ $v.map({ render($_) }).join(', ') ~ ']' }
+        when Str   { quoted-str($v) }
+        when Bool  { $v ?? 'true' !! 'false' }
+        # BLOB 走 DuckDB 的 `\xNN` 转义。这个转义得先经过容器字面量自身的
+        # 一层反转义（`\x00` 在那一层会被吃成 `x00`），所以这里同样交给
+        # `quoted-str` 把反斜杠双写 —— 与字符串是完全一样的规矩。
+        when Blob  { quoted-str($v.map({ sprintf('\\x%02X', $_) }).join) }
+        default    { $v.Str }
     }
 }
 
-#| 行内单元格：标量原样交给 Appender，数组转成 `[a, b]`。
+#| 行内单元格：标量原样交给 Appender（走原生绑定，精度不丢），容器转成
+#| 上面那种文本 —— Appender 没有 LIST / STRUCT / MAP 的专门接口。
 sub cell($v --> Mu) {
     return Any unless $v.defined;
-    if $v ~~ Array {
-        return '[' ~ $v.map({ $_.defined ?? text-of($_) !! 'NULL' }).join(', ') ~ ']';
+    given $v {
+        when Array | StructVal | MapVal { return render($v) }
+        default { return $v }
     }
-    $v;
 }
 
 # ============================================================

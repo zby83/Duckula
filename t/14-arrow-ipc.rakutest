@@ -22,7 +22,7 @@ $dir.mkdir;
 
 END { $dir.dir>>.unlink; $dir.rmdir }
 
-plan 32;
+plan 38;
 
 my $base = $d.sql(q{select * from (values
     (1::BIGINT, 'a', 1.5::DOUBLE, true,  DATE '2020-01-02'),
@@ -149,6 +149,38 @@ my $base = $d.sql(q{select * from (values
     ok $pq.IO.s > 0, 'enum file is non-empty';
 }
 
+# ---------- null 槽归一：同一份逻辑数据必写出同一串字节 ----------
+#
+# Arrow 说「空值那一格的内容未定义」，所以谁也不能保证文件字节可复现。
+# 写出侧显式归一之后这条就成了硬保证。下面三份结果逻辑上一模一样、
+# 物理上差得远：一份直接来自 VALUES，一份的字符串是 CASE 出来的，
+# 一份来自过滤（带选择向量）。
+{
+    my $q = "'";
+    my $plain = $d.sql('select * from (values (1::BIGINT,' ~ $q ~ 'a' ~ $q
+                     ~ '),(2,NULL),(3,' ~ $q ~ 'bb' ~ $q ~ ')) t(id,s)');
+    my $cased = $d.sql('select id, case when id = 2 then NULL else s end s '
+                     ~ 'from (values (1::BIGINT,' ~ $q ~ 'a' ~ $q ~ '),(2,'
+                     ~ $q ~ 'zzzzzzzz' ~ $q ~ '),(3,' ~ $q ~ 'bb' ~ $q ~ ')) t(id,s)');
+    my $fil = $d.sql('select id, s from (values (1::BIGINT,' ~ $q ~ 'a' ~ $q
+                    ~ '),(2,NULL),(3,' ~ $q ~ 'bb' ~ $q ~ ')) t(id,s) where id <= 3');
+
+    my Buf $b1 = $plain.ipc-buf;
+    my Buf $b2 = $cased.ipc-buf;
+    my Buf $b3 = $fil.ipc-buf;
+
+    is $b2.list eqv $b1.list, True,
+       'a CASE-built column writes the same bytes as the source column';
+    is $b3.list eqv $b1.list, True,
+       'a filtered column writes the same bytes as the unfiltered one';
+
+    # 诱饵（那一格的旧值）无论如何都不许出现在文件里
+    my Str $cased-path = $dir.add('cased.arrow').Str;
+    $cased.write-ipc($cased-path);
+    ok !slurp($cased-path, :bin).decode('latin-1').contains('zzzzzzzz'),
+       'the stale bytes behind a NULL never reach the file';
+}
+
 # ---------- 内存字节出口（ipc-buf） ----------
 {
     my $a = $base.arrow;
@@ -211,8 +243,40 @@ print(t.to_pydict()["f"] == [1.5, 2.5, None])
         my @l2 = $p2.out.lines;
         is @l2[0], '3', 'pyarrow open_stream reads ipc-buf bytes';
         is @l2[1], 'True', 'pyarrow open_stream gets the same values';
+
+        # null 槽归一的直接证据：用 pyarrow 摊开原始 buffer 看
+        #   * 定长列的 null 槽必须是 0（否则就是上一位的残值）
+        #   * 变长列的 null 槽 offset 必须前后相等（长度 0）
+        #   * 数据段不能比最后一个 offset 长（没有未引用的空洞）
+        my Str $q = "'";
+        my Str $norm-path = $dir.add('norm.arrow').Str;
+        $d.sql('select * from (values (1::BIGINT,' ~ $q ~ 'a' ~ $q
+             ~ '),(2,NULL),(3,' ~ $q ~ 'bb' ~ $q ~ ')) t(id,s)').write-ipc($norm-path);
+        my $code3 = qq{
+import struct
+import pyarrow.ipc as ipc
+t = ipc.open_file(r"$norm-path").read_all()
+
+ints = t.column("id").chunk(0)
+iraw = ints.buffers()[1].to_pybytes()
+ivals = struct.unpack('<%dq' % (len(iraw) // 8), iraw)
+inull = ints.is_null().to_pylist()
+print(all(v == 0 for v, n in zip(ivals, inull) if n))
+
+strs = t.column("s").chunk(0)
+oraw = strs.buffers()[1].to_pybytes()
+offs = struct.unpack('<%di' % (len(oraw) // 4), oraw)
+snull = strs.is_null().to_pylist()
+print(all(offs[i] == offs[i + 1] for i, n in enumerate(snull) if n))
+print(len(strs.buffers()[2].to_pybytes()) == offs[-1])
+};
+        my $p3 = run('python', '-c', $code3, :out, :err);
+        my @l3 = $p3.out.lines;
+        is @l3[0], 'True', 'a NULL fixed-width slot holds zero bytes';
+        is @l3[1], 'True', 'a NULL variable-width slot has zero length';
+        is @l3[2], 'True', 'the data buffer has no unreferenced tail';
     }
     else {
-        skip 'python/pyarrow not available', 6;
+        skip 'python/pyarrow not available', 9;
     }
 }
