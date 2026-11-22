@@ -1,0 +1,91 @@
+use Test;
+use Duckula;
+use Duckula::Series;
+use Duckula::X::Series;
+
+my $d = duckula;
+my $f = $d.sql(q{select * from (values (1,10),(2,20),(3,30),(4,NULL),(5,10)) as t(id,v)});
+my $s = $f{'v'};
+my $id = $f{'id'};
+
+# ============ 算术 ============
+is-deeply $s.add(1).to-list.Array, [11, 21, 31, Any, 11], 'add 标量';
+is-deeply $s.subtract(1).to-list.Array, [9, 19, 29, Any, 9], 'subtract 标量';
+is-deeply $s.multiply(2).to-list.Array, [20, 40, 60, Any, 20], 'multiply 标量';
+is-deeply $s.divide(2).to-list.Array, [5e0, 10e0, 15e0, Any, 5e0], 'divide 标量';
+is-deeply $s.mod(3).to-list.Array, [1, 2, 0, Any, 1], 'mod 标量';
+is-deeply $s.power(2).to-list.Array, [100e0, 400e0, 900e0, Any, 100e0], 'power 标量';
+is-deeply $s.negate.to-list.Array, [-10, -20, -30, Any, -10], 'negate';
+is $s.add(1).name, 'v', '运算结果保留列名';
+is $s.add(1).sum, 74, '运算结果仍可聚合';
+
+# Series op Series（同 Frame）
+is-deeply $s.add($id).to-list.Array, [11, 22, 33, Any, 15], '同 Frame 两列相加';
+is-deeply $s.subtract($id).to-list.Array, [9, 18, 27, Any, 5], '同 Frame 两列相减';
+
+# 跨 Frame 拒绝
+my $other = $d.sql(q{select * from (values (1,5)) as t(id,v)}){'v'};
+throws-like { $s.add($other) }, Duckula::X::Series, '跨 Frame 运算被拒（无 index 无法对齐）';
+throws-like { $s.gt($other) }, Duckula::X::Series, '跨帧比较同样拒绝';
+
+# ============ 比较 ============
+is-deeply $s.gt(15).to-list.Array,
+    [False, True, True, Any, False], 'gt';
+is-deeply $s.eq(10).to-list.Array,
+    [True, False, False, Any, True], 'eq';
+is-deeply $s.ne(10).to-list.Array,
+    [False, True, True, Any, False], 'ne';
+is-deeply $s.ge(20).to-list.Array,
+    [False, True, True, Any, False], 'ge';
+is-deeply $s.le(10).to-list.Array,
+    [True, False, False, Any, True], 'le';
+is-deeply $s.lt(15).to-list.Array,
+    [True, False, False, Any, True], 'lt';
+
+# ============ 成员判断 ============
+is-deeply $s.isin(10, 30).to-list.Array,
+    [True, False, True, Any, True], 'isin 命中';
+is-deeply $s.isin([10, 30]).to-list.Array,
+    [True, False, True, Any, True], 'isin 接受数组';
+is-deeply $s.isin().to-list.Array,
+    [False, False, False, False, False], '空 isin 恒假（包括 NULL）';
+is-deeply $s.between(10, 20).to-list.Array,
+    [True, True, False, Any, True], 'between 闭区间';
+is-deeply $s.is-null.to-list.Array,
+    [False, False, False, True, False], 'is-null';
+is-deeply $s.not-null.to-list.Array,
+    [True, True, True, False, True], 'not-null';
+
+# ============ 字符串 / 数学 ============
+my $g = $d.sql(q{select 'Hello World' as g}){'g'};
+is-deeply $g.upper.to-list.Array, ['HELLO WORLD'], 'upper';
+is-deeply $g.lower.to-list.Array, ['hello world'], 'lower';
+is-deeply $g.contains('World').to-list.Array, [True], 'contains';
+is-deeply $g.starts-with('Hello').to-list.Array, [True], 'starts-with';
+is-deeply $g.length.to-list.Array, [11], 'length';
+
+is $s.sqrt.elems, 5, 'sqrt 行数';
+is $s.sqrt.to-list.Array[0].Str.substr(0, 4), '3.16', 'sqrt 数值';
+is-deeply $s.floor.to-list.Array, [10e0, 20e0, 30e0, Any, 10e0], 'floor';
+throws-like { $s.math('evil') }, Duckula::X::Series, 'math 函数名白名单拒注入';
+
+# ============ 描述统计 ============
+is $s.median, 15e0, 'median';
+is $s.std, 9.574271077563381e0, 'std 样本（ddof=1）';
+is $s.std(:ddof(0)), 8.2915619758885e0, 'std 总体（ddof=0）';
+is $s.var, 91.66666666666667e0, 'var 样本';
+is $s.var(:ddof(0)), 68.75e0, 'var 总体';
+is $s.quantile(0.25), 10e0, 'quantile(0.25)';
+is $s.nunique, 3, 'nunique 不含 NULL';
+is $s.product, 60000e0, 'product';
+is $s.mode, 10, 'mode';
+is $s.any, True, 'any';
+is $s.all, True, 'all';
+throws-like { $s.quantile(1.5) }, Duckula::X::Series, 'quantile 拒绝越界 q';
+
+# 全空列的 any/all
+my $empty = $d.sql(q{select NULL::BOOLEAN as b}){'b'};
+is $empty.any, False, '全 NULL 列 any 为 False';
+is $empty.all, False, '全 NULL 列 all 为 False';
+
+done-testing;

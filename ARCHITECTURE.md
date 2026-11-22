@@ -350,6 +350,31 @@ Polars `Series.value_counts()` 的形态；pandas 返回带 index 的 Series，D
 `clip` 必须显式保护 NULL：DuckDB 的 `greatest/least` 会**忽略** NULL 参数，
 `least(NULL, 5)` 给 5，一个空值被静默变成上界。
 
+#### 运算与统计（v0.20.0）
+
+| 类别 | 方法 | 返回 |
+|---|---|---|
+| 算术 | `add` `subtract` `multiply` `divide` `mod` `power` `negate` | Series |
+| 比较 | `eq` `ne` `gt` `lt` `ge` `le` | 布尔 Series |
+| 成员 | `isin` `between` `is-null` `not-null` | 布尔 Series |
+| 字符串/数学 | `upper` `lower` `contains` `starts-with` `length`；`sqrt` `exp` `ln` `log10` `floor` `ceil` `sign` | Series |
+| 统计 | `median` `std(:ddof)` `var(:ddof)` `quantile($q)` `nunique` `product` `mode` `any` `all` | 标量 |
+
+**为什么是方法而不是运算符**（踩坑记录）：Raku 核心的算术 multi —— 尤以
+`infix:<->` 为甚 —— 有 `(Int,Int)` / `(Num,Num)` / `(Real,Real)` 等具体候选，
+multi 分派窄化时会对 Series （类型对象与实例两路都）调用 `Numeric()`。我们试过
+精确候选、`where` 约束、类型对象 `Numeric` 桩、加/不加 `:D`，全部被核心候选
+抢先命中，结果 `$s - 1` 变成标量 `Int`。Expr 用运算符没问题，是因为它没有
+Iterable / 协议方法干扰窄化。Series 改用方法名就没有这层分派歧义。
+
+跨 Frame 的 Series 运算直接拒绝（`.same-origin` 用 `===` 比来源 Frame）：
+Duckula 没有 index，「按位置对齐」会在行序不一致时静默算错。
+
+统计走 Frame 上的单行聚合 SQL，结果经 `Frame.rows` 还原 HUGEINT→Int /
+DECIMAL→Rat，不会漏出十进制字符串。`std` / `var` 默认 `ddof=1`（样本），
+`:ddof(0)` 取总体。`any` / `all` 先 CAST 成 BOOLEAN 再 coalesce 到 false，
+全 NULL 列给 False（同 pandas）。
+
 **解决了字符串聚合的旧问题。** v0.3.0 里 `sum(amount)` 经 `Result.arrays` 出来是
 字符串（HUGEINT 被解码成十进制文本），现在 `Series.sum` 直接走 `ColumnView.sum`
 走向量内存，BIGINT 列返回真正的 `Int`（实测 `is $s.sum, 600` 且 `.WHAT === Int`）。
@@ -1554,11 +1579,12 @@ duckdb_extract_statements          拆成 N 条
 
 | 12 | `read-arrow` 解码缓存 | ✅ v0.18.0 完成（§8.18）：进程级缓存纯解码产物，按「路径 + size + mtime」失效，跨 session 共享；FIFO 上限 8 个文件 |
 | 13 | Series API 补齐 | ✅ v0.19.0 完成（§8.5）：Raku 协议 + 单列变换 + 窗口代理，全部走 Frame/Expr，不写列计算代码 |
+| 14 | Series 运算与统计 | ✅ v0.20.0 完成（§8.5）：算术/比较/成员/字符串/数学 + 描述统计；用方法避开 Raku 核心算术 multi 的分派冲突 |
 
-> v0.19.0 完成阶段 13：Series 从「只读一列」补成完整的单列入口。
-> 剩下的是 Series 的运算与统计（v0.20.0），以及三个收益递减项：
-> `ArrowArrayStream`（只为同进程零拷贝消费者存在，字节流已覆盖它唯一的实际用途）、
-> `FixedSizeList` / `Union` / `RunEndEncoded` 的读入。
+v0.20.0 完成阶段 14：Series 的运算与统计也齐了。
+> 全项目剩下的只有三个收益递减项：`ArrowArrayStream`（只为同进程零拷贝
+> 消费者存在，字节流已覆盖它唯一的实际用途）、`FixedSizeList` / `Union` /
+> `RunEndEncoded` 的读入。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 

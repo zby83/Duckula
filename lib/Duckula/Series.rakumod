@@ -4,6 +4,44 @@ use Duckula::Clean;
 use Duckula::Expr;
 use Duckula::X::Series;
 
+# 类还没声明，不能用类型名做前向引用，改查类名（同样可靠）。
+my sub is-series($v --> Bool) { $v.^name eq "Duckula::Series" }
+
+my sub series-binop(Str:D $op, $a, $b) {
+    my $s;
+    my $e;
+
+    if is-series($a) && is-series($b) {
+        die Duckula::X::Series.new(
+            reason => 'cannot combine Series from different Frames; '
+                    ~ 'Duckula has no row index, so positional alignment would be wrong'
+        ) unless $a.same-origin($b);
+
+        $s = $a;
+        my Set $cols = Set.new($a.name, $b.name);
+        $e = Duckula::Expr.new(
+            sql     => '(' ~ col($a.name).render ~ ' ' ~ $op ~ ' ' ~ col($b.name).render ~ ')',
+            columns => $cols,
+        );
+    }
+    elsif is-series($a) {
+        $s = $a;
+        $e = Duckula::Expr.new(
+            sql     => '(' ~ col($a.name).render ~ ' ' ~ $op ~ ' ' ~ sql-literal($b) ~ ')',
+            columns => Set.new($a.name),
+        );
+    }
+    else {
+        $s = $b;
+        $e = Duckula::Expr.new(
+            sql     => '(' ~ sql-literal($a) ~ ' ' ~ $op ~ ' ' ~ col($b.name).render ~ ')',
+            columns => Set.new($b.name),
+        );
+    }
+
+    $s.apply-expr($e);
+}
+
 #| 一列数据：DB::DuckDB::ColumnView 的薄包装 + Frame 算子的代理。
 #|
 #| 两层职责（v0.19.0 起）：
@@ -50,6 +88,29 @@ class Duckula::Series does Iterable {
     method !apply-expr(Duckula::Expr:D $e --> Duckula::Series) {
         my $f = self!source-frame;
         $f.with-column($e.alias($!name)).column($!name);
+    }
+
+    #| 运算符 multi sub 在类外，私有方法够不着，所以这两条公开入口只给
+    #| 运算符用（实现仍留在私有方法里）。
+    method apply-expr(Duckula::Expr:D $e --> Duckula::Series) { self!apply-expr($e) }
+
+    #| 两个 Series 是否来自同一个 Frame（同一行序）。跨 Frame 的逐行运算
+    #| 没有对齐语义 —— Duckula 没有 index，静默按位置对齐会算错行。
+    method same-origin(Duckula::Series:D $other --> Bool) {
+        my $mine = $!frame;
+        my $theirs = $other!source-frame;
+        so $mine.defined && $theirs.defined && $mine === $theirs;
+    }
+
+    #| 在来源 Frame 上跑一条只有一行的聚合 SQL，取回标量。
+    #| 走 Frame.rows 而不是 Result.arrays：它已经处理了 HUGEINT→Int、
+    #| DECIMAL→Rat 的还原，统计结果不该以十进制字符串漏出来。
+    method !scalar(Str:D $agg --> Mu) {
+        my $f = self!source-frame;
+        my Str $q = $f.relation-sql;
+        my $r = $f.derived("SELECT $agg AS __duckula_agg FROM ($q) AS __duckula_src");
+        my @rows = $r.rows;
+        @rows.elems ?? @rows[0][0] !! Any;
     }
 
     #| 造一个「函数调用」Expr：fn("col", 参数...)。
@@ -215,6 +276,49 @@ class Duckula::Series does Iterable {
     #| `astype` 是 pandas 的拼法，`cast` 是 Polars 的；两个都留。
     method astype(Str:D $type --> Duckula::Series) { self.cast($type) }
 
+    # ============================================================
+    # 元素级运算（v0.20.0）
+    # ============================================================
+    #
+    # 用**方法**而不是运算符：Raku 核心的算术 multi（`infix:<->` 尤甚）有
+    # `(Int,Int)` / `(Real,Real)` 等具体候选，窄化时会对 Series 调 `Numeric()`，
+    # 抢在我们注册的 multi 之前命中（结果变成标量）。加精确候选、`where`、
+    # 类型对象 Numeric 桩都试过，压不过。Expr 用运算符没问题是因为它没有
+    # Iterable / 协议方法干扰窄化；Series 用方法就没有这层分派歧义。
+    #
+    # 参数是标量（Int/Num/Rat/Str）或**同一来源 Frame** 的另一 Series：
+    # 后者要求同一行序 —— Duckula 没有 index，跨 Frame 按位置对齐会算错行。
+
+    method add($other --> Duckula::Series) { series-binop('+', self, $other) }
+    method subtract($other --> Duckula::Series) { series-binop('-', self, $other) }
+    method multiply($other --> Duckula::Series) { series-binop('*', self, $other) }
+    method divide($other --> Duckula::Series) { series-binop('/', self, $other) }
+    method mod($other --> Duckula::Series) { series-binop('%', self, $other) }
+
+    #| 幂。DuckDB 用 power()，只接受标量指数。
+    method power(Numeric:D $n --> Duckula::Series) {
+        self.apply-expr(Duckula::Expr.new(
+            sql     => 'power(' ~ col($!name).render ~ ', ' ~ sql-literal($n) ~ ')',
+            columns => Set.new($!name),
+        ));
+    }
+
+    #| 取负。
+    method negate(--> Duckula::Series) {
+        self.apply-expr(Duckula::Expr.new(
+            sql     => '(-' ~ col($!name).render ~ ')',
+            columns => Set.new($!name),
+        ));
+    }
+
+    # ---- 比较：返回布尔 Series ----
+    method eq($other --> Duckula::Series) { series-binop('=', self, $other) }
+    method ne($other --> Duckula::Series) { series-binop('<>', self, $other) }
+    method gt($other --> Duckula::Series) { series-binop('>', self, $other) }
+    method lt($other --> Duckula::Series) { series-binop('<', self, $other) }
+    method ge($other --> Duckula::Series) { series-binop('>=', self, $other) }
+    method le($other --> Duckula::Series) { series-binop('<=', self, $other) }
+
     #| 四舍五入到 $digits 位（DuckDB 的 round）。
     method round(Int $digits = 0 --> Duckula::Series) {
         self!apply-expr(self!func-expr('round', $digits));
@@ -266,6 +370,112 @@ class Duckula::Series does Iterable {
     }
 
     # ============================================================
+    # 比较 / 成员判断（v0.20.0）：返回布尔 Series
+    # ============================================================
+
+    #| `s.isin(1, 3)` / `s.isin([1,3])`：DuckDB 的 `IN (...)`。
+    #| 空集合恒假 —— SQL 的 `IN ()` 不合法，写成 `false` 字面量。
+    method isin(*@vals --> Duckula::Series) {
+        my @flat = @vals.elems == 1 && @vals[0] ~~ Positional
+            ?? @vals[0].List !! @vals.List;
+        my Str $sql = @flat.elems
+            ?? col($!name).render ~ ' IN (' ~ @flat.map({ sql-literal($_) }).join(', ') ~ ')'
+            !! 'false';
+        self!apply-expr(Duckula::Expr.new(sql => $sql, columns => Set.new($!name)));
+    }
+
+    #| `s.between(10, 20)`：闭区间，等价于 `s >= 10 & s <= 20`。
+    method between($lo, $hi --> Duckula::Series) {
+        my Str $sql = col($!name).render ~ ' BETWEEN ' ~ sql-literal($lo)
+                    ~ ' AND ' ~ sql-literal($hi);
+        self!apply-expr(Duckula::Expr.new(sql => $sql, columns => Set.new($!name)));
+    }
+
+    #| 空值判断。返回布尔 Series（NULL 本身转成 true/false，不是 NULL）。
+    method is-null(--> Duckula::Series) {
+        self!apply-expr(Duckula::Expr.new(
+            sql => col($!name).render ~ ' IS NULL', columns => Set.new($!name),
+        ));
+    }
+    method not-null(--> Duckula::Series) {
+        self!apply-expr(Duckula::Expr.new(
+            sql => col($!name).render ~ ' IS NOT NULL', columns => Set.new($!name),
+        ));
+    }
+
+    # ============================================================
+    # 字符串 / 数学函数（v0.20.0）：Expr 已有的能力挂到 Series 上
+    # ============================================================
+
+    method starts-with($prefix --> Duckula::Series) { self!apply-expr(col($!name).starts-with($prefix)) }
+    method contains($needle --> Duckula::Series) { self!apply-expr(col($!name).contains($needle)) }
+    method upper(--> Duckula::Series) { self!apply-expr(col($!name).upper) }
+    method lower(--> Duckula::Series) { self!apply-expr(col($!name).lower) }
+    method length(--> Duckula::Series) { self!apply-expr(col($!name).length) }
+
+    #| 常用数学函数走白名单：函数名不能参数绑定，只能拼文本，所以绝不能
+    #| 让用户直接传任意字符串（那是 SQL 注入面）。只放这些纯函数。
+    my constant $MATH-FN = set <sqrt exp ln log10 floor ceil sign>;
+    method math(Str:D $fn --> Duckula::Series) {
+        die Duckula::X::Series.new(
+            reason => "unknown math function '$fn'; use one of {$MATH-FN.keys.sort.join(', ')}"
+        ) unless $MATH-FN{$fn};
+        self!apply-expr(self!func-expr($fn));
+    }
+
+    method sqrt(--> Duckula::Series) { self.math('sqrt') }
+    method exp(--> Duckula::Series) { self.math('exp') }
+    method ln(--> Duckula::Series) { self.math('ln') }
+    method log10(--> Duckula::Series) { self.math('log10') }
+    method floor(--> Duckula::Series) { self.math('floor') }
+    method ceil(--> Duckula::Series) { self.math('ceil') }
+    method sign(--> Duckula::Series) { self.math('sign') }
+
+    # ============================================================
+    # 描述统计（v0.20.0）：返回标量
+    # ============================================================
+
+    #| 中位数。DuckDB 的 median 跳过 NULL。
+    method median(--> Mu) { self!scalar('median(' ~ col($!name).render ~ ')') }
+
+    #| 标准差：`:ddof` 默认 1（样本，pandas / Polars 的默认），0 为总体。
+    method std(Int :$ddof = 1 --> Mu) {
+        my Str $fn = $ddof == 0 ?? 'stddev_pop' !! 'stddev_samp';
+        self!scalar($fn ~ '(' ~ col($!name).render ~ ')');
+    }
+
+    #| 方差，`:ddof` 语义同 std。
+    method var(Int :$ddof = 1 --> Mu) {
+        my Str $fn = $ddof == 0 ?? 'var_pop' !! 'var_samp';
+        self!scalar($fn ~ '(' ~ col($!name).render ~ ')');
+    }
+
+    #| 连续分位数（$q 在 0..1）。默认 0.5 与 median 等价。
+    method quantile(Numeric:D $q = 0.5 --> Mu) {
+        die Duckula::X::Series.new(reason => "quantile needs 0 <= q <= 1, got $q")
+            if $q < 0 || $q > 1;
+        self!scalar('quantile_cont(' ~ col($!name).render ~ ', ' ~ sql-literal($q) ~ ')');
+    }
+
+    #| 不同值个数（不含 NULL）。
+    method nunique(--> Mu) { self!scalar('count(DISTINCT ' ~ col($!name).render ~ ')') }
+
+    #| 乘积。空列 / 全 NULL 时 DuckDB 给 NULL。
+    method product(--> Mu) { self!scalar('product(' ~ col($!name).render ~ ')') }
+
+    #| 众数。
+    method mode(--> Mu) { self!scalar('mode(' ~ col($!name).render ~ ')') }
+
+    #| 任一为真 / 全部为真。先把值 CAST 成 BOOLEAN（0/1 整数列也能用），
+    #| 再 coalesce 到 false —— 全 NULL 时 pandas 给 False，不是 NULL。
+    method any(--> Mu) {
+        self!scalar('coalesce(bool_or(CAST(' ~ col($!name).render ~ ' AS BOOLEAN)), false)');
+    }
+    method all(--> Mu) {
+        self!scalar('coalesce(bool_and(CAST(' ~ col($!name).render ~ ' AS BOOLEAN)), false)');
+    }
+
+    # ============================================================
     # 展示
     # ============================================================
 
@@ -284,3 +494,19 @@ class Duckula::Series does Iterable {
         "Duckula::Series.new(name => {$!name.raku}, elems => {$!view.elems})";
     }
 }
+
+# ============================================================
+# 元素级运算（v0.20.0）
+# ============================================================
+#
+# 与 Expr 的运算符同构：Series op Series / Series op 标量 / 标量 op Series。
+# 结果仍是一列 Series —— 逐行表达式交给 `with-column` 写回同名列，执行在
+# DuckDB，NULL 传播由 SQL 决定（NULL + 1 仍是 NULL，和 pandas 的 NaN 一致）。
+#
+# 标量位置用 Cool:D 而不是 Any:D：Expr 模块已经导出了
+# `(Expr, Any)` / `(Any, Expr)` 两个候选，用 Any 会造成
+# `$s + col('x')` 的歧义，也会把 Series 自己吸进标量分支。Cool 覆盖
+# Int/Num/Rat/Str/Bool，正是标量字面量的范围。
+
+
+# 算术

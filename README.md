@@ -173,6 +173,15 @@ say $s.cast('VARCHAR').to-list;
 say $s.round(2).to-list; say $s.abs.to-list;   # 数值函数走 Expr
 say $s.value-counts.gist;                      # 注意返回 Frame（两列）
 say $s.rank.to-list; say $s.cum-sum.to-list;   # 窗口函数
+
+# 19. Series 运算与统计（v0.20.0）—— 用方法，不用运算符
+say $s.add(1).to-list; say $s.subtract(1).to-list;
+say $s.multiply(2).to-list; say $s.divide(2).to-list;
+say $s.gt(15).to-list;                         # 布尔 Series
+say $s.isin(10, 30).to-list; say $s.between(10, 20).to-list;
+say $s.upper.to-list; say $s.sqrt.to-list;
+say $s.median; say $s.std; say $s.std(:ddof(0));  # 标量统计
+say $s.nunique; say $s.any; say $s.all;
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -239,6 +248,12 @@ $s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
 
 ## 状态
 
+- **v0.20.0**：Series 运算与统计。算术（`add`/`subtract`/`multiply`/`divide`/
+  `mod`/`power`/`negate`）、比较（`eq`/`ne`/`gt`/`lt`/`ge`/`le`）、成员判断
+  （`isin`/`between`/`is-null`/`not-null`）、字符串与数学函数、描述统计
+  （`median`/`std`/`var`/`quantile`/`nunique`/`product`/`mode`/`any`/`all`）。
+  用方法而非运算符：Raku 核心算术 multi 的分派会抢走 `$s - 1`，详见 §8.5。
+  跨 Frame 运算直接拒绝（Duckula 没有 index，无法按位置对齐）。
 - **v0.19.0**：Series API 补齐。读值/聚合仍直连 ColumnView，变换/运算全部
   代理回来源 Frame 与 Expr —— 不写列计算代码，NULL 传播与类型提升交给 DuckDB。
   新增 Raku 协议（`iterator` / `.list` / `AT-POS` / `.Array` / `Bool`）、切片
