@@ -231,11 +231,20 @@ class Duckula::GroupBy {
             ) unless $e.render eq quote-ident($e.out-name // '');
         }
 
-        my Str $sql = 'SELECT DISTINCT ' ~ (@!keys.elems
-            ?? @!keys.map(*.render).join(', ')
-            !! '1')
-            ~ ' FROM (' ~ $!frame.relation-sql ~ ') AS __duckula_gapply';
-        $sql ~= ' ORDER BY ' ~ (1 .. @!keys.elems).join(', ') if @!keys.elems;
+        # 没有 key 就是一整组，直接用全表调一次 —— 不必查
+        # SELECT DISTINCT 1（那在 rakupp 后端会踩 DB::DuckDB 的 null-mask bug）。
+        unless @!keys.elems {
+            my $whole = &fn($!frame);
+            die Duckula::X::Frame.new(
+                reason => "groupby.apply: function must return a Duckula::Frame, "
+                        ~ "got {$whole.WHAT.gist}"
+            ) unless $whole.^can('rows') && $whole.^can('relation-sql');
+            return $whole;
+        }
+
+        my Str $sql = 'SELECT DISTINCT ' ~ @!keys.map(*.render).join(', ')
+            ~ ' FROM (' ~ $!frame.relation-sql ~ ') AS __duckula_gapply'
+            ~ ' ORDER BY ' ~ (1 .. @!keys.elems).join(', ');
 
         my @groups = $!frame.session.conn.query($sql).arrays.List;
         my @parts;
