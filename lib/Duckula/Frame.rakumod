@@ -2,6 +2,7 @@ use v6.d;
 use Duckula::SQL;
 use Duckula::Guard;
 use Duckula::Clean;
+use Duckula::Index;
 use Duckula::Reshape;
 use Duckula::Expr;
 use Duckula::GroupBy;
@@ -351,6 +352,46 @@ class Duckula::Frame {
         my List $views = $res.column-views.List;
 
         Duckula::Series.new(name => $name, view => $views[$idx], result => $res, frame => self);
+    }
+
+    # ---------------------------------------------------------------- 逻辑索引
+    #
+    # 不藏一份 pandas 式的 Index 元数据：行号是一列显式数据，跟着行走。
+    # 因此 sort / filter / concat 之后不需要「元数据传播」，也不会走丢。
+    # 语义细节见 Duckula::Index 与 ARCHITECTURE §8.19。
+
+    #| 显式行号列（Polars 的 with_row_index）。0 基，同名列被覆盖。
+    method with-row-index(Str:D :$name = 'index', Int:D :$offset = 0 --> Duckula::Frame) {
+        my Bool $replace = $name ∈ self.names.Set;
+        self.derived(with-row-index-sql(
+            $!relation-sql, $name, :$replace, :$offset,
+        ));
+    }
+
+    #| 行号列。当前没有该列时临时生成一列（不改动原 Frame）。
+    method index(Str:D :$name = 'index', Int:D :$offset = 0 --> Duckula::Series) {
+        my $src = $name ∈ self.names.Set
+            ?? self
+            !! self.with-row-index(:$name, :$offset);
+        $src.column($name);
+    }
+
+    #| 按行号取子集。Int / Range / Positional，负数从末尾算。
+    method iloc($rows, Str:D :$name = 'index' --> Duckula::Frame) {
+        my $src = $name ∈ self.names.Set
+            ?? self
+            !! self.with-row-index(:$name);
+        check-index-column($name, $src.names, 'iloc');
+        $src.derived(iloc-sql($src.relation-sql, $name, $rows));
+    }
+
+    #| 按列值定位（pandas `.loc` 的单列形态）。多条件可链式。
+    #| 值走 Expr 的参数绑定，列名过白名单。
+    method loc(Str:D $col, $value --> Duckula::Frame) {
+        die Duckula::X::Frame.new(
+            reason => "loc: no column named '$col'; available: {self.names.join(', ')}"
+        ) unless $col ∈ self.names.Set;
+        self.filter(col($col) == $value);
     }
 
     #| 选若干列，返回新的 Frame（SQL 层面只投影这些列）。

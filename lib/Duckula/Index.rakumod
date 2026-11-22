@@ -1,0 +1,118 @@
+use v6.d;
+use Duckula::SQL;
+use Duckula::Clean;
+use Duckula::X::Frame;
+
+# ============================================================
+# 逻辑索引：显式行号列（不是 pandas 那种隐藏 Index）
+# ============================================================
+#
+# DuckDB 的关系没有「自带行号」，所以 Duckula 一开始刻意不提供 index。
+# 但 Polars 的 with_row_index 指出了一条不破坏 SQL-first 的路：把行号
+# **作为一列显式产出来**，后续 iloc / 对齐都只是对这列做 SQL。
+#
+# 这样做的好处：
+#   - 行号跟着行走（sort / filter / concat 之后仍然对得上）；
+#   - 不需要在 Frame 里藏一份「索引元数据」，也不会在派生时走丢；
+#   - 全部翻译成 SQL，DuckDB 仍是唯一执行引擎。
+#
+# 语义：0 基（与 Polars 一致），负数从末尾算（与 pandas iloc 一致）。
+# 行号锚定的是「当前扫描序」；要稳定就先 sort。这一点和 tail/reverse
+# 用 row_number() OVER () 的做法一致（ARCHITECTURE §8.10）。
+
+#| 行号表达式。0 基，可选偏移。
+our sub row-index-expr(Int:D :$offset = 0 --> Str) is export {
+    my Str $sql = 'row_number() OVER () - 1';
+    $sql ~= ' + ' ~ $offset if $offset != 0;
+    $sql;
+}
+
+#| 给一条 SQL 加上行号列。同名列先 EXCLUDE —— 与 Polars 的
+#| with_row_index 覆盖语义一致，也避免 SELECT * 出现两个同名列。
+our sub with-row-index-sql(
+    Str:D $sql,
+    Str:D $name,
+    Bool:D :$replace = False,
+    Int:D :$offset = 0,
+    --> Str
+) is export {
+    my Str $q = quote-ident($name);
+    # DuckDB 的 EXCLUDE 要求列真的存在，不能无脑带上。
+    my Str $head = $replace ?? '* EXCLUDE (' ~ $q ~ ')' !! '*';
+    'SELECT ' ~ $head ~ ', ' ~ row-index-expr(:$offset) ~ ' AS ' ~ $q
+      ~ ' FROM (' ~ $sql ~ ') AS __duckula_rowidx';
+}
+
+#| 行号列必须显式存在。不偷偷加一列，免得 `iloc` 在用户没意识到的
+#| 情况下把「当前扫描序」当成永久身份。
+our sub check-index-column(Str:D $name, @names, Str:D $op --> Nil) is export {
+    die Duckula::X::Frame.new(
+        reason => "$op: no index column '$name'; call with-row-index first "
+                ~ "(available: {@names.join(', ')})"
+    ) unless $name ∈ @names.Set;
+}
+
+#| 单个整数位置 → SQL 片段。负数借 `__duckula_n`（总行数）从末尾算。
+my sub idx-value(Int:D $i, Str:D $nq --> Str) {
+    $i >= 0 ?? $i.Str !! '(' ~ $nq ~ ' + ' ~ $i ~ ')';
+}
+
+#| 把 Int / Range / Positional 归一成 WHERE 谓词。
+our sub iloc-predicate($rows, Str:D $name, Str:D $nq --> Str) is export {
+    my Str $q = quote-ident($name);
+
+    if $rows ~~ Int:D {
+        return $q ~ ' = ' ~ idx-value($rows, $nq);
+    }
+
+    if $rows ~~ Range:D {
+        die Duckula::X::Frame.new(reason => 'iloc: unbounded ranges are not supported')
+            if $rows.min == -Inf || $rows.max == Inf;
+
+        my Int $lo = $rows.min.Int + ($rows.excludes-min ?? 1 !! 0);
+        my Int $hi = $rows.max.Int - ($rows.excludes-max ?? 1 !! 0);
+        return 'false' if $lo > $hi;
+        return $q ~ ' BETWEEN ' ~ idx-value($lo, $nq)
+                   ~ ' AND ' ~ idx-value($hi, $nq);
+    }
+
+    if $rows ~~ Positional:D {
+        my @vals = $rows.List;
+        return 'false' unless @vals.elems;
+        die Duckula::X::Frame.new(reason => 'iloc: list items must be Int')
+            unless @vals.all ~~ Int:D;
+        return @vals.map({ $q ~ ' = ' ~ idx-value($_, $nq) }).join(' OR ');
+    }
+
+    die Duckula::X::Frame.new(
+        reason => 'iloc expects an Int, a Range or a list of Int, got '
+                ~ $rows.^name
+    );
+}
+
+#| 列表下标按用户给的顺序输出（pandas 的 iloc[[2,0]] 语义），
+#| 不是照源表顺序。Int / Range 没有这个需求。
+my sub iloc-order($rows, Str:D $name, Str:D $nq --> Str) {
+    return '' unless $rows ~~ Positional:D;
+    my Str $q = quote-ident($name);
+    my @cases;
+    for $rows.List.kv -> $pos, $i {
+        @cases.push: 'WHEN ' ~ $q ~ ' = ' ~ idx-value($i, $nq) ~ ' THEN ' ~ $pos;
+    }
+    return '' unless @cases.elems;
+    ' ORDER BY CASE ' ~ @cases.join(' ') ~ ' END';
+}
+
+#| 按行号取子集。外层补一个 count(*) OVER () 只为支持负数下标；
+#| 这个辅助列随后被 EXCLUDE，不会漏到结果里。
+our sub iloc-sql(Str:D $sql, Str:D $name, $rows --> Str) is export {
+    my Str $n  = '__duckula_n';
+    my Str $nq = quote-ident($n);
+    my Str $pred = iloc-predicate($rows, $name, $nq);
+    my Str $order = iloc-order($rows, $name, $nq);
+
+    'SELECT * EXCLUDE (' ~ $nq ~ ') FROM ('
+      ~ 'SELECT *, count(*) OVER () AS ' ~ $nq
+      ~ ' FROM (' ~ $sql ~ ') AS __duckula_iloc_base'
+      ~ ') AS __duckula_iloc WHERE ' ~ $pred ~ $order;
+}

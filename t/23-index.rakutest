@@ -1,0 +1,74 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::X::Frame;
+
+my $d = duckula;
+my $f = $d.sql(q{select * from (values (1,10),(2,20),(3,30),(4,40),(5,50)) as t(id,v)});
+my $l = $f.lazy;
+
+sub rows($x)  { $x.rows.Array }
+sub lrows($x) { $x.collect.rows.Array }
+
+# ============ with-row-index ============
+ok 'index' ∈ $f.with-row-index.names, 'with-row-index 增加 index 列';
+is-deeply rows($f.with-row-index),
+    [[1,10,0],[2,20,1],[3,30,2],[4,40,3],[5,50,4]],
+    '行号 0 基，跟着每行一起出来';
+is-deeply rows($f.with-row-index(offset => 10)).map(*[2]).Array,
+    [10,11,12,13,14], 'offset 从指定值起算';
+is-deeply rows($f.with-row-index(name => 'rn')).map(*[2]).Array,
+    [0,1,2,3,4], '自定义行号列名';
+my $idx-col = $d.sql(q{select *, 99 as "index" from (values (1,10),(2,20)) as t(id,v)});
+is-deeply rows($idx-col.with-row-index), [[1,10,0],[2,20,1]], '同名列被行号覆盖';
+is $idx-col.with-row-index.names.elems, 3, '覆盖后列数不变';
+ok $f.with-row-index.relation-sql.contains('row_number() OVER ()'),
+    'SQL 用 row_number() 钉当前扫描序';
+
+# ============ iloc（eager）============
+is-deeply rows($f.iloc(0)), [[1,10,0],], 'iloc(Int) 取单行';
+is-deeply rows($f.iloc(-1)), [[5,50,4],], 'iloc 负数从末尾算';
+is-deeply rows($f.iloc(1..3)).map(*[0]).Array, [2,3,4], 'iloc Range 闭区间';
+is-deeply rows($f.iloc(^2)).map(*[0]).Array, [1,2], 'iloc 半开 Range';
+is-deeply rows($f.iloc([3,1])).map(*[0]).Array, [4,2], 'iloc List 保持给定顺序';
+is rows($f.iloc([])).elems, 0, 'iloc 空 List 返回空 Frame';
+is-deeply rows($f.iloc(-2..-1)).map(*[0]).Array, [4,5], 'iloc 负 Range';
+
+my $with-rn = $f.with-row-index(name => 'rn');
+is-deeply rows($with-rn.iloc(2, name => 'rn')), [[3,30,2],],
+    '已有行号列时直接复用，不重复生成';
+is rows($with-rn.sort-values('id', desc => True))[0][2], 4,
+    '排序后原行号跟着行走（首行 rn 仍是 4）';
+is-deeply rows($with-rn.filter(col('id') > 3).iloc(3, name => 'rn')),
+    [[4,40,3],], 'filter 后原行号保留，可按原行号取回';
+
+# ============ loc ============
+is-deeply rows($f.loc('id', 3)), [[3,30],], 'loc 按列值定位';
+is-deeply rows($f.loc('id', 3).loc('v', 30)), [[3,30],], 'loc 可链式收窄';
+throws-like { $f.loc('nope', 1) }, Duckula::X::Frame, 'loc 未知列当场报错';
+
+# ============ 惰性路径一致性 ============
+is-deeply lrows($l.with-row-index), rows($f.with-row-index),
+    'lazy/eager with-row-index 一致';
+is-deeply lrows($l.iloc(1)), rows($f.iloc(1)), 'lazy/eager iloc(Int) 一致';
+is-deeply lrows($l.iloc(1..3)), rows($f.iloc(1..3)), 'lazy/eager iloc(Range) 一致';
+is-deeply lrows($l.iloc([3,1])), rows($f.iloc([3,1])), 'lazy/eager iloc(List) 一致';
+is-deeply lrows($l.loc('id', 4)), rows($f.loc('id', 4)), 'lazy/eager loc 一致';
+ok ('index' ∈ $l.with-row-index.names), 'LazyFrame.names 看到新行号列';
+
+# ============ Series.index ============
+is-deeply $f{'v'}.index.to-list.Array, [0,1,2,3,4], 'Series.index 0 基';
+is $f{'v'}.index.sum, 10, 'Series.index 仍是 raw view，可以继续聚合';
+is-deeply $f{'v'}.index(name => 'rn', offset => 100).to-list.Array,
+    [100,101,102,103,104], 'Series.index 自定义列名与偏移';
+is-deeply $idx-col{'v'}.index.to-list.Array, [99,99],
+    '已有 index 列时直接把它当索引';
+is-deeply $idx-col.with-row-index{'v'}.index.to-list.Array, [0,1],
+    'with-row-index 后取到新行号';
+
+# ============ 错误路径与边界 ============
+throws-like { $f.iloc(1.5) }, Duckula::X::Frame, 'iloc 拒绝非整数';
+throws-like { $f.iloc([1, 'a']) }, Duckula::X::Frame, 'iloc List 拒绝非整数';
+is $f.head(0).iloc(-1).elems, 0, '空 Frame 上 iloc(-1) 返回空';
+
+done-testing;

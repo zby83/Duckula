@@ -346,7 +346,7 @@ v0.4.0 的 Series 只有 9 个读值方法，`for $s` 只迭代一次、`$s[0]` 
 
 `value-counts` 返回 **Frame 而不是 Series**（两列：原列 + count）—— 这也正是
 Polars `Series.value_counts()` 的形态；pandas 返回带 index 的 Series，Duckula
-没有 index 概念，塞进单列 Series 只会把值丢掉。
+没有隐藏 index（v0.21.0 起可显式 `with-row-index`），塞进单列 Series 只会把值丢掉。
 `clip` 必须显式保护 NULL：DuckDB 的 `greatest/least` 会**忽略** NULL 参数，
 `least(NULL, 5)` 给 5，一个空值被静默变成上界。
 
@@ -368,7 +368,8 @@ multi 分派窄化时会对 Series （类型对象与实例两路都）调用 `N
 Iterable / 协议方法干扰窄化。Series 改用方法名就没有这层分派歧义。
 
 跨 Frame 的 Series 运算直接拒绝（`.same-origin` 用 `===` 比来源 Frame）：
-Duckula 没有 index，「按位置对齐」会在行序不一致时静默算错。
+Duckula 没有隐式 index，「按位置对齐」会在行序不一致时静默算错；
+即使 v0.21.0 有了显式行号列，也不拿它替用户猜对齐语义。
 
 统计走 Frame 上的单行聚合 SQL，结果经 `Frame.rows` 还原 HUGEINT→Int /
 DECIMAL→Rat，不会漏出十进制字符串。`std` / `var` 默认 `ddof=1`（样本），
@@ -1311,6 +1312,38 @@ eager/lazy 的 schema 天然一致。
 `$session.arrow-cache-stats` / `$session.clear-arrow-cache` 供观测与手动释放。
 
 回归 `t/20-arrow-cache.rakutest`（30 项）；双后端各 812 项全绿。
+
+### 8.19 逻辑索引：显式行号列（v0.21.0）
+
+旧文档说「Duckula 没有 index」——准确的说法是**没有隐式 Index**。DuckDB 的
+关系没有自带行号；硬搬 pandas 的隐藏 Index，就要在 sort / filter / join 之后
+决定「旧行号还算不算数」，那是一套贯穿所有算子的元数据传播，和 SQL-first 冲突。
+
+v0.21.0 走 Polars `with_row_index` 的路：**把行号作为一列显式产出**。
+行号是一份普通数据，跟着行走，派生 Frame 不需要传元数据，也不会走丢。
+
+| API | 语义 |
+|---|---|
+| `with-row-index(:$name, :$offset)` | `row_number() OVER () - 1 AS "index"`；同名列先 `EXCLUDE` 再覆盖 |
+| `index(:$name, :$offset)` | 取行号列；当前没有就临时生成一列，不改动原 Frame |
+| `iloc($rows, :$name)` | Int / Range / Positional；负数借 `count(*) OVER ()` 从末尾算；List 按给定顺序返回 |
+| `loc($col, $value)` | 按列值定位，走 Expr 的参数绑定；多条件可链式收窄 |
+| `Series.index` | 来源 Frame 的行号列，仍是 raw ColumnView，可继续 `.sum` / `.mean` |
+
+**两个 SQL 坑**：
+
+1. DuckDB 的 `EXCLUDE` 要求列真的存在，不能无脑带上 —— 只有覆盖同名列时才拼
+   `SELECT * EXCLUDE ("index"), ...`，否则是 `SELECT *, ...`。
+2. `iloc([...])` 若只写 `WHERE index IN (...)`，结果按源表顺序返回；pandas 的
+   `iloc[[2,0]]` 要按用户给的顺序。所以外层加 `ORDER BY CASE ... END`，
+   空 List 时要连 CASE 一起省掉，不然 DuckDB 报 `syntax error at or near "END"`。
+
+**语义边界**：行号锚定的是「当前扫描序」（和 `tail` / `reverse` 一样）。要稳定的
+编号就先 `sort` 再 `with-row-index`；先编号再 `sort`，行号会跟着各自那一行走。
+`iloc` 不传 `:$name` 时，会按当前扫描序临时补一列 —— 这不是找回旧身份，
+只是给当下这次取值编号。跨 Frame 的 Series 运算依旧拒绝按位置对齐。
+
+回归 `t/23-index.rakutest`（34 项）；双端各 938 项全绿。
 
 ---
 

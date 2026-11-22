@@ -182,6 +182,14 @@ say $s.isin(10, 30).to-list; say $s.between(10, 20).to-list;
 say $s.upper.to-list; say $s.sqrt.to-list;
 say $s.median; say $s.std; say $s.std(:ddof(0));  # 标量统计
 say $s.nunique; say $s.any; say $s.all;
+
+# 20. 逻辑索引（v0.21.0）—— 显式行号列，不是隐藏 Index
+say $df.with-row-index.rows;              # 末尾多一列 index，0 基
+say $df.iloc(0).rows;                     # 按位置取；负数从末尾算
+say $df.iloc(1..3).rows;                  # Range
+say $df.iloc([3,1]).rows;                 # List 保持给定顺序
+say $df.loc('city', '北京').rows;         # 按列值定位
+say $df{'amount'}.index.to-list;          # Series 的行号列
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -248,12 +256,17 @@ $s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
 
 ## 状态
 
+- **v0.21.0**：显式逻辑索引。不再说「Duckula 没有 index」——准确的说是没有
+  **隐藏** Index。`with-row-index` 把 0 基行号作为一列显式产出（Polars 风格），
+  `iloc` 支持 Int / Range / List（负数从末尾算，List 保持给定顺序），`loc` 按列值
+  定位，`Series.index` 拿到仍是 raw 的 ColumnView。行号跟着行走，不需要在派生时
+  传播元数据；全部翻译成 SQL。详见 ARCHITECTURE §8.19。共 938 项回归测试。
 - **v0.20.0**：Series 运算与统计。算术（`add`/`subtract`/`multiply`/`divide`/
   `mod`/`power`/`negate`）、比较（`eq`/`ne`/`gt`/`lt`/`ge`/`le`）、成员判断
   （`isin`/`between`/`is-null`/`not-null`）、字符串与数学函数、描述统计
   （`median`/`std`/`var`/`quantile`/`nunique`/`product`/`mode`/`any`/`all`）。
   用方法而非运算符：Raku 核心算术 multi 的分派会抢走 `$s - 1`，详见 §8.5。
-  跨 Frame 运算直接拒绝（Duckula 没有 index，无法按位置对齐）。
+  跨 Frame 运算直接拒绝（Duckula 没有隐式 index，无法按位置对齐）。
 - **v0.19.0**：Series API 补齐。读值/聚合仍直连 ColumnView，变换/运算全部
   代理回来源 Frame 与 Expr —— 不写列计算代码，NULL 传播与类型提升交给 DuckDB。
   新增 Raku 协议（`iterator` / `.list` / `AT-POS` / `.Array` / `Bool`）、切片

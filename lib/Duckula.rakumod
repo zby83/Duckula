@@ -24,9 +24,10 @@ use Duckula::Session;
 #|   $s.read-arrow(...)               Arrow 文件导入（v0.18.0 起带解码缓存）
 #|   $df{'col'}.sort / .unique / ...  单列 Series 变换（v0.19.0）
 #|   $s.add(1) / .gt(15) / .median     单列运算与统计（v0.20.0）
+#|   $df.with-row-index / .iloc(...)   显式行号列与位置取值（v0.21.0）
 unit module Duckula;
 
-our $VERSION = '0.20.0';
+our $VERSION = '0.21.0';
 
 my Duckula::Session $default;
 

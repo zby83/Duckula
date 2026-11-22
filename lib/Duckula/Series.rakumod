@@ -14,7 +14,7 @@ my sub series-binop(Str:D $op, $a, $b) {
     if is-series($a) && is-series($b) {
         die Duckula::X::Series.new(
             reason => 'cannot combine Series from different Frames; '
-                    ~ 'Duckula has no row index, so positional alignment would be wrong'
+                    ~ 'Duckula has no implicit row index, so positional alignment would be wrong'
         ) unless $a.same-origin($b);
 
         $s = $a;
@@ -148,6 +148,17 @@ class Duckula::Series does Iterable {
 
     #| 第 $i 个值（0 基），越界返回 Any，NULL 也是 Any。
     method at(Int $i --> Mu) { $!view.at($i) }
+
+    #| 行号索引列（0 基）。来源 Frame 已有同名行号列就直接取；
+    #| 否则临时生成一列，不改动原 Frame。仍走 `.column`，拿到的是 raw
+    #| ColumnView，可以继续 `.sum` / `.mean`，不只是打印用。
+    method index(Str:D :$name = 'index', Int:D :$offset = 0 --> Duckula::Series) {
+        my $f = self!source-frame;
+        my $src = $name ∈ $f.names.Set
+            ?? $f
+            !! $f.with-row-index(:$name, :$offset);
+        $src.column($name);
+    }
 
     # ============================================================
     # Raku 基本协议（v0.19.0）

@@ -2,6 +2,7 @@ use v6.d;
 use Duckula::SQL;
 use Duckula::Guard;
 use Duckula::Clean;
+use Duckula::Index;
 use Duckula::Reshape;
 use Duckula::Expr;
 use Duckula::GroupBy;
@@ -177,6 +178,43 @@ class Duckula::LazyFrame {
     multi method filter(Str:D $pred, *@args --> Duckula::LazyFrame) {
         check-fragment($pred, :params(@args.elems));
         self!derive(plan-filter($!plan, $pred, |@args));
+    }
+
+    # ---------------------------------------------------------------- 逻辑索引
+    # 与 Frame 同语义：行号是一列显式投影，不藏元数据。能进 Plan 树的
+    # with-row-index 走 plan-project；iloc 因为要重排/计数，包成 Source 节点。
+
+    method with-row-index(Str:D :$name = 'index', Int:D :$offset = 0 --> Duckula::LazyFrame) {
+        my Bool $replace = $name ∈ self.names.Set;
+        my Str $q = quote-ident($name);
+        my Str $head = $replace ?? '* EXCLUDE (' ~ $q ~ ')' !! '*';
+        self!derive(plan-project(
+            $!plan,
+            items => ($head, row-index-expr(:$offset) ~ ' AS ' ~ $q),
+        ));
+    }
+
+    method index(Str:D :$name = 'index', Int:D :$offset = 0) {
+        my $src = $name ∈ self.names.Set
+            ?? self
+            !! self.with-row-index(:$name, :$offset);
+        $src.collect.column($name);
+    }
+
+    method iloc($rows, Str:D :$name = 'index' --> Duckula::LazyFrame) {
+        my $src = $name ∈ self.names.Set
+            ?? self
+            !! self.with-row-index(:$name);
+        check-index-column($name, $src.names, 'iloc');
+        my ($sql, $params) = $src!compiled;
+        $src!derive(plan-source(iloc-sql($sql, $name, $rows), |$params));
+    }
+
+    method loc(Str:D $col, $value --> Duckula::LazyFrame) {
+        die Duckula::X::Frame.new(
+            reason => "loc: no column named '$col'; available: {self.names.join(', ')}"
+        ) unless $col ∈ self.names.Set;
+        self.filter(col($col) == $value);
     }
 
     #| 投影。列名过白名单。
