@@ -1,0 +1,76 @@
+use Test;
+use Duckula;
+use Duckula::Series;
+use Duckula::X::Series;
+
+my $d = duckula;
+my $f = $d.sql(q{select * from (values (1,10),(2,20),(3,30),(4,NULL),(5,10)) as t(id,v)});
+my $s = $f{'v'};
+
+# ============ Raku 协议 ============
+ok $s ~~ Iterable, 'Series does Iterable';
+my @seen; @seen.push($_) for $s.list;
+is @seen.elems, 5, 'for $s.list 逐值迭代 5 次';
+is-deeply @seen.map({ defined($_) ?? $_ !! 'NULL' }).Array,
+    [10, 20, 30, 'NULL', 10], '迭代值正确（NULL 为 Any）';
+my @slip; @slip.push($_) for |$s;
+is @slip.elems, 5, 'for |$s 也逐值迭代';
+is $s[0], 10, '$s[0] 按位置取值';
+is $s[*-1], 10, '$s[*-1] 从末尾取';
+is $s.Array.elems, 5, '.Array 转成数组';
+is $s.List.elems, 5, '.List 转成 List';
+ok $s.Bool, '非空 Series 为真';
+nok $f.head(0).column('v').Bool, '空 Series 为假';
+
+# ============ 切片（保持 raw） ============
+is-deeply $s.head(2).to-list.Array, [10, 20], 'head(2)';
+is $s.head(2).sum, 30, 'head 后仍可聚合（raw ColumnView 没丢）';
+is-deeply $s.tail(2).to-list.Array, [Any, 10], 'tail(2) 含 NULL';
+is $s.tail(2).elems, 2, 'tail 元素数';
+is-deeply $s.reverse.to-list.Array, [10, Any, 30, 20, 10], 'reverse 反转行序';
+is $s.reverse.sum, 70, 'reverse 后仍可聚合';
+throws-like { $s.head(-1) }, Duckula::X::Series, 'head 拒负数';
+throws-like { $s.tail(-1) }, Duckula::X::Series, 'tail 拒负数';
+
+# ============ 单列变换 ============
+is-deeply $s.unique.to-list.Array, [10, 20, 30, Any], 'unique 去重（NULL 成一组）';
+is-deeply $s.unique(:keep<last>).to-list.Array, [20, 30, Any, 10], 'unique keep=last（按最后出现位置输出）';
+is-deeply $s.sort.to-list.Array, [10, 10, 20, 30, Any], 'sort 升序（NULL 在尾）';
+is-deeply $s.sort(:desc).to-list.Array, [30, 20, 10, 10, Any], 'sort 降序（NULL 仍在尾）';
+is-deeply $s.drop-nulls.to-list.Array, [10, 20, 30, 10], 'drop-nulls';
+is-deeply $s.fill-nulls(:value(0)).to-list.Array, [10, 20, 30, 0, 10], 'fill-nulls :value';
+is-deeply $s.fill-nulls(:strategy<ffill>).to-list.Array, [10, 20, 30, 30, 10], 'fill-nulls ffill';
+is-deeply $s.cast('VARCHAR').to-list.Array, ['10', '20', '30', Any, '10'], 'cast';
+is-deeply $s.astype('VARCHAR').to-list.Array, ['10', '20', '30', Any, '10'], 'astype 与 cast 一致';
+
+my $vc = $s.value-counts;
+isa-ok $vc, Duckula::Frame, 'value-counts 返回 Frame（不是 Series）';
+is $vc.names.Array, <v count>.Array, 'value-counts 两列';
+is $vc.rows.elems, 3, 'value-counts 行数（NULL 默认不算）';
+
+# ============ 数值函数与窗口 ============
+my $neg = $d.sql(q{select * from (values (1,-1.26),(2,2.55),(3,NULL)) as t(id,v)}){'v'};
+is-deeply $neg.round(1).to-list.Array, ['-1.3', '2.6', Any], 'round(1)（DuckDB 结果解码成十进制文本）';
+is-deeply $neg.abs.to-list.Array, ['1.26', '2.55', Any], 'abs 保留 NULL（结果解码成十进制文本）';
+is-deeply $s.clip(15, 25).to-list.Array, [15, 20, 25, Any, 15], 'clip 保留 NULL';
+
+my $w = $d.sql(q{select * from (values (1,10),(2,10),(3,20),(4,30)) as t(id,v)}){'v'};
+is-deeply $w.rank.to-list.Array, [1, 1, 3, 4], 'rank（并列跳号，输出按原行序）';
+is-deeply $w.rank(:method<dense>).to-list.Array, [1, 1, 2, 3], 'rank dense';
+is-deeply $w.shift.to-list.Array, [Any, 10, 10, 20], 'shift(1)';
+is-deeply $w.diff.to-list.Array, [Any, 0, 10, 10], 'diff(1)';
+is $w.cum-sum.elems, 4, 'cum-sum 行数';
+is $w.cum-sum.Array[*-1].Int, 70, 'cum-sum 末值';
+is $w.rolling-sum(2).Array[*-1].Int, 50, 'rolling-sum(2) 末值';
+
+# ============ 字符串列也走同一套代理 ============
+my $g = $d.sql(q{select * from (values (1,'b'),(2,'a'),(3,'b')) as t(id,g)}){'g'};
+is-deeply $g.unique.to-list.Array, ['b', 'a'], '字符串列 unique';
+is-deeply $g.sort.to-list.Array, ['a', 'b', 'b'], '字符串列 sort';
+
+# ============ 错误路径 ============
+my $bare = Duckula::Series.new(name => 'x', view => []);
+throws-like { $bare.sort }, Duckula::X::Series, '无来源 Frame 的 Series 变换报错';
+throws-like { $s.cast('INT; DROP TABLE t') }, Exception, 'cast 类型名注入被拒';
+
+done-testing;

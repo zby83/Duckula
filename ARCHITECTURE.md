@@ -320,6 +320,36 @@ $s.head(3); $s.to-list;
 
 Series 是 `ColumnView` 的薄包装，聚合方法直接代理，零计算开销。✅ v0.4.0 已实现。
 
+#### 协议与单列变换（v0.19.0）
+
+v0.4.0 的 Series 只有 9 个读值方法，`for $s` 只迭代一次、`$s[0]` 返回 Series 本身、
+`$s + 1` 直接报错 —— 按「兼容 pandas / Polars」的目标看远不完整。v0.19.0 分两层补齐：
+
+| 层 | 方法 | 实现 |
+|---|---|---|
+| 读值/聚合 | `at` `to-list` `elems` `count` `sum` `min` `max` `mean` | 代理 ColumnView，零计算 |
+| Raku 协议 | `iterator` `.list` `AT-POS` `.Array` `.List` `Bool` | 逐值访问与互转 |
+| 切片 | `head` `tail` `reverse` | 重跑 SQL，拿回 raw view |
+| 单列变换 | `unique` `value-counts` `sort` `drop-nulls` `fill-nulls` `cast`/`astype` `round` `abs` `clip` | 代理回来源 Frame |
+| 窗口 | `rank` `shift` `diff` `cum-sum/max/min/count` `rolling-sum/mean` | 代理回 Expr + `with-column` |
+
+**为什么变换不自己在 Raku 里算**：那会重新实现 NULL 传播、类型提升、DECIMAL
+精度，还绕开 SQL-first。代理回 Frame 后 API 像 pandas，执行仍在 DuckDB。
+`head` 早就踩过反面：`ColumnView.slice` 出来的 view `.raw` 是 False，聚合直接
+返回 Any；所以每个变换都走 `$frame.<算子>.column($!name)` 重跑 SQL 换回 raw 列。
+
+**Raku 协议的两个坑**：
+1. `for $s -> $v` 只迭代一次 —— scalar 变量天然 itemize，`for $list` 对普通
+   List 也一样。要逐值得写 `for $s.list` 或 `for |$s`；因此补了小写 `.list`。
+2. 字面 `$s[-1]` 被编译期拒绝（Raku 要求写 `$s[*-1]`），所以 AT-POS 除了
+   `Int:D` 还要接 `WhateverCode:D`，把「最后下标」交给它自己算。
+
+`value-counts` 返回 **Frame 而不是 Series**（两列：原列 + count）—— 这也正是
+Polars `Series.value_counts()` 的形态；pandas 返回带 index 的 Series，Duckula
+没有 index 概念，塞进单列 Series 只会把值丢掉。
+`clip` 必须显式保护 NULL：DuckDB 的 `greatest/least` 会**忽略** NULL 参数，
+`least(NULL, 5)` 给 5，一个空值被静默变成上界。
+
 **解决了字符串聚合的旧问题。** v0.3.0 里 `sum(amount)` 经 `Result.arrays` 出来是
 字符串（HUGEINT 被解码成十进制文本），现在 `Series.sum` 直接走 `ColumnView.sum`
 走向量内存，BIGINT 列返回真正的 `Int`（实测 `is $s.sum, 600` 且 `.WHAT === Int`）。
@@ -1523,12 +1553,12 @@ duckdb_extract_statements          拆成 N 条
 | 11 | 清洗与重塑：拼接 / 去重 / 频次 / 改名 / 删列 / 空值 / 类型转换 / 长宽互转 / 展开 / 采样 / 概览 | ✅ v0.16.0 第一批（§8.16）：`concat` `unique` `value-counts` `rename` `drop` `drop-nulls` `fill-nulls` `cast`；✅ v0.17.0 第二批（§8.17）：`pivot` `unpivot` `explode` `sample` `describe` |
 
 | 12 | `read-arrow` 解码缓存 | ✅ v0.18.0 完成（§8.18）：进程级缓存纯解码产物，按「路径 + size + mtime」失效，跨 session 共享；FIFO 上限 8 个文件 |
+| 13 | Series API 补齐 | ✅ v0.19.0 完成（§8.5）：Raku 协议 + 单列变换 + 窗口代理，全部走 Frame/Expr，不写列计算代码 |
 
-> v0.18.0 完成了阶段 0–12 的全部内容。阶段 11 的日常动词齐了，阶段 12
-> 把 Arrow 反复导入的解码开销也缓存掉了。
-> 剩下的按「收益递减」排列：`ArrowArrayStream`（只为同进程零拷贝消费者存在，
-> 字节流已覆盖它唯一的实际用途）、`FixedSizeList` / `Union` / `RunEndEncoded`
-> 的读入。
+> v0.19.0 完成阶段 13：Series 从「只读一列」补成完整的单列入口。
+> 剩下的是 Series 的运算与统计（v0.20.0），以及三个收益递减项：
+> `ArrowArrayStream`（只为同进程零拷贝消费者存在，字节流已覆盖它唯一的实际用途）、
+> `FixedSizeList` / `Union` / `RunEndEncoded` 的读入。
 
 每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
 

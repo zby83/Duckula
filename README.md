@@ -159,6 +159,20 @@ my $pvt  = $long.pivot(:on<variable>, :index<id>, :values<value>);
 say $pvt.gist;                                 # 分组值成为列名；:agg<count|max|...>
 say $pvt.sample(:n(2), :seed(42)).gist;        # 可复现抽样；:frac(0.5) 按比例
 say $df.describe.gist;                         # 每列一行：类型/分位数/空值率等 12 列
+
+# 18. Series：单列入口（v0.19.0）
+my $s = $df{'amount'};
+say $s.sum;                                    # 读值/聚合直接走 ColumnView
+say $s.head(2).sum;                            # 切片后仍可聚合
+my @values = $s.list;                          # for $s.list / for |$s 逐值迭代
+say $s[0]; say $s[*-1];                        # 下标（*-1 从末尾数）
+say $s.unique.to-list;                         # 单列变换：代理回 Frame
+say $s.sort(:desc).to-list;
+say $s.fill-nulls(:strategy<ffill>).to-list;
+say $s.cast('VARCHAR').to-list;
+say $s.round(2).to-list; say $s.abs.to-list;   # 数值函数走 Expr
+say $s.value-counts.gist;                      # 注意返回 Frame（两列）
+say $s.rank.to-list; say $s.cum-sum.to-list;   # 窗口函数
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -225,6 +239,13 @@ $s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
 
 ## 状态
 
+- **v0.19.0**：Series API 补齐。读值/聚合仍直连 ColumnView，变换/运算全部
+  代理回来源 Frame 与 Expr —— 不写列计算代码，NULL 传播与类型提升交给 DuckDB。
+  新增 Raku 协议（`iterator` / `.list` / `AT-POS` / `.Array` / `Bool`）、切片
+  （`head` / `tail` / `reverse`）、单列变换（`unique` / `value-counts` / `sort` /
+  `drop-nulls` / `fill-nulls` / `cast`/`astype` / `round` / `abs` / `clip`）与
+  窗口代理（`rank` / `shift` / `diff` / `cum-*` / `rolling-*`）。
+  `for $s` 只迭代一次是 Raku scalar itemize 的固有行为，逐值要写 `for $s.list`。
 - **v0.18.0**：`read-arrow` 解码缓存。重复的 `read-arrow` 不再重解 FlatBuffers：
   进程级缓存纯解码产物（`names` / `types` / `cols`），按「绝对路径 + 字节数 +
   mtime」判失效，跨 session 共享（解码结果与连接无关）。刻意**不**缓存字节窗口
