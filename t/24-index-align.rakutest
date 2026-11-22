@@ -1,0 +1,96 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::X::Frame;
+use Duckula::X::Series;
+
+my $d = duckula;
+
+# 左表：id 1,2,3；右表：id 2,1,4，故意换序且各有独有 key。
+my $a = $d.sql(q{select * from (values (1,10),(2,20),(3,30)) as t(id,v)}).set-index('id');
+my $b = $d.sql(q{select * from (values (2,5),(1,7),(4,9)) as t(id,v)}).set-index('id');
+
+sub rows($x)  { $x.rows.Array }
+sub lrows($x) { $x.collect.rows.Array }
+
+# ============ set-index 与传播 ============
+is-deeply $a.index-cols.Array, ['id'], 'set-index 记录 key 列';
+is-deeply $d.sql(q{select 1 as id}).index-cols.Array, [], '默认没有 key';
+is-deeply $a.filter(col('id') > 1).index-cols.Array, ['id'], 'filter 后 key 保留';
+is-deeply $a.select('id', 'v').index-cols.Array, ['id'], 'select 保留 key 时保留声明';
+is-deeply $a.sort-values('id', desc => True).index-cols.Array, ['id'], 'sort 后 key 保留';
+is-deeply $a.head(2).index-cols.Array, ['id'], 'head 后 key 保留';
+is-deeply $a.with-column((col('v') * 2).alias('w')).index-cols.Array, ['id'],
+    'with-column 后 key 保留';
+is-deeply $a.rename('id' => 'key').index-cols.Array, ['key'],
+    'rename 后 key 声明跟着改名字';
+is-deeply $a.drop('id').index-cols.Array, [], 'drop 掉 key 列后元数据自动清空';
+throws-like { $a.set-index('id', 'id') }, Duckula::X::Frame, '重复 key 列被拒';
+throws-like { $a.set-index('nope') }, Duckula::X::Frame, '不存在的 key 列被拒';
+
+# ============ reset-index ============
+is-deeply $a.reset-index.index-cols.Array, [], 'reset-index 清掉元数据';
+is-deeply $a.reset-index.names.Array, <id v>.Array, 'reset-index 默认不删列';
+is-deeply $a.reset-index(:drop).names.Array, <v>.Array, 'reset-index(:drop) 删掉 key 列';
+
+# ============ reindex ============
+is-deeply rows($a.reindex(3, 1)), [[3,30], [1,10]], 'reindex 按给定顺序输出';
+is-deeply rows($a.reindex(3, 1)).elems, 2, 'reindex 行数正确';
+is-deeply rows($a.reindex(9, 1))[0], [Any, Any], '缺失 key 留一行 NULL';
+is $a.reindex.elems, 0, '空 reindex 返回空 Frame';
+throws-like { $d.sql(q{select 1 as id}).reindex(1) }, Duckula::X::Frame,
+    '没有 key 时 reindex 报错';
+
+my $m = $d.sql(q{select * from (values (1,'x',10),(2,'y',20),(3,'x',30)) as t(id,g,v)})
+           .set-index(<id g>);
+is-deeply rows($m.reindex((3,'x'), (1,'x'))), [[3,'x',30], [1,'x',10]],
+    '多列 key 的 reindex';
+
+# ============ 按 key 对齐 ============
+my $sum = $a{'v'}.add($b{'v'});
+is-deeply $sum.frame.sort-values('id').rows.Array,
+    [[1,17], [2,25], [3,Any], [4,Any]],
+    '跨 Frame 按 key 对齐：乱序输入也对上，独有 key 为 NULL';
+is-deeply $sum.frame.index-cols.Array, ['id'], '对齐结果继承 key 声明';
+is-deeply $a{'v'}.subtract($b{'v'}).frame.sort-values('id').rows.map(*[1]).Array,
+    [3, 15, Any, Any], 'subtract 同样对齐';
+is-deeply $a{'v'}.eq($b{'v'}).frame.sort-values('id').rows.map(*[1]).Array,
+    [False, False, Any, Any], '比较运算也按 key 对齐';
+
+my $ma = $d.sql(q{select * from (values (1,'x',10),(1,'y',20),(2,'x',30)) as t(id,g,v)})
+            .set-index(<id g>);
+my $mb = $d.sql(q{select * from (values (1,'y',5),(2,'x',7)) as t(id,g,v)})
+            .set-index(<id g>);
+is-deeply $ma{'v'}.add($mb{'v'}).frame.sort-values('g').sort-values('id').rows.Array,
+    [[1,'x',Any], [1,'y',25], [2,'x',37]],
+    '多列 key 对齐';
+
+# 同来源仍走原路径，结果没有额外 key 列变化
+is-deeply $a{'v'}.add(1).to-list.Array, [11,21,31], '同 Frame 的标量运算不变';
+is-deeply $a{'v'}.add($a{'v'}).to-list.Array, [20,40,60], '同 Frame 的两列运算不变';
+is-deeply $a{'v'}.add(1).add($b{'v'}).frame.sort-values('id').rows.map(*[1]).Array,
+    [18, 26, Any, Any], '先变换再跨 Frame 对齐，元数据仍在';
+
+# ============ 拒绝路径 ============
+my $nokey = $d.sql(q{select * from (values (1,10),(2,20)) as t(id,v)});
+throws-like { $nokey{'v'}.add($b{'v'}) }, Duckula::X::Series,
+    '无 key 的跨 Frame 运算仍被拒绝';
+my $d2 = Duckula::Session.new;
+my $b2 = $d2.sql(q{select * from (values (2,5)) as t(id,v)}).set-index('id');
+throws-like { $a{'v'}.add($b2{'v'}) }, Duckula::X::Series,
+    '跨 session 的 key 对齐被拒绝（不能拼出跨连接的 SQL）';
+my $mismatch = $d.sql(q{select * from (values (1,10),(2,20)) as t(g,v)}).set-index('g');
+throws-like { $a{'v'}.add($mismatch{'v'}) }, Duckula::X::Series,
+    'key 名不同时拒绝';
+
+# ============ 惰性路径一致性 ============
+is-deeply $a.lazy.set-index('id').collect.index-cols.Array, ['id'],
+    'LazyFrame.set-index 在 collect 后保留元数据';
+is-deeply lrows($a.lazy.set-index('id').reindex(3, 1)),
+    rows($a.reindex(3, 1)), 'lazy/eager reindex 一致';
+is-deeply $b.lazy.set-index('id').index-cols.Array, ['id'],
+    'LazyFrame 上直接看到 key 声明';
+is-deeply $a.lazy.set-index('id').reset-index.index-cols.Array, [],
+    'LazyFrame.reset-index 清元数据';
+
+done-testing;

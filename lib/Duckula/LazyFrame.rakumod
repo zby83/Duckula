@@ -31,14 +31,21 @@ class Duckula::LazyFrame {
     has $.session is required;
     has Duckula::Plan $.plan is required;
 
+    #| 声明式 key 列（v0.22.0）。只在元数据里，不改变 Plan 树。
+    has List $.index-cols = ();
+
     has @!names-cache;
     has Bool $!names-known = False;
 
     #| 已经收集好的 `Frame`（`collect` 的产物），只用来避免重复执行。
     method lazy(--> Duckula::LazyFrame) { self }
 
-    method !derive(Duckula::Plan:D $p --> Duckula::LazyFrame) {
-        Duckula::LazyFrame.new(session => $!session, plan => $p);
+    method !derive(Duckula::Plan:D $p, List :$index-cols --> Duckula::LazyFrame) {
+        Duckula::LazyFrame.new(
+            session    => $!session,
+            plan       => $p,
+            index-cols => $index-cols.defined ?? $index-cols !! $!index-cols,
+        );
     }
 
     #| 渲染成 (SQL, 参数)。
@@ -66,9 +73,11 @@ class Duckula::LazyFrame {
     #| 真的执行。等价于 `duckula.sql(计划渲染出的 SQL)`，但参数走绑定。
     method collect() {
         my ($sql, $params) = self!compiled;
-        $params.elems
+        my $f = $params.elems
             ?? $!session.sql($sql, |$params)
             !! $!session.sql($sql);
+        $f = $f.set-index($!index-cols.List) if $!index-cols.elems;
+        $f;
     }
 
     #| `collect` 之后导出 Arrow（schema + 逐块 array）。
@@ -215,6 +224,41 @@ class Duckula::LazyFrame {
             reason => "loc: no column named '$col'; available: {self.names.join(', ')}"
         ) unless $col ∈ self.names.Set;
         self.filter(col($col) == $value);
+    }
+
+    # ---------------------------------------------------------------- 声明式 key 索引
+    # 与 eager 同语义：key 清单是元数据，不进 Plan 树；collect 时贴回 Frame。
+
+    method set-index(*@cols --> Duckula::LazyFrame) {
+        my @flat = flatten-args(@cols);
+        check-index-cols(@flat, self.names, 'set-index');
+        self!derive($!plan, index-cols => @flat.List);
+    }
+
+    method reset-index(Bool :$drop = False --> Duckula::LazyFrame) {
+        my @keys = self.index-cols.List;
+        return self unless @keys.elems;
+        my $f = self!derive($!plan, index-cols => ());
+        $drop ?? $f.drop(@keys) !! $f;
+    }
+
+    multi method reindex(--> Duckula::LazyFrame) { self.head(0) }
+
+    multi method reindex(+@rows --> Duckula::LazyFrame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(
+            reason => 'reindex needs a key; call set-index first'
+        ) unless @keys.elems;
+
+        my @raw = @rows.elems == 1 && @rows[0] ~~ Positional
+            ?? @rows[0].List !! @rows.List;
+        my @norm = @raw.map({ ($_ ~~ Positional ?? $_.List !! ($_,).List).item }).List;
+        return self.head(0) unless @norm.elems;
+
+        my ($sql, $params) = self!compiled;
+        self!derive(plan-source(
+            reindex-sql($sql, @keys, @norm), |$params,
+        ));
     }
 
     #| 投影。列名过白名单。
@@ -488,18 +532,35 @@ class Duckula::LazyFrame {
     #| 改列名（语义见 `Frame.rename`）。进计划树，所以后面接 filter 能合并。
     multi method rename(*@maps, Bool :$strict = True --> Duckula::LazyFrame) {
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
-        self!derive(plan-project(
+        my $f = self!derive(plan-project(
             $!plan,
             items => rename-items(self.names, $map, :$strict),
         ));
+        if $!index-cols.elems {
+            my %ren;
+            for as-pairs($map, 'rename') -> $p {
+                %ren{$p.key.Str} = $p.value.Str;
+            }
+            my @keys = $!index-cols.List.map({
+                %ren{$_}:exists ?? %ren{$_} !! $_
+            }).List;
+            $f = $f.set-index(@keys);
+        }
+        $f;
     }
 
     #| 删列（语义见 `Frame.drop`）。
     multi method drop(*@cols --> Duckula::LazyFrame) {
-        self!derive(plan-project(
+        my @dropped = flatten-args(@cols);
+        my $f = self!derive(plan-project(
             $!plan,
-            items => drop-items(self.names, flatten-args(@cols)),
+            items => drop-items(self.names, @dropped),
         ));
+        if $!index-cols.elems {
+            my @keys = $!index-cols.List.grep({ $_ ∉ @dropped.Set }).List;
+            $f = @keys.elems ?? $f.set-index(@keys) !! $f.reset-index;
+        }
+        $f;
     }
 
     #| 删掉含空值的行（语义见 `Frame.drop-nulls`）。这就是一个过滤，能合并。

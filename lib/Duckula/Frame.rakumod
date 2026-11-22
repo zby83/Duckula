@@ -36,6 +36,11 @@ class Duckula::Frame {
     has $.session is required;
     has Str $.relation-sql is required;
 
+    #| 用户显式声明的 key 列（pandas 的 set_index）。这是**元数据**，
+    #| 不是隐藏的行号：key 列本身还在 SQL 里，派生时原样带过去。
+    #| 空 List 表示没有 key，跨 Frame 的逐行运算仍被拒绝。
+    has List $.index-cols = ();
+
     has $!result;
     has Bool $!materialized = False;
     has Bool $!names-known = False;
@@ -43,9 +48,10 @@ class Duckula::Frame {
     has @!rows;
 
     #| 内部构造：允许把已执行好的 Result 一并交进来，避免二次执行。
-    submethod BUILD(:$!session, Str :$relation-sql!, :$result) {
+    submethod BUILD(:$!session, Str :$relation-sql!, :$result, :$index-cols) {
         $!relation-sql = $relation-sql.trim.subst(/ ';' $ /, '').trim;
         $!result = $result;
+        $!index-cols = $index-cols.defined ?? $index-cols.List !! ();
     }
 
     method !materialize(--> Nil) {
@@ -153,10 +159,7 @@ class Duckula::Frame {
     method head(Int $n = 5 --> Duckula::Frame) {
         die Duckula::X::Frame.new(reason => "head() needs a non-negative count, got $n")
             if $n < 0;
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_head LIMIT $n",
-        );
+        self.derived("SELECT * FROM ({$!relation-sql}) AS __duckula_head LIMIT $n");
     }
 
     #| Polars 的名字，等价于 `head($n)`。
@@ -182,15 +185,11 @@ class Duckula::Frame {
         $rn ~= '_' while $rn ∈ $known;
         my Str $cnt = $rn ~ '_n';
 
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql =>
-                'SELECT * EXCLUDE (' ~ quote-ident($rn) ~ ', ' ~ quote-ident($cnt) ~ ') '
+        self.derived('SELECT * EXCLUDE (' ~ quote-ident($rn) ~ ', ' ~ quote-ident($cnt) ~ ') '
               ~ 'FROM (SELECT *, row_number() OVER () AS ' ~ quote-ident($rn)
               ~ ', count(*) OVER () AS ' ~ quote-ident($cnt)
               ~ " FROM ({$!relation-sql}) AS __duckula_tail_w) AS __duckula_tail "
-              ~ 'WHERE ' ~ quote-ident($rn) ~ ' > ' ~ quote-ident($cnt) ~ ' - ' ~ $n,
-        );
+              ~ 'WHERE ' ~ quote-ident($rn) ~ ' > ' ~ quote-ident($cnt) ~ ' - ' ~ $n);
     }
 
     #| 切片，对应 Polars 的 `slice(offset, length)`：
@@ -208,11 +207,8 @@ class Duckula::Frame {
 
         my Str $lim = $length.defined ?? ' LIMIT ' ~ $length !! '';
 
-        return Duckula::Frame.new(
-            :$!session,
-            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_slice"
-                          ~ $lim ~ ' OFFSET ' ~ $offset,
-        ) if $offset >= 0;
+        return self.derived("SELECT * FROM ({$!relation-sql}) AS __duckula_slice"
+                          ~ $lim ~ ' OFFSET ' ~ $offset) if $offset >= 0;
 
         # 负 offset：先数总行数，再跳过 (总数 + offset) 行。
         # greatest(..., 0) 保证 offset 比总行数还长时跳过全部，不报负 OFFSET。
@@ -221,15 +217,15 @@ class Duckula::Frame {
             :$!session,
             relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_slice"
                           ~ $lim
-                          ~ " OFFSET (SELECT $skip FROM ({$!relation-sql}) AS __duckula_count)",
-        );
+                          ~ " OFFSET (SELECT $skip FROM ({$!relation-sql}) AS __duckula_count)");
     }
 
     #| 转成惰性计划（Polars 的 `lazy()`），之后的算子攒计划树、`collect` 才渲染。
     method lazy(--> Duckula::LazyFrame) {
         Duckula::LazyFrame.new(
-            session => $!session,
-            plan    => plan-source($!relation-sql),
+            session    => $!session,
+            plan       => plan-source($!relation-sql),
+            index-cols => $!index-cols,
         );
     }
 
@@ -332,7 +328,11 @@ class Duckula::Frame {
     #| `use Duckula::GroupBy` 形成预编译循环）。有了这个方法，它们只要
     #| `$frame.derived($sql)`，一个类型名都不用写。
     method derived(Str:D $sql --> Duckula::Frame) {
-        Duckula::Frame.new(session => $!session, relation-sql => $sql);
+        Duckula::Frame.new(
+            session    => $!session,
+            relation-sql => $sql,
+            index-cols => $!index-cols,
+        );
     }
 
     #| 取一列，返回 Series（ColumnView 的薄包装，零拷贝）。
@@ -394,6 +394,56 @@ class Duckula::Frame {
         self.filter(col($col) == $value);
     }
 
+    # ---------------------------------------------------------------- 声明式 key 索引
+    #
+    # v0.21.0 的行号列是「按位置取」；这里的 key 是「按身份对齐」。
+    # key 列的清单随 Frame 派生传播（derived 统一出口），但列本身一直是普通列。
+
+    #| 把若干列声明为逻辑 key（pandas 的 `set_index`）。
+    #| 与 pandas 不同：key 列**不从数据里消失**，所以不需要 reset_index 才能取回。
+    method set-index(*@cols --> Duckula::Frame) {
+        my @flat = flatten-args(@cols);
+        check-index-cols(@flat, self.names, 'set-index');
+        Duckula::Frame.new(
+            session    => $!session,
+            relation-sql => $!relation-sql,
+            index-cols => @flat.List,
+        );
+    }
+
+    #| 清掉 key 声明。`:drop` 会顺手把 key 列也删掉（key 列本来就是普通列）。
+    method reset-index(Bool :$drop = False --> Duckula::Frame) {
+        my @keys = self.index-cols.List;
+        return self unless @keys.elems;
+        my $f = Duckula::Frame.new(
+            session    => $!session,
+            relation-sql => $!relation-sql,
+        );
+        $drop ?? $f.drop(@keys) !! $f;
+    }
+
+    #| 按 key 值重排/过滤，对应 pandas 的 `reindex`。
+    #|
+    #|   $df.set-index('id').reindex(3, 1, 2);      # 单列 key，直接传标量
+    #|   $df.set-index(<id g>).reindex((1,'a'), (2,'b'));  # 多列 key
+    #|
+    #| 给定顺序原样输出；没有对应行的 key 留一行全 NULL（LEFT JOIN）。
+    multi method reindex(--> Duckula::Frame) { self.head(0) }
+
+    multi method reindex(+@rows --> Duckula::Frame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(
+            reason => 'reindex needs a key; call set-index first'
+        ) unless @keys.elems;
+
+        my @raw = @rows.elems == 1 && @rows[0] ~~ Positional
+            ?? @rows[0].List !! @rows.List;
+        my @norm = @raw.map({ ($_ ~~ Positional ?? $_.List !! ($_,).List).item }).List;
+        return self.head(0) unless @norm.elems;
+
+        self.derived(reindex-sql($!relation-sql, @keys, @norm));
+    }
+
     #| 选若干列，返回新的 Frame（SQL 层面只投影这些列）。
     #|
     #| 列名一律过 quote-ident + 白名单（§9.5.3）：
@@ -417,11 +467,8 @@ class Duckula::Frame {
             @picked.push: quote-ident($n);
         }
 
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => "SELECT {@picked.join(', ')} "
-                          ~ "FROM ({$!relation-sql}) AS __duckula_select",
-        );
+        self.derived("SELECT {@picked.join(', ')} "
+                          ~ "FROM ({$!relation-sql}) AS __duckula_select");
     }
 
     #| 表达式引用的列必须在 names 里，否则拼错的列名会被 DuckDB 静默当成
@@ -443,11 +490,8 @@ class Duckula::Frame {
     #|   $df.filter((col('city').starts-with('北')) & (col('amount') > 100));
     multi method filter(Duckula::Expr:D $pred --> Duckula::Frame) {
         self!check-columns($pred.columns, 'filter');
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_filter "
-                          ~ "WHERE {$pred.render}",
-        );
+        self.derived("SELECT * FROM ({$!relation-sql}) AS __duckula_filter "
+                          ~ "WHERE {$pred.render}");
     }
 
     #| 过滤行。SQL 片段版本，值必须走 `?` 绑定：
@@ -459,11 +503,8 @@ class Duckula::Frame {
     multi method filter(Str:D $pred, *@args --> Duckula::Frame) {
         check-fragment($pred, :params(@args.elems));
         my Str $p = @args.elems ?? render-bindings($pred, @args) !! $pred;
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_filter "
-                          ~ "WHERE $p",
-        );
+        self.derived("SELECT * FROM ({$!relation-sql}) AS __duckula_filter "
+                          ~ "WHERE $p");
     }
 
     #| 新增（或覆盖）一列：
@@ -536,7 +577,7 @@ class Duckula::Frame {
                  ~ ') AS __duckula_win_out ORDER BY ' ~ quote-ident($rn);
         }
 
-        Duckula::Frame.new(:$!session, relation-sql => $sql);
+        self.derived($sql);
     }
 
     #| 一次加多列，等价于连续调用 `with-column`（Polars 的 `with_columns`）。
@@ -623,11 +664,8 @@ class Duckula::Frame {
             reason => "no column named '$column'; available: {self.names.join(', ')}"
         ) unless $known{$column};
 
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_sort "
-                          ~ "ORDER BY {quote-ident($column)}" ~ ($desc ?? ' DESC' !! ''),
-        );
+        self.derived("SELECT * FROM ({$!relation-sql}) AS __duckula_sort "
+                          ~ "ORDER BY {quote-ident($column)}" ~ ($desc ?? ' DESC' !! ''));
     }
 
     # ---------------------------------------------------------------- 清洗与重塑
@@ -668,10 +706,7 @@ class Duckula::Frame {
             check-same-columns(@sets, 'concat(:strict)');
         }
 
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => concat-sql(@frames.map(*.relation-sql).List),
-        );
+        self.derived(concat-sql(@frames.map(*.relation-sql).List));
     }
 
     #| 去重（pandas 的 `drop_duplicates` / Polars 的 `unique`）。
@@ -689,10 +724,7 @@ class Duckula::Frame {
         my @cols = cols-or-all(flatten-args(@subset), @names);
         need-cols(@cols, @names, 'unique');
 
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => unique-sql($!relation-sql, @cols, $keep, @names),
-        );
+        self.derived(unique-sql($!relation-sql, @cols, $keep, @names));
     }
 
     #| 单列频次表（pandas 的 `value_counts`）。
@@ -712,13 +744,10 @@ class Duckula::Frame {
         Bool :$keep-nulls = False,
         --> Duckula::Frame
     ) {
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => value-counts-sql(
+        self.derived(value-counts-sql(
                 $!relation-sql, $column, self.names,
                 :$sort, :$normalize, :$keep-nulls,
-            ),
-        );
+            ));
     }
 
     #| 改列名（pandas 的 `rename` / Polars 的 `rename`）。
@@ -733,11 +762,20 @@ class Duckula::Frame {
     multi method rename(*@maps, Bool :$strict = True --> Duckula::Frame) {
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
         my @items = rename-items(self.names, $map, :$strict);
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => 'SELECT ' ~ @items.join(', ')
-                          ~ " FROM ({$!relation-sql}) AS __duckula_rename",
-        );
+        my $f = self.derived('SELECT ' ~ @items.join(', ')
+                          ~ " FROM ({$!relation-sql}) AS __duckula_rename");
+        # key 元数据跟着改名走，不能指向已经不存在的列。
+        if $!index-cols.elems {
+            my %ren;
+            for as-pairs($map, 'rename') -> $p {
+                %ren{$p.key.Str} = $p.value.Str;
+            }
+            my @keys = $!index-cols.List.map({
+                %ren{$_}:exists ?? %ren{$_} !! $_
+            }).List;
+            $f = $f.set-index(@keys);
+        }
+        $f;
     }
 
     #| 删列（pandas 的 `drop(columns=…)` / Polars 的 `drop`）。
@@ -747,12 +785,16 @@ class Duckula::Frame {
     #|
     #| 想把列删光会报错 —— 零列的 Frame 之后什么都做不了，这通常是笔误。
     multi method drop(*@cols --> Duckula::Frame) {
-        my @items = drop-items(self.names, flatten-args(@cols));
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => 'SELECT ' ~ @items.join(', ')
-                          ~ " FROM ({$!relation-sql}) AS __duckula_drop",
-        );
+        my @dropped = flatten-args(@cols);
+        my @items = drop-items(self.names, @dropped);
+        my $f = self.derived('SELECT ' ~ @items.join(', ')
+                          ~ " FROM ({$!relation-sql}) AS __duckula_drop");
+        # 被删掉的 key 列要一起从元数据里摘掉。
+        if $!index-cols.elems {
+            my @keys = $!index-cols.List.grep({ $_ ∉ @dropped.Set }).List;
+            $f = @keys.elems ?? $f.set-index(@keys) !! $f.reset-index;
+        }
+        $f;
     }
 
     #| 删掉含空值的行（pandas 的 `dropna` / Polars 的 `drop_nulls`）。
@@ -765,11 +807,8 @@ class Duckula::Frame {
         my @cols = cols-or-all(flatten-args(@subset), @names);
         need-cols(@cols, @names, 'drop-nulls');
 
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => "SELECT * FROM ({$!relation-sql}) AS __duckula_nn "
-                          ~ 'WHERE ' ~ null-predicate(@cols, $how),
-        );
+        self.derived("SELECT * FROM ({$!relation-sql}) AS __duckula_nn "
+                          ~ 'WHERE ' ~ null-predicate(@cols, $how));
     }
 
     #| 填空值（pandas 的 `fillna` / Polars 的 `fill_null` / `fill_nan`）。
@@ -820,7 +859,7 @@ class Duckula::Frame {
                  ~ ') AS __duckula_fill_out ORDER BY ' ~ quote-ident($seq);
         }
 
-        Duckula::Frame.new(:$!session, relation-sql => $sql);
+        self.derived($sql);
     }
 
     #| 改列类型（pandas 的 `astype` / Polars 的 `cast`）。
@@ -853,11 +892,8 @@ class Duckula::Frame {
                 !! quote-ident($c) ~ ' AS ' ~ quote-ident($c);
         });
 
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => 'SELECT ' ~ @items.join(', ')
-                          ~ " FROM ({$!relation-sql}) AS __duckula_cast",
-        );
+        self.derived('SELECT ' ~ @items.join(', ')
+                          ~ " FROM ({$!relation-sql}) AS __duckula_cast");
     }
 
     #| 展开列表列（pandas / Polars 的 `explode`）。
@@ -872,10 +908,7 @@ class Duckula::Frame {
         my @names = self.names;
         my @items = explode-items(@names, flatten-args(@cols), :$keep-empty);
 
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => project-sql($!relation-sql, @items, '__duckula_ex'),
-        );
+        self.derived(project-sql($!relation-sql, @items, '__duckula_ex'));
     }
 
     #| 宽表转长表（pandas 的 `melt` / Polars 的 `unpivot`）。
@@ -897,10 +930,7 @@ class Duckula::Frame {
         my Str $var = private-name(@names, $variable-name);
         my Str $val = private-name(@names, $value-name);
 
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => unpivot-sql($!relation-sql, @uncols, @idx, $var, $val),
-        );
+        self.derived(unpivot-sql($!relation-sql, @uncols, @idx, $var, $val));
     }
 
     #| 长表转宽表（pandas 的 `pivot_table` / Polars 的 `pivot`）。
@@ -940,11 +970,8 @@ class Duckula::Frame {
         my @keys = pivot-keys($!session.conn, $!relation-sql, $on,
                               (), :$keep-nulls);
 
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => pivot-sql($!relation-sql, $on, @idx, @vals,
-                                      @keys, $a, :$keep-nulls),
-        );
+        self.derived(pivot-sql($!relation-sql, $on, @idx, @vals,
+                                      @keys, $a, :$keep-nulls));
     }
 
     #| 采样（pandas 的 `sample` / Polars 的 `sample`）。
@@ -956,10 +983,7 @@ class Duckula::Frame {
     #| `n` 走 `RESERVOIR`、`frac` 走 `BERNOULLI`，两者只能给一个。种子走
     #| `REPEATABLE`，同一输入同一种子必得同一批行。
     method sample(Int :$n, :$frac, Int :$seed --> Duckula::Frame) {
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => sample-sql($!relation-sql, :$n, :$frac, :$seed),
-        );
+        self.derived(sample-sql($!relation-sql, :$n, :$frac, :$seed));
     }
 
     #| 每列一行的数据概览（DuckDB 的 `SUMMARIZE`）。
@@ -971,10 +995,7 @@ class Duckula::Frame {
     #| 和 pandas `describe` 的差别：这里是「每列一行」，pandas 是「每个统计量
     #| 一行」；这里还多出类型、近似唯一值数和空值率 —— 信息量更大。
     method describe(--> Duckula::Frame) {
-        Duckula::Frame.new(
-            :$!session,
-            relation-sql => describe-sql($!relation-sql),
-        );
+        self.derived(describe-sql($!relation-sql));
     }
 
     #| pandas 风格的取列，但用的是 Raku 的 `{}` 而不是 `[]`：

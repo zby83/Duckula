@@ -1,6 +1,7 @@
 use v6.d;
 use Duckula::SQL;
 use Duckula::Clean;
+use Duckula::Index;
 use Duckula::Expr;
 use Duckula::X::Series;
 
@@ -12,17 +13,35 @@ my sub series-binop(Str:D $op, $a, $b) {
     my $e;
 
     if is-series($a) && is-series($b) {
-        die Duckula::X::Series.new(
-            reason => 'cannot combine Series from different Frames; '
-                    ~ 'Duckula has no implicit row index, so positional alignment would be wrong'
-        ) unless $a.same-origin($b);
+        if $a.same-origin($b) {
+            $s = $a;
+            my Set $cols = Set.new($a.name, $b.name);
+            $e = Duckula::Expr.new(
+                sql     => '(' ~ col($a.name).render ~ ' ' ~ $op ~ ' ' ~ col($b.name).render ~ ')',
+                columns => $cols,
+            );
+        }
+        else {
+            my $fa = $a.frame;
+            my $fb = $b.frame;
+            my @ka = $fa.defined ?? $fa.index-cols.List !! ();
+            my @kb = $fb.defined ?? $fb.index-cols.List !! ();
 
-        $s = $a;
-        my Set $cols = Set.new($a.name, $b.name);
-        $e = Duckula::Expr.new(
-            sql     => '(' ~ col($a.name).render ~ ' ' ~ $op ~ ' ' ~ col($b.name).render ~ ')',
-            columns => $cols,
-        );
+            # 两边声明了同一组 key 才能按身份对齐。没有 key 时按位置对齐
+            # 会静默算错行，必须拒绝。
+            die Duckula::X::Series.new(
+                reason => 'cannot combine Series from different Frames without '
+                        ~ 'matching key columns; call set-index with the same '
+                        ~ 'keys on both Frames'
+            ) unless @ka.elems && @ka eqv @kb && $fa.session === $fb.session;
+
+            my $out = $a.name;
+            my $sql = align-binop-sql(
+                $fa.relation-sql, $fb.relation-sql,
+                @ka, $a.name, $b.name, $op, $out,
+            );
+            return $fa.derived($sql).column($out);
+        }
     }
     elsif is-series($a) {
         $s = $a;
@@ -69,6 +88,10 @@ class Duckula::Series does Iterable {
 
     submethod BUILD(Str :$!name = '', :$!view!, :$!result, :$!frame) { }
 
+    #| 来源 Frame。跨 Frame 运算要靠它的 index-cols 判断能否按 key 对齐；
+    #| 手工构造的裸 Series 没有来源，这里给回 Nil。
+    method frame() { $!frame }
+
     #| 变换类操作要求 Series 有来源 Frame。手工构造的裸 Series（没有 frame）
     #| 只能读值，不能变换 —— 报清楚，别让它静默返回旧值。
     method !source-frame() {
@@ -94,8 +117,8 @@ class Duckula::Series does Iterable {
     #| 运算符用（实现仍留在私有方法里）。
     method apply-expr(Duckula::Expr:D $e --> Duckula::Series) { self!apply-expr($e) }
 
-    #| 两个 Series 是否来自同一个 Frame（同一行序）。跨 Frame 的逐行运算
-    #| 没有对齐语义 —— Duckula 没有 index，静默按位置对齐会算错行。
+    #| 两个 Series 是否来自同一个 Frame（同一行序）。不同 Frame 时若两边声明
+    #| 相同的 key 列，就走 key 对齐；否则拒绝（没有隐式行号，按位置对齐会算错行）。
     method same-origin(Duckula::Series:D $other --> Bool) {
         my $mine = $!frame;
         my $theirs = $other!source-frame;
@@ -297,8 +320,9 @@ class Duckula::Series does Iterable {
     # 类型对象 Numeric 桩都试过，压不过。Expr 用运算符没问题是因为它没有
     # Iterable / 协议方法干扰窄化；Series 用方法就没有这层分派歧义。
     #
-    # 参数是标量（Int/Num/Rat/Str）或**同一来源 Frame** 的另一 Series：
-    # 后者要求同一行序 —— Duckula 没有 index，跨 Frame 按位置对齐会算错行。
+    # 参数是标量（Int/Num/Rat/Str）或另一 Series：
+    # 同来源直接逐行算；不同来源时两边要有相同的 set-index key，
+    # 否则拒绝 —— 没有隐式行号，按位置对齐会静默算错行。
 
     method add($other --> Duckula::Series) { series-binop('+', self, $other) }
     method subtract($other --> Duckula::Series) { series-binop('-', self, $other) }

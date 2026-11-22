@@ -25,9 +25,10 @@ use Duckula::Session;
 #|   $df{'col'}.sort / .unique / ...  单列 Series 变换（v0.19.0）
 #|   $s.add(1) / .gt(15) / .median     单列运算与统计（v0.20.0）
 #|   $df.with-row-index / .iloc(...)   显式行号列与位置取值（v0.21.0）
+#|   $df.set-index(...) / .reindex(...) 声明式 key 与按 key 对齐（v0.22.0）
 unit module Duckula;
 
-our $VERSION = '0.21.0';
+our $VERSION = '0.22.0';
 
 my Duckula::Session $default;
 

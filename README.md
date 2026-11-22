@@ -190,6 +190,14 @@ say $df.iloc(1..3).rows;                  # Range
 say $df.iloc([3,1]).rows;                 # List 保持给定顺序
 say $df.loc('city', '北京').rows;         # 按列值定位
 say $df{'amount'}.index.to-list;          # Series 的行号列
+
+# 21. 声明式 key 与对齐（v0.22.0）
+my $a = $d.sql(q{select * from (values (1,10),(2,20)) as t(id,v)}).set-index('id');
+my $b = $d.sql(q{select * from (values (2,5),(3,7)) as t(id,v)}).set-index('id');
+say $a.index-cols;                        # (id)
+say $a.reindex(2, 1).rows;                # 按给定 key 顺序重排
+say $a{'v'}.add($b{'v'}).frame.rows;      # 按 key 对齐：id=1 与 3 为 NULL
+say $a.reset-index.index-cols;            # 清空 key 声明
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -256,6 +264,11 @@ $s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
 
 ## 状态
 
+- **v0.22.0**：声明式 key 与按 key 对齐。`set-index` / `reset-index` / `reindex`
+  把真实列声明为逻辑 key（元数据随所有算子传播，`rename`/`drop` 会同步更新）；
+  两边有相同 key 的 Series 可以直接做四则/比较运算，走 FULL OUTER JOIN 按 key
+  对齐，独有 key 的结果是 NULL；没有 key 仍拒绝跨 Frame 运算。惰性路径同语义。
+  详见 ARCHITECTURE §8.20。共 973 项回归测试。
 - **v0.21.0**：显式逻辑索引。不再说「Duckula 没有 index」——准确的说是没有
   **隐藏** Index。`with-row-index` 把 0 基行号作为一列显式产出（Polars 风格），
   `iloc` 支持 Int / Range / List（负数从末尾算，List 保持给定顺序），`loc` 按列值
@@ -266,7 +279,7 @@ $s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
   （`isin`/`between`/`is-null`/`not-null`）、字符串与数学函数、描述统计
   （`median`/`std`/`var`/`quantile`/`nunique`/`product`/`mode`/`any`/`all`）。
   用方法而非运算符：Raku 核心算术 multi 的分派会抢走 `$s - 1`，详见 §8.5。
-  跨 Frame 运算直接拒绝（Duckula 没有隐式 index，无法按位置对齐）。
+  没有 key 的跨 Frame 运算拒绝；两边 `set-index` 相同 key 后按 key 对齐。
 - **v0.19.0**：Series API 补齐。读值/聚合仍直连 ColumnView，变换/运算全部
   代理回来源 Frame 与 Expr —— 不写列计算代码，NULL 传播与类型提升交给 DuckDB。
   新增 Raku 协议（`iterator` / `.list` / `AT-POS` / `.Array` / `Bool`）、切片

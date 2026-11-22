@@ -367,9 +367,9 @@ multi 分派窄化时会对 Series （类型对象与实例两路都）调用 `N
 抢先命中，结果 `$s - 1` 变成标量 `Int`。Expr 用运算符没问题，是因为它没有
 Iterable / 协议方法干扰窄化。Series 改用方法名就没有这层分派歧义。
 
-跨 Frame 的 Series 运算直接拒绝（`.same-origin` 用 `===` 比来源 Frame）：
-Duckula 没有隐式 index，「按位置对齐」会在行序不一致时静默算错；
-即使 v0.21.0 有了显式行号列，也不拿它替用户猜对齐语义。
+同来源（`.same-origin` 用 `===` 比来源 Frame）直接逐行算；不同来源时只有
+两边声明了相同的 `set-index` key 才按 key 对齐（v0.22.0，见 §8.20）。
+Duckula 没有隐式 index，所以「按位置对齐」会静默算错行 —— 没有 key 就拒绝。
 
 统计走 Frame 上的单行聚合 SQL，结果经 `Frame.rows` 还原 HUGEINT→Int /
 DECIMAL→Rat，不会漏出十进制字符串。`std` / `var` 默认 `ddof=1`（样本），
@@ -1344,6 +1344,36 @@ v0.21.0 走 Polars `with_row_index` 的路：**把行号作为一列显式产出
 只是给当下这次取值编号。跨 Frame 的 Series 运算依旧拒绝按位置对齐。
 
 回归 `t/23-index.rakutest`（34 项）；双端各 938 项全绿。
+
+### 8.20 声明式 key 与按 key 对齐（v0.22.0）
+
+行号列解决「按位置取」，这一层解决「按身份对齐」。pandas `set_index` 的
+key 是**用户声明的真实列**，不是隐藏序号 —— 所以 sort / filter 之后它还在，
+不需要每次派生都重新算。
+
+| API | 语义 |
+|---|---|
+| `set-index(*@cols)` | 记录 key 列清单；列本身留在数据里（不像 pandas 会移走） |
+| `index-cols` | 查看当前 key 声明 |
+| `reset-index(:$drop)` | 清掉声明；`:drop` 顺手删列 |
+| `reindex(*@rows)` | 按 key 值列表过滤+重排，缺失 key 留一行 NULL（LEFT JOIN） |
+| Series 二元运算 | 同 Frame 直接算；不同 Frame 有相同 key 时 FULL OUTER JOIN 对齐 |
+
+**元数据传播**是这一版最容易出错的地方。Frame 内部原来有 21 处直接
+`Duckula::Frame.new(...)`，现在统一收口到 `derived()` —— 所有算子经它派生，
+key 清单自然跟着走。LazyFrame 同样收口到 `!derive()`，`collect()` 再把声明
+贴回 Frame。`rename` 会把 key 改成新列名，`drop` 会摘掉被删的 key；否则
+元数据就会指向一个已经不存在的列。
+
+**对齐 SQL** 用 `FULL OUTER JOIN`：只在一边出现的 key 也保留，对侧列是 NULL，
+所以 `s1.add(s2)` 在缺行处自然是 NULL，和 pandas 的 index 对齐一致。
+key 重复时两边做笛卡尔积，也和 pandas 一致。没有 key、key 名不同、跨 session
+三种情况都在 `series-binop` 里明确拒绝，绝不退化成按位置对齐。
+
+`reindex` 用一张带 `__duckula_ord` 的 `VALUES` 键表保序，再 LEFT JOIN 原关系；
+多列 key 也一样写，不用为每列拼一段 `ORDER BY CASE`。
+
+回归 `t/24-index-align.rakutest`（35 项）；双端各 973 项全绿。
 
 ---
 

@@ -116,3 +116,76 @@ our sub iloc-sql(Str:D $sql, Str:D $name, $rows --> Str) is export {
       ~ ' FROM (' ~ $sql ~ ') AS __duckula_iloc_base'
       ~ ') AS __duckula_iloc WHERE ' ~ $pred ~ $order;
 }
+
+# ============================================================
+# 声明式 key 索引（v0.22.0）
+# ============================================================
+#
+# v0.21.0 的行号列解决「按位置取」；这一层解决「按身份对齐」。
+# key 列是用户显式声明的真实列，不是隐藏序号 —— 因此 sort/filter
+# 之后它们还在，Frame 派生时只需把列名清单带过去。
+
+#| 校验 key 列确实存在，且不与自己重复。
+our sub check-index-cols(@cols, @names, Str:D $op --> Nil) is export {
+    need-cols(@cols, @names, $op);
+    my %seen;
+    for @cols -> $c {
+        die Duckula::X::Frame.new(reason => "$op: duplicate key column '$c'")
+            if %seen{$c}:exists;
+        %seen{$c} = True;
+    }
+}
+
+#| pandas `reindex` 的 SQL：按给定的 key 值列表过滤**并重排**，
+#| 缺失的 key 留一行全 NULL（LEFT JOIN 的结果）。
+#|
+#| 用一张 `VALUES` 临时键表带 `__duckula_ord` 列来保序，而不是
+#| `ORDER BY CASE`：多列 key 时 CASE 写起来很丑，而且值要绑两次。
+#| `@rows` 是 List of List，每个内层 List 与 `@keys` 一一对应。
+our sub reindex-sql(Str:D $sql, @keys, @rows --> Str) is export {
+    my @qk = @keys.map({ quote-ident($_) });
+    my $ord = '__duckula_ord';
+    my @tuples;
+    for @rows.kv -> $pos, $vals {
+        my @v = $vals.List;
+        die Duckula::X::Frame.new(
+            reason => "reindex: expected {@keys.elems} values per row, got {@v.elems}"
+        ) unless @v.elems == @keys.elems;
+        @tuples.push: '(' ~ @v.map({ sql-literal($_) }).join(', ') ~ ', ' ~ $pos ~ ')';
+    }
+
+    my Str $on = @keys.map({
+        'f.' ~ quote-ident($_) ~ ' = k.' ~ quote-ident($_)
+    }).join(' AND ');
+
+    'SELECT f.* FROM (VALUES ' ~ @tuples.join(', ') ~ ') AS k('
+      ~ @qk.join(', ') ~ ', ' ~ quote-ident($ord) ~ ')'
+      ~ ' LEFT JOIN (' ~ $sql ~ ') AS f ON ' ~ $on
+      ~ ' ORDER BY k.' ~ quote-ident($ord);
+}
+
+#| 两个 Frame 的 Series 按 key 对齐做二元运算。
+#|
+#| FULL OUTER JOIN：只在一边出现的 key 也保留，对应侧的列是 NULL，
+#| 于是 `s1.add(s2)` 的结果在缺行处自然是 NULL —— 这正是 pandas 的
+#| index 对齐语义。key 重复时两边做笛卡尔积，和 pandas 一致。
+our sub align-binop-sql(
+    Str:D $lsql, Str:D $rsql,
+    @keys, Str:D $lcol, Str:D $rcol,
+    Str:D $op, Str:D $out,
+    --> Str
+) is export {
+    my @sel = @keys.map({
+        'coalesce(l.' ~ quote-ident($_) ~ ', r.' ~ quote-ident($_) ~ ') AS '
+          ~ quote-ident($_)
+    });
+    my Str $on = @keys.map({
+        'l.' ~ quote-ident($_) ~ ' = r.' ~ quote-ident($_)
+    }).join(' AND ');
+
+    'SELECT ' ~ @sel.join(', ')
+      ~ ', (l.' ~ quote-ident($lcol) ~ ' ' ~ $op
+      ~ ' r.' ~ quote-ident($rcol) ~ ') AS ' ~ quote-ident($out)
+      ~ ' FROM (' ~ $lsql ~ ') AS l'
+      ~ ' FULL OUTER JOIN (' ~ $rsql ~ ') AS r ON ' ~ $on;
+}
