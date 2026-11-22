@@ -2,6 +2,7 @@ use v6.d;
 use Duckula::SQL;
 use Duckula::Clean;
 use Duckula::Index;
+use Duckula::Accessor;
 use Duckula::Expr;
 use Duckula::X::Series;
 
@@ -441,6 +442,26 @@ class Duckula::Series does Iterable {
     # ============================================================
     # 字符串 / 数学函数（v0.20.0）：Expr 已有的能力挂到 Series 上
     # ============================================================
+
+    #| pandas 风格的二级访问器（v0.23.0）：`$s.str.upper`、`$s.dt.year`。
+    #| 访问器不反向引用 Series 类型（会崩 Raku resolver），而是拿列名 +
+    #| 一支 Expr→Series 的闭包；闭包在这里捕获 self，变换仍走
+    #| `!apply-expr`，所以拿回的 Series 照旧是 raw ColumnView。
+    method str(--> Duckula::StrAccessor) {
+        my $s = self;
+        Duckula::StrAccessor.new(
+            col   => $!name,
+            apply => -> $e { $s.apply-expr($e) },
+        );
+    }
+
+    method dt(--> Duckula::DtAccessor) {
+        my $s = self;
+        Duckula::DtAccessor.new(
+            col   => $!name,
+            apply => -> $e { $s.apply-expr($e) },
+        );
+    }
 
     method starts-with($prefix --> Duckula::Series) { self!apply-expr(col($!name).starts-with($prefix)) }
     method contains($needle --> Duckula::Series) { self!apply-expr(col($!name).contains($needle)) }

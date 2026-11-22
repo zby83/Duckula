@@ -1,0 +1,139 @@
+use Test;
+use Duckula;
+use Duckula::X::Series;
+
+my $d = duckula;
+
+# 含 NULL 的三行：字符串、日期、时间戳各一列。
+my $f = $d.sql(q{
+    select * from (values
+        (1, '  Ab,Cd  ', DATE '2024-01-15', TIMESTAMP '2024-02-29 10:20:30.123456'),
+        (2, 'xy',       DATE '2024-03-01', TIMESTAMP '2023-12-31 23:59:59'),
+        (3, NULL,       NULL,              NULL)
+    ) as t(id, s, d, ts)
+});
+
+my $s = $f{'s'};
+my $dt = $f{'d'};
+my $ts = $f{'ts'};
+
+sub vals($x) { $x.to-list.Array }
+
+# ============ 访问器对象 ============
+isa-ok $s.str, Duckula::StrAccessor, 'Series.str 返回 StrAccessor';
+isa-ok $dt.dt, Duckula::DtAccessor, 'Series.dt 返回 DtAccessor';
+isa-ok $s.str.upper, Duckula::Series, '访问器方法返回 Series';
+is $s.str.upper.name, 's', '变换结果仍是同名列';
+
+# ============ 字符串访问器 ============
+is-deeply vals($s.str.upper), ['  AB,CD  ', 'XY', Any],
+    'str.upper 大写并传播 NULL';
+is-deeply vals($s.str.lower), ['  ab,cd  ', 'xy', Any],
+    'str.lower 小写';
+is-deeply vals($s.str.length), [9, 2, Any], 'str.length 数字符';
+is-deeply vals($s.str.reverse), ['  dC,bA  ', 'yx', Any], 'str.reverse 反转';
+is-deeply vals($s.str.strip), ['Ab,Cd', 'xy', Any], 'str.strip 去两端空白';
+is-deeply vals($s.str.lstrip), ['Ab,Cd  ', 'xy', Any], 'str.lstrip 去左空白';
+is-deeply vals($s.str.rstrip), ['  Ab,Cd', 'xy', Any], 'str.rstrip 去右空白';
+
+is-deeply vals($s.str.starts-with('  A')), [True, False, Any],
+    'str.starts-with 字面前缀';
+is-deeply vals($s.str.startswith('xy')), [False, True, Any],
+    'startswith 是 starts-with 的别名';
+is-deeply vals($s.str.ends-with('  ')), [True, False, Any],
+    'str.ends-with 字面后缀';
+is-deeply vals($s.str.endswith('xy')), [False, True, Any],
+    'endswith 是 ends-with 的别名';
+is-deeply vals($s.str.contains('b')), [True, False, Any],
+    'str.contains 字面包含（区分大小写）';
+is-deeply vals($s.str.matches('[A-Z]')), [True, False, Any],
+    'str.matches 走正则';
+
+is-deeply vals($s.str.replace(',', '|')), ['  Ab|Cd  ', 'xy', Any],
+    'str.replace 字面替换';
+is-deeply vals($s.str.replace-regex('[A-Za-z]+', 'X')), ['  X,X  ', 'X', Any],
+    'str.replace-regex 默认全局';
+is-deeply vals($s.str.replace-regex('[A-Za-z]+', 'X', :!global)),
+    ['  X,Cd  ', 'X', Any], 'replace-regex :!global 只换第一处';
+is-deeply vals($s.str.extract('([A-Za-z]+)')), ['Ab', 'xy', Any],
+    'str.extract 取正则捕获组';
+
+is-deeply vals($s.str.split(',')), ['[  Ab, Cd  ]', '[xy]', Any],
+    'str.split 返回 LIST 列';
+is-deeply vals($s.str.split-part(',', 1)), ['  Ab', 'xy', Any],
+    'str.split-part 是 1 基';
+is-deeply vals($s.str.slice(2, 5)), ['Ab,', '', Any],
+    'str.slice 是 0 基、stop 不含（pandas 语义）';
+is-deeply vals($s.str.pad(6, char => '0')), ['  Ab,C', '0000xy', Any],
+    'str.pad 左补位，超长截断';
+is-deeply vals($s.str.pad(6, char => '0', side => 'right')),
+    ['  Ab,C', 'xy0000', Any], 'str.pad side=right';
+is-deeply vals($s.str.zfill(5)), ['  Ab,', '000xy', Any], 'str.zfill 补零';
+is-deeply vals($s.str.repeat(2)), ['  Ab,Cd    Ab,Cd  ', 'xyxy', Any],
+    'str.repeat 重复';
+
+# 访问器结果仍是正常 Series：能继续聚合
+is $s.str.length.mean, 5.5, '访问器结果可继续做聚合（跳过 NULL）';
+is $s.str.upper.is-null.elems, 3, '访问器结果可继续做谓词';
+
+# ============ 日期访问器 ============
+is-deeply vals($dt.dt.year), [2024, 2024, Any], 'dt.year';
+is-deeply vals($dt.dt.month), [1, 3, Any], 'dt.month';
+is-deeply vals($dt.dt.day), [15, 1, Any], 'dt.day';
+is-deeply vals($dt.dt.quarter), [1, 1, Any], 'dt.quarter';
+is-deeply vals($dt.dt.week), [3, 9, Any], 'dt.week（ISO 周）';
+is-deeply vals($dt.dt.dayofyear), [15, 61, Any],
+    'dt.dayofyear（2024 是闰年，3/1 是第 61 天）';
+is-deeply vals($dt.dt.dayofweek), [0, 4, Any],
+    'dt.dayofweek 是 Monday=0（对齐 pandas）';
+is-deeply vals($dt.dt.date), ['2024-01-15', '2024-03-01', Any], 'dt.date 转 DATE';
+is-deeply vals($dt.dt.strftime('%Y/%m')), ['2024/01', '2024/03', Any],
+    'dt.strftime 格式化';
+is-deeply vals($dt.dt.format('%m-%d')), ['01-15', '03-01', Any],
+    'dt.format 是 strftime 的别名';
+is-deeply vals($dt.dt.floor('month')),
+    ['2024-01-01 00:00:00', '2024-03-01 00:00:00', Any], 'dt.floor 按 unit 截断';
+is-deeply vals($dt.dt.last-day), ['2024-01-31', '2024-03-31', Any],
+    'dt.last-day 月末';
+is-deeply vals($dt.dt.lastday), ['2024-01-31', '2024-03-31', Any],
+    'lastday 是 last-day 的别名';
+
+is-deeply vals($ts.dt.hour), [10, 23, Any], 'dt.hour';
+is-deeply vals($ts.dt.minute), [20, 59, Any], 'dt.minute';
+is-deeply vals($ts.dt.second), [30, 59, Any], 'dt.second';
+is-deeply vals($ts.dt.millisecond), [123, 0, Any],
+    'dt.millisecond 是小数部件（不是累计值）';
+is-deeply vals($ts.dt.microsecond), [123456, 0, Any],
+    'dt.microsecond 是小数部件';
+is-deeply vals($ts.dt.time), ['10:20:30.123456', '23:59:59', Any],
+    'dt.time 转 TIME（保留小数秒）';
+is-deeply vals($ts.dt.epoch).elems, 3, 'dt.epoch 每行一个值';
+
+# ============ 注入防护：参数全部走 sql-literal ============
+my $evil = "x'); DROP TABLE t; --";
+my $evil-sql = $dt.dt.strftime($evil).frame.relation-sql;
+ok $evil-sql.contains("x''); DROP TABLE t; --"), '格式串里的单引号被 doubling 转义';
+lives-ok { $dt.dt.strftime($evil).to-list }, '恶意格式串不会变成 SQL 语句';
+my $evil-pat = "a' || 'b";
+lives-ok { $s.str.split($evil-pat).to-list }, '恶意分隔符不会变成 SQL 表达式';
+
+# ============ 错误路径 ============
+throws-like { $s.str.slice(-1, 3) }, Duckula::X::Series, 'slice 拒绝负 start';
+throws-like { $s.str.slice(3, 1) }, Duckula::X::Series, 'slice 拒绝 stop < start';
+throws-like { $s.str.split-part(',', 0) }, Duckula::X::Series,
+    'split-part 拒绝 0 基下标';
+throws-like { $s.str.pad(3, side => 'middle') }, Duckula::X::Series,
+    'pad 拒绝非法 side';
+throws-like { $s.str.pad(-1) }, Duckula::X::Series, 'pad 拒绝负宽度';
+throws-like { $s.str.zfill(-1) }, Duckula::X::Series, 'zfill 拒绝负宽度';
+throws-like { $s.str.repeat(-1) }, Duckula::X::Series, 'repeat 拒绝负次数';
+throws-like { $s.str.extract('x', group => -1) }, Duckula::X::Series,
+    'extract 拒绝负 group';
+throws-like { $dt.dt.floor('fortnight') }, Duckula::X::Series,
+    'dt.floor 拒绝不在白名单里的 unit';
+
+# ============ 惰性路径一致 ============
+is-deeply vals($f.lazy.collect{'s'}.str.upper), vals($s.str.upper),
+    'lazy.collect 后的访问器结果一致';
+
+done-testing;

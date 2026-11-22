@@ -198,6 +198,17 @@ say $a.index-cols;                        # (id)
 say $a.reindex(2, 1).rows;                # 按给定 key 顺序重排
 say $a{'v'}.add($b{'v'}).frame.rows;      # 按 key 对齐：id=1 与 3 为 NULL
 say $a.reset-index.index-cols;            # 清空 key 声明
+
+# 22. 二级访问器（v0.23.0）
+my $s = $df{'name'};
+say $s.str.strip.upper.to-list;           # 字符串：大小写/去空白/切分/正则/切片...
+say $s.str.replace(',', '|').to-list;      # 字面前缀：参数走 SQL 字面量
+say $s.str.split(',').to-list;             # LIST 列
+say $s.str.slice(0, 3).to-list;            # 0 基、stop 不含（pandas 语义）
+my $t = $df{'created_at'};
+say $t.dt.year.to-list;                    # 部件：year/month/day/hour/.../week/dayofweek
+say $t.dt.strftime('%Y-%m').to-list;       # 格式串转义后作字面量
+say $t.dt.floor('month').to-list;          # unit 过白名单
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -264,6 +275,12 @@ $s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
 
 ## 状态
 
+- **v0.23.0**：`Series.str` / `Series.dt` 访问器，对标 pandas 的二级命名空间。
+  字符串族覆盖大小写、去空白、字面/正则匹配与替换、抽取、切分、切片、补位；
+  时间族覆盖年/月/日/时/分/秒/毫秒/微秒/季度/周/星期、DATE/TIME 转换、
+  `floor` 截断、`strftime`、`epoch`、月末。语义对齐 pandas：0 基切片、
+  Monday=0 的星期、毫秒/微秒只取小数部件。参数全走 SQL 字面量、函数名写死
+  或过白名单。详见 ARCHITECTURE §8.21。共 1036 项回归测试。
 - **v0.22.0**：声明式 key 与按 key 对齐。`set-index` / `reset-index` / `reindex`
   把真实列声明为逻辑 key（元数据随所有算子传播，`rename`/`drop` 会同步更新）；
   两边有相同 key 的 Series 可以直接做四则/比较运算，走 FULL OUTER JOIN 按 key

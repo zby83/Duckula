@@ -26,9 +26,10 @@ use Duckula::Session;
 #|   $s.add(1) / .gt(15) / .median     单列运算与统计（v0.20.0）
 #|   $df.with-row-index / .iloc(...)   显式行号列与位置取值（v0.21.0）
 #|   $df.set-index(...) / .reindex(...) 声明式 key 与按 key 对齐（v0.22.0）
+#|   $s.str.upper / .dt.year           pandas 风格访问器（v0.23.0）
 unit module Duckula;
 
-our $VERSION = '0.22.0';
+our $VERSION = '0.23.0';
 
 my Duckula::Session $default;
 

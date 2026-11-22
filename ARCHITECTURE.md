@@ -1375,6 +1375,46 @@ key 重复时两边做笛卡尔积，也和 pandas 一致。没有 key、key 名
 
 回归 `t/24-index-align.rakutest`（35 项）；双端各 973 项全绿。
 
+### 8.21 Series 访问器：`.str` / `.dt`（v0.23.0）
+
+pandas 日常代码里 `.str` / `.dt` 是第二高频的命名空间。v0.20.0 只在 Series 上
+挂了几个扁平方法（`upper` / `lower` / `contains` / ...），覆盖不到切分、正则、
+补位、时间部件这一整族。
+
+**为什么访问器单独成模块、且必须在 Series 之前加载**：`Duckula::Expr`
+顶部已经记过一次坑——类方法体里引用文件后面才声明的类名，Raku 的 resolver
+会内部崩掉，报的是 `Use of Nil in string context` 而不是正常的 undeclared。
+访问器若反向引用 `Duckula::Series` 就会踩同一个坑。解法是`Duckula::Accessor`
+**完全不提 Series 类型**：它只持有「列名」和一支 `Expr --> Series` 闭包，
+Series 在自己的 `str` / `dt` 方法里构造闭包时捕获 self。返回类型标注也一并去掉。
+变换仍走 `!apply-expr`，所以拿回的 Series 照旧是 raw ColumnView，能直接 `.sum`。
+
+| 命名空间 | 覆盖 |
+|---|---|
+| `.str` | `upper/lower/length/reverse`、`strip/lstrip/rstrip`、`starts-with/ends-with/contains/matches`、`replace/replace-regex/extract`、`split/split-part/slice`、`pad/zfill/repeat` |
+| `.dt` | `year/month/day/hour/minute/second/millisecond/microsecond/quarter/week/dayofyear/dayofweek`、`date/time`、`floor/strftime/epoch/last-day` |
+
+**防注入**：分隔符、正则、格式串、补位字符全部走 `sql-literal` 变成 SQL 字面量；
+函数名写死在方法里，`dt.floor` 的 unit 过白名单。Expr 渲染的是可嵌入任意 SQL
+的片段，没有位置可绑，所以绝不能让用户文本当标识符拼进去。每个 Expr 仍带来源
+列名，Frame 的白名单校验照常生效。
+
+**对齐 pandas 语义的四处**：
+
+1. `str.slice(start, stop)` 是 0 基、`stop` 不含；DuckDB `substring` 是 1 基且
+   第二参是长度，转成 `substring(col, start+1, stop-start)`。
+2. `dt.dayofweek` 用 `isodow(col) - 1` —— duckdb 的 `dayofweek` 是 Sunday=0，
+   `isodow` 是 Monday=1，后者减一才等于 pandas 的 Monday=0。
+3. DuckDB 的 `millisecond(t)` / `microsecond(t)` 返回「秒部+小数部」的累计值
+   （`10:20:30.123` → `30123`），pandas 只要小数部件，所以对 1000 / 1000000 取模。
+4. `str.strip()` 只去空格，和 pandas 默认一致；要按字符集去得走 `sql()`。
+
+**两个 DuckDB 事实**：没有 `title()` 函数（所以访问器不提供）；`date_trunc`
+的参数顺序和别的函数相反，是 `date_trunc(part, value)`，所以 `dt.floor` 自己拼
+SQL 而不走通用的 `call()` helper。
+
+回归 `t/25-accessors.rakutest`（63 项）；双端各 1036 项全绿。
+
 ---
 
 ## 9. SQL 入口与混合查询
