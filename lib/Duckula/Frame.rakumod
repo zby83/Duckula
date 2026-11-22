@@ -4,6 +4,7 @@ use Duckula::Guard;
 use Duckula::Clean;
 use Duckula::Index;
 use Duckula::Reshape;
+use Duckula::GroupOps;
 use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
@@ -966,12 +967,89 @@ class Duckula::Frame {
         die Duckula::X::Frame.new(reason => 'pivot: nothing left to aggregate')
             unless @vals.elems;
 
+        # pandas 的默认 aggfunc 叫 'mean'，DuckDB 的聚合函数叫 'avg'。
         my Str $a = check-agg($agg);
         my @keys = pivot-keys($!session.conn, $!relation-sql, $on,
                               (), :$keep-nulls);
 
         self.derived(pivot-sql($!relation-sql, $on, @idx, @vals,
                                       @keys, $a, :$keep-nulls));
+    }
+
+    #| 频率交叉表（pandas.crosstab）。
+    #|
+    #|   $df.crosstab(:index<gender>, :columns<city>);
+    #|   $df.crosstab(:index<gender>, :columns<city>, :normalize<index>);
+    #|
+    #| `normalize` 接受 'all' / 'index' / 'columns'，True 等价于 'all'，False 等价于 ''。
+    #| 给了 `values` 就变成加权表：`aggfunc(values)` 而不是每行计 1。
+    method crosstab(
+        :$index!,
+        :$columns!,
+        :$values,
+        Str :$agg = 'count',
+        :$normalize = '',
+        :$fill-value,
+        Bool :$keep-nulls = False,
+        --> Duckula::Frame
+    ) {
+        my @names = self.names;
+        need-cols(($index,), @names, 'crosstab');
+        need-cols(($columns,), @names, 'crosstab');
+        need-cols(($values,), @names, 'crosstab') if $values.defined;
+
+        my Str $how = $normalize ~~ Bool:D
+            ?? ($normalize ?? 'all' !! '')
+            !! ($normalize // '').Str;
+        my @keys = pivot-keys($!session.conn, $!relation-sql, $columns.Str,
+                              (), :$keep-nulls);
+        self.derived(crosstab-sql(
+            $!relation-sql, $index.Str, $columns.Str, @keys,
+            :normalize($how), :$fill-value, :$values, :$agg,
+        ));
+    }
+
+    #| 聚合透视表（pandas.pivot_table）。
+    #|
+    #|   $df.pivot-table(:index<dept>, :columns<quarter>, :values<amount>);
+    #|   $df.pivot-table(:index<dept>, :columns<quarter>, :values<amount>,
+    #|                  :agg<count>, :fill-value(0), :margins);
+    #|
+    #| 默认聚合是 `mean`（pandas 的默认值），和 `pivot` 的 `sum` 不同。
+    #| `margins` 加一行/一列合计（键名 'All'），走 GROUPING SETS。
+    method pivot-table(
+        :$index!,
+        :$columns!,
+        :$values,
+        Str :$agg = 'mean',
+        Bool :$margins = False,
+        :$fill-value,
+        Bool :$keep-nulls = False,
+        --> Duckula::Frame
+    ) {
+        my @names = self.names;
+        my @idx = flatten-args(($index,));
+        my @cols = flatten-args(($columns,));
+        die Duckula::X::Frame.new(reason => 'pivot-table: columns must be a single column')
+            unless @cols.elems == 1;
+        need-cols(@idx, @names, 'pivot-table');
+        need-cols(@cols, @names, 'pivot-table');
+
+        my @vals = $values.defined
+            ?? flatten-args(($values,))
+            !! @names.grep({ $_ ∉ @idx.Set && $_ ∉ @cols.Set }).List;
+        need-cols(@vals, @names, 'pivot-table');
+        die Duckula::X::Frame.new(reason => 'pivot-table: nothing left to aggregate')
+            unless @vals.elems;
+
+        # pandas 的默认 aggfunc 叫 'mean'，DuckDB 的聚合函数叫 'avg'。
+        my Str $a = check-agg($agg.trim.lc eq 'mean' ?? 'avg' !! $agg);
+        my @keys = pivot-keys($!session.conn, $!relation-sql, @cols[0],
+                              (), :$keep-nulls);
+        self.derived(pivot-table-sql(
+            $!relation-sql, @idx, @cols[0], @keys, @vals, $a,
+            :$margins, :$fill-value,
+        ));
     }
 
     #| 采样（pandas 的 `sample` / Polars 的 `sample`）。

@@ -4,6 +4,7 @@ use Duckula::Guard;
 use Duckula::Clean;
 use Duckula::Index;
 use Duckula::Reshape;
+use Duckula::GroupOps;
 use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
@@ -684,6 +685,71 @@ class Duckula::LazyFrame {
             pivot-sql($sql, $on, @idx, @vals, @keys, $a, :$keep-nulls),
             |$params.List,
         ));
+    }
+
+    #| 频率交叉表（语义见 `Frame.crosstab`）。退成 Source，因为要先 DISTINCT 取值。
+    method crosstab(
+        :$index!,
+        :$columns!,
+        :$values,
+        Str :$agg = 'count',
+        :$normalize = '',
+        :$fill-value,
+        Bool :$keep-nulls = False,
+        --> Duckula::LazyFrame
+    ) {
+        my @names = self.names;
+        need-cols(($index,), @names, 'crosstab');
+        need-cols(($columns,), @names, 'crosstab');
+        need-cols(($values,), @names, 'crosstab') if $values.defined;
+
+        my Str $how = $normalize ~~ Bool:D
+            ?? ($normalize ?? 'all' !! '')
+            !! ($normalize // '').Str;
+        my ($sql, $params) = self!compiled;
+        my @keys = pivot-keys($!session.conn, $sql, $columns.Str,
+                              $params.List, :$keep-nulls);
+        self!derive(plan-source(crosstab-sql(
+            $sql, $index.Str, $columns.Str, @keys,
+            :normalize($how), :$fill-value, :$values, :$agg,
+        ), |$params.List));
+    }
+
+    #| 聚合透视表（语义见 `Frame.pivot-table`）。
+    method pivot-table(
+        :$index!,
+        :$columns!,
+        :$values,
+        Str :$agg = 'mean',
+        Bool :$margins = False,
+        :$fill-value,
+        Bool :$keep-nulls = False,
+        --> Duckula::LazyFrame
+    ) {
+        my @names = self.names;
+        my @idx = flatten-args(($index,));
+        my @cols = flatten-args(($columns,));
+        die Duckula::X::Frame.new(reason => 'pivot-table: columns must be a single column')
+            unless @cols.elems == 1;
+        need-cols(@idx, @names, 'pivot-table');
+        need-cols(@cols, @names, 'pivot-table');
+
+        my @vals = $values.defined
+            ?? flatten-args(($values,))
+            !! @names.grep({ $_ ∉ @idx.Set && $_ ∉ @cols.Set }).List;
+        need-cols(@vals, @names, 'pivot-table');
+        die Duckula::X::Frame.new(reason => 'pivot-table: nothing left to aggregate')
+            unless @vals.elems;
+
+        # pandas 的默认 aggfunc 叫 'mean'，DuckDB 的聚合函数叫 'avg'。
+        my Str $a = check-agg($agg.trim.lc eq 'mean' ?? 'avg' !! $agg);
+        my ($sql, $params) = self!compiled;
+        my @keys = pivot-keys($!session.conn, $sql, @cols[0],
+                              $params.List, :$keep-nulls);
+        self!derive(plan-source(pivot-table-sql(
+            $sql, @idx, @cols[0], @keys, @vals, $a,
+            :$margins, :$fill-value,
+        ), |$params.List));
     }
 
     #| 采样（语义见 `Frame.sample`）。USING SAMPLE 属于 FROM 子句，退成 Source。

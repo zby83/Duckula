@@ -149,6 +149,119 @@ class Duckula::GroupBy {
         self.agg(len().alias('count'));
     }
 
+    #| 组内聚合广播回每一行（pandas 的 groupby.transform）。
+    #|
+    #|   $df.group-by('dept').transform(col('salary').mean.alias('dept_avg'));
+    #|
+    #| 输入必须是**聚合**表达式；`Expr.over(keys)` 把它变成逐行的窗口值，
+    #| 再交给 Frame.with-columns 写回同名列。行数和行序都不变。
+    #| 这和手写 `col('salary').mean.over('dept')` 等价，只是 key 不用重复写。
+    multi method transform(*@exprs) {
+        my @flat = self!flatten(@exprs);
+        die Duckula::X::Frame.new(reason => 'transform() needs at least one expression')
+            unless @flat.elems;
+
+        my @out;
+        for @flat -> $a {
+            die Duckula::X::Frame.new(
+                reason => "transform() only takes Duckula::Expr, got {$a.WHAT.gist}"
+            ) unless $a ~~ Duckula::Expr;
+            my Duckula::Expr $e = $a;
+
+            die Duckula::X::Frame.new(
+                reason => "transform() takes aggregates, but '{$e.render}' is a window "
+                        ~ 'expression; drop .over() first'
+            ) if $e.window.defined;
+            die Duckula::X::Frame.new(
+                reason => "transform() needs an aggregate to broadcast, but "
+                        ~ "'{$e.render}' has none; try col('x').mean / .sum / .count"
+            ) unless $e.is-aggregate;
+
+            my $n = $e.out-name;
+            die Duckula::X::Frame.new(
+                reason => "transform() expression '{$e.render}' needs a name: "
+                        ~ 'use .alias("name") on the expression'
+            ) unless defined $n && $n ne '';
+
+            @out.push: $e.over(|@!keys.List).alias($n.Str);
+        }
+        $!frame.with-columns(@out);
+    }
+
+    #| 组级谓词筛选（pandas 的 groupby.filter）。
+    #|
+    #|   $df.group-by('dept').filter(col('salary').mean.over('dept') > 100);
+    #|
+    #| 谓词本身要写成窗口表达式 —— 没有 OVER 的聚合会把整表折成一行，
+    #| 那不是 groupby.filter。这里只做一次字符串提醒，真正拦不住的由
+    #| DuckDB 报错；校验谓词树成本更高，收益有限。
+    method filter(Duckula::Expr:D $pred) {
+        # SQL 的 WHERE 不允许窗口函数，所以先把整条谓词投影成一列，
+        # 再在外层按这列过滤，最后把临时列摘掉。
+        my Str $tmp = '__duckula_gfilter';
+        my Int $n = 0;
+        while $tmp ∈ $!frame.names.Set {
+            $tmp = '__duckula_gfilter_' ~ ++$n;
+        }
+        $!frame.with-column($pred, name => $tmp)
+               .filter(col($tmp) == True)
+               .drop($tmp);
+    }
+
+    #| 逐组调用 Raku 函数（pandas 的 groupby.apply），把结果纵向拼回。
+    #|
+    #|   $df.group-by('dept').apply(-> $g { $g.filter(col('v') > 0) });
+    #|
+    #| **代价**：先 DISTINCT 取组键，再对每组各跑一次查询，最后 UNION ALL
+    #| BY NAME —— 是 N+1 次 SQL。数据量大时优先用 `transform` + `filter`，
+    #| 那个路径全程在 DuckDB 内完成。函数必须返回 Duckula::Frame。
+    #|
+    #| 只接受**裸列**作分组键：表达式键（`col('x').upper.alias('u')`）在原
+    #| Frame 里没有同名列，没法拿值回去过滤，明确拒绝而不是静默算错。
+    #| 同理只支持 eager Frame；LazyFrame 先 collect 再 apply。
+    method apply(&fn) {
+        die Duckula::X::Frame.new(
+            reason => 'groupby.apply needs an eager Frame; call .collect first'
+        ) unless $!frame.^can('relation-sql');
+
+        for @!keys -> $e {
+            die Duckula::X::Frame.new(
+                reason => "groupby.apply only supports plain column keys; "
+                        ~ "'{$e.render}' is an expression key"
+            ) unless $e.render eq quote-ident($e.out-name // '');
+        }
+
+        my Str $sql = 'SELECT DISTINCT ' ~ (@!keys.elems
+            ?? @!keys.map(*.render).join(', ')
+            !! '1')
+            ~ ' FROM (' ~ $!frame.relation-sql ~ ') AS __duckula_gapply';
+        $sql ~= ' ORDER BY ' ~ (1 .. @!keys.elems).join(', ') if @!keys.elems;
+
+        my @groups = $!frame.session.conn.query($sql).arrays.List;
+        my @parts;
+        for @groups -> $row {
+            my $sub = $!frame;
+            for @!key-names.list Z $row.list -> ($name, $v) {
+                $sub = $v.defined
+                    ?? $sub.filter(col($name) == $v)
+                    !! $sub.filter(Duckula::Expr.new(
+                        sql     => quote-ident($name) ~ ' IS NULL',
+                        columns => Set.new($name),
+                    ));
+            }
+            my $out = &fn($sub);
+            die Duckula::X::Frame.new(
+                reason => "groupby.apply: function must return a Duckula::Frame, "
+                        ~ "got {$out.WHAT.gist}"
+            ) unless $out.^can('rows') && $out.^can('relation-sql');
+            @parts.push: $out;
+        }
+
+        return @parts[0] if @parts.elems == 1;
+        return $!frame.head(0) unless @parts.elems;
+        @parts[0].concat(|@parts[1 .. *]);
+    }
+
     method !flatten(@aggs --> List) {
         @aggs.elems == 1 && @aggs[0] ~~ Positional
             ?? @aggs[0].List

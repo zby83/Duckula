@@ -209,6 +209,14 @@ my $t = $df{'created_at'};
 say $t.dt.year.to-list;                    # 部件：year/month/day/hour/.../week/dayofweek
 say $t.dt.strftime('%Y-%m').to-list;       # 格式串转义后作字面量
 say $t.dt.floor('month').to-list;          # unit 过白名单
+
+# 23. 分组糖（v0.24.0）
+say $df.group-by('city').transform(col('amount').sum.alias('total')).rows;
+say $df.group-by('city').filter(col('amount').sum.over('city') > 100).rows;
+say $df.group-by('city').apply(-> $g { $g.head(1) }).rows;   # 逐组，N+1 查询
+say $df.crosstab(:index<city>, :columns<channel>, :normalize<index>).rows;
+say $df.pivot-table(:index<city>, :columns<quarter>, :values<amount>,
+                    :fill-value(0), :margins).rows;
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -275,6 +283,12 @@ $s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
 
 ## 状态
 
+- **v0.24.0**：分组糖。`group-by.transform` 把组内聚合用 `OVER` 广播回每行，
+  `group-by.filter` 用窗口谓词保留整组，`group-by.apply` 逐组调 Raku 函数
+  再 UNION ALL 拼回（N+1 次查询，明确标注代价）；`crosstab` 支持四种
+  normalize 与加权，`pivot-table` 默认 mean、支持 fill-value 与 margins
+  （GROUPING SETS，合计行置底）。eager / lazy 同语义。详见 ARCHITECTURE §8.22。
+  共 1083 项回归测试。
 - **v0.23.0**：`Series.str` / `Series.dt` 访问器，对标 pandas 的二级命名空间。
   字符串族覆盖大小写、去空白、字面/正则匹配与替换、抽取、切分、切片、补位；
   时间族覆盖年/月/日/时/分/秒/毫秒/微秒/季度/周/星期、DATE/TIME 转换、

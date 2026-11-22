@@ -1,6 +1,6 @@
 {
   "name": "Duckula",
-  "version": "0.23.0",
+  "version": "0.24.0",
   "auth": "zef:skyter10086",
   "authors": [
     "skyter10086"
@@ -37,6 +37,7 @@
     "Duckula::Clean": "lib/Duckula/Clean.rakumod",
     "Duckula::Reshape": "lib/Duckula/Reshape.rakumod",
     "Duckula::Accessor": "lib/Duckula/Accessor.rakumod",
+    "Duckula::GroupOps": "lib/Duckula/GroupOps.rakumod",
     "Duckula::Index": "lib/Duckula/Index.rakumod",
     "Duckula::Session": "lib/Duckula/Session.rakumod",
     "Duckula::Write": "lib/Duckula/Write.rakumod",

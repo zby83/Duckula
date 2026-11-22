@@ -1415,6 +1415,48 @@ SQL 而不走通用的 `call()` helper。
 
 回归 `t/25-accessors.rakutest`（63 项）；双端各 1036 项全绿。
 
+### 8.22 分组糖：transform / apply / crosstab / pivot-table（v0.24.0）
+
+v0.7.0 的 `group-by().agg()` 已覆盖「折叠成每组一行」，但 pandas 用户日常还会撞上
+四种写法：把组内统计广播回每行、按组级条件筛行、逐组跑自定义逻辑、交叉表/透视表。
+
+| API | 实现 | 代价 |
+|---|---|---|
+| `group-by.transform(*exprs)` | 聚合表达式加 `.over(keys)` → `with-columns` | 一次 SQL，行数行序不变 |
+| `group-by.filter(pred)` | 谓词投影成临时列 → 外层 WHERE → 摘掉临时列 | 一次 SQL |
+| `group-by.apply(&fn)` | DISTINCT 取组键 → 每组过滤出子 Frame 调函数 → concat | **N+1 次 SQL** |
+| `crosstab` | 条件聚合 + 外层窗口做归一化 | 一次 SQL + 一次 DISTINCT |
+| `pivot-table` | 条件聚合 + `coalesce` 填充 + `GROUPING SETS` 边距 | 一次 SQL + 一次 DISTINCT |
+
+**`transform` 为什么必须要求聚合表达式**：它的语义是「组内聚合成一个值再广播」，
+不是任意逐行函数。`Expr.over()` 会把 `is-aggregate` 翻成 False（已经是逐行窗口值），
+所以接下来 `with-columns` 不会误补 `OVER ()`。链式写法
+`group-by('dept').transform(col('v').mean.alias('m'))` 等价于手写
+`with-column(col('v').mean.over('dept').alias('m'))`，只是 key 不必重复。
+
+**`filter` 的 SQL 限制**：WHERE 里不允许窗口函数（DuckDB 报
+`WHERE clause cannot contain window functions!`）。所以先把整条谓词投影成
+`__duckula_gfilter` 临时列，外层再按它过滤；列名和已有列冲突时自动加后缀，
+最后一定摘掉临时列，不能让它漏进结果 schema。
+
+**`apply` 明确拒绝两类输入**：表达式键（`col('x').upper.alias('u')`）在原 Frame 里
+没有同名列，取不到组值回去过滤；LazyFrame 则先 `collect` 再 apply。返回必须是
+Frame，否则报清楚。这是唯一一个会跑 N+1 次查询的动词，文档和 API 注释都标了
+「数据量大优先 transform + filter」。
+
+**归一化与边距**：crosstab 的 `normalize` 在外层做——内层出计数表，外层再套
+`sum(...) OVER ()`。写进内层会和 GROUP BY 的聚合混在一起。pivot-table 的
+`margins` 用 `GROUPING SETS ((keys), ())` 一次出明细与合计，合计行的 key 是
+NULL，用 `coalesce(CAST(key AS VARCHAR), 'All')` 补成 'All'（代价是 key 列
+变成字符串）。排序要按**底层列**是否为 NULL 判断合计行并置底：`ORDER BY
+"g"` 在这里绑定的是底层分组列而不是输出别名，写 `CASE WHEN "g" = 'All'`
+不会生效，实测会把 'All' 排到最前；改成 `CASE WHEN "g" IS NULL` 才对。
+
+另一个小坑：pandas 的默认 `aggfunc` 叫 `mean`，DuckDB 的聚合函数叫 `avg`；
+`check-agg` 白名单里只有 `avg`，接入层要做一次别名映射。
+
+回归 `t/26-group-sugar.rakutest`（47 项）；双端各 1083 项全绿。
+
 ---
 
 ## 9. SQL 入口与混合查询

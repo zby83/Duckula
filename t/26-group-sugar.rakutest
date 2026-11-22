@@ -1,0 +1,167 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::X::Frame;
+
+my $d = duckula;
+
+# g=组，c=列标签，v=数值。b 组三行且多一个标签，便于看 fill / margins。
+my $f = $d.sql(q{
+    select * from (values
+        ('a', '北京', 10),
+        ('a', '上海', 20),
+        ('b', '北京', 5),
+        ('b', '上海', 15),
+        ('b', '广州', 30)
+    ) as t(g, c, v)
+});
+
+sub rows($x)  { $x.rows.Array }
+sub lrows($x) { $x.collect.rows.Array }
+
+# ============ GroupBy.transform ============
+my $tf = $f.group-by('g').transform(col('v').sum.alias('total'));
+is-deeply rows($tf),
+    [['a','北京',10,30], ['a','上海',20,30],
+     ['b','北京',5,50], ['b','上海',15,50], ['b','广州',30,50]],
+    'transform 把组内和广播回每一行';
+is $tf.elems, $f.elems, 'transform 不改变行数';
+is-deeply $tf.names.Array, ['g','c','v','total'], 'transform 只加列';
+
+is-deeply rows($f.group-by('g').transform(col('v').count.alias('n'))),
+    [['a','北京',10,2], ['a','上海',20,2],
+     ['b','北京',5,3], ['b','上海',15,3], ['b','广州',30,3]],
+    'transform 支持 count 广播';
+
+my $multi = $f.group-by('g').transform(
+    col('v').sum.alias('total'), col('v').mean.alias('mean'),
+);
+is-deeply $multi.names.Array, ['g','c','v','total','mean'],
+    'transform 一次加多列';
+is rows($multi)[0][3], 30, '多列 transform 第一列正确';
+is rows($multi)[0][4], 15e0, '多列 transform 第二列正确';
+
+is-deeply rows($f.group-by('g').transform(col('v').sum.alias('total'))),
+    lrows($f.lazy.group-by('g').transform(col('v').sum.alias('total'))),
+    'lazy/eager transform 一致';
+
+throws-like { $f.group-by('g').transform(col('v')) }, Duckula::X::Frame,
+    'transform 拒绝非聚合表达式';
+throws-like { $f.group-by('g').transform(col('v').sum.over('g').alias('x')) },
+    Duckula::X::Frame, 'transform 拒绝已有窗口的表达式';
+is-deeply $f.group-by('g').transform(col('v').sum).names.Array,
+    ['g','c','v','v_sum'], 'transform 用 Expr 自动名（v_sum）';
+throws-like { $f.group-by('g').transform(col('v').sum + 1) }, Duckula::X::Frame,
+    'transform 拒绝推不出列名的复合表达式';
+
+# ============ GroupBy.filter ============
+my $ff = $f.group-by('g').filter(col('v').sum.over('g') > 40);
+is-deeply rows($ff),
+    [['b','北京',5], ['b','上海',15], ['b','广州',30]],
+    'filter 按组级谓词保留整组';
+ok 'g' ∈ $ff.names.Set && 'v' ∈ $ff.names.Set, 'filter 保留原列';
+nok '__duckula_gfilter' ∈ $ff.names.Set, 'filter 把临时列摘掉了';
+
+my $conflict = $d.sql(q{
+    select *, 0 as "__duckula_gfilter"
+    from (values ('a',1),('b',2)) as t(g,v)
+});
+my $ff2 = $conflict.group-by('g').filter(col('v').sum.over('g') > 1);
+is-deeply $ff2.names.Array, ['g','v','__duckula_gfilter'],
+    '临时列名冲突时另起名字，且不误删原列';
+
+is-deeply rows($f.group-by('g').filter(col('v').sum.over('g') < 40)),
+    [['a','北京',10], ['a','上海',20]], 'filter 可链式收窄';
+
+# ============ GroupBy.apply ============
+my $af = $f.group-by('g').apply(-> $grp { $grp.head(1) });
+is-deeply rows($af), [['a','北京',10], ['b','北京',5]],
+    'apply 对每组调函数再拼回';
+is $af.elems, 2, 'apply 结果组数正确';
+
+my $af2 = $f.group-by('g').apply(-> $grp { $grp.filter(col('v') > 14) });
+is-deeply rows($af2), [['a','上海',20], ['b','上海',15], ['b','广州',30]],
+    'apply 函数可以任意过滤组内行';
+
+is-deeply rows($f.group-by().apply(-> $grp { $grp.head(1) })),
+    [['a','北京',10],], '无 key 的 apply 对全表调用一次';
+is $f.group-by().apply(-> $grp { $grp.head(0) }).elems, 0,
+    'apply 函数返回空 Frame 也能收敛';
+
+throws-like { $f.group-by('g').apply(-> $grp { 42 }) }, Duckula::X::Frame,
+    'apply 拒绝非 Frame 返回值';
+throws-like {
+    $f.group-by(col('g').upper.alias('u')).apply(-> $grp { $grp })
+}, Duckula::X::Frame, 'apply 拒绝表达式 key';
+throws-like { $f.lazy.group-by('g').apply(-> $grp { $grp }) },
+    Duckula::X::Frame, 'apply 拒绝 LazyFrame，提示先 collect';
+
+# ============ crosstab ============
+my $ct = $f.crosstab(:index<g>, :columns<c>);
+is-deeply rows($ct),
+    [['a',1,1,0], ['b',1,1,1]], 'crosstab 频率表（列按 DISTINCT 排序）';
+is-deeply $ct.names.Array, ['g','上海','北京','广州'],
+    'crosstab 列名来自列标签';
+
+is-deeply rows($f.crosstab(:index<g>, :columns<c>, :normalize<index>)),
+    [['a',0.5e0,0.5e0,0e0], ['b',1e0/3,1e0/3,1e0/3]],
+    'normalize=index 按行归一';
+
+is-deeply rows($f.crosstab(:index<g>, :columns<c>, :normalize<columns>)),
+    [['a',0.5e0,0.5e0,0e0], ['b',0.5e0,0.5e0,1e0]],
+    'normalize=columns 按列归一';
+
+is-deeply rows($f.crosstab(:index<g>, :columns<c>, :normalize<all>)),
+    [['a',0.2e0,0.2e0,0e0], ['b',0.2e0,0.2e0,0.2e0]],
+    'normalize=all 按总和归一';
+
+my $ct-true = $f.crosstab(:index<g>, :columns<c>, normalize => True);
+ok rows($ct-true)[0][1] == 0.2e0, 'normalize=True 等价 all';
+is-deeply rows($f.crosstab(:index<g>, :columns<c>, normalize => False)),
+    rows($ct), 'normalize=False 不归一';
+
+is-deeply rows($f.crosstab(:index<g>, :columns<c>, :values<v>, :agg<sum>)),
+    [['a',20,10,Any], ['b',15,5,30]], 'crosstab 支持 values 加权';
+my $ct-fill = $f.crosstab(:index<g>, :columns<c>, :values<v>, :agg<sum>,
+                          :fill-value(0));
+ok rows($ct-fill)[0][3] == 0, 'fill-value 填掉 NULL';
+
+is-deeply lrows($f.lazy.crosstab(:index<g>, :columns<c>)), rows($ct),
+    'lazy/eager crosstab 一致';
+throws-like { $f.crosstab(:index<g>, :columns<c>, :normalize<rows>) },
+    Duckula::X::Frame, 'crosstab 拒绝非法 normalize';
+throws-like { $f.crosstab(:index<nope>, :columns<c>) }, Duckula::X::Frame,
+    'crosstab 拒绝不存在的列';
+
+# ============ pivot-table ============
+my $pt = $f.pivot-table(:index<g>, :columns<c>, :values<v>);
+is-deeply rows($pt), [['a',20e0,10e0,Any], ['b',15e0,5e0,30e0]],
+    'pivot-table 默认聚合是 mean';
+is $pt.names.Array, ['g','上海','北京','广州'], 'pivot-table 输出列名';
+
+is-deeply rows($f.pivot-table(:index<g>, :columns<c>, :values<v>, :agg<sum>)),
+    [['a',20,10,Any], ['b',15,5,30]], 'pivot-table 支持 sum';
+is-deeply rows($f.pivot-table(:index<g>, :columns<c>, :values<v>, :agg<count>)),
+    [['a',1,1,0], ['b',1,1,1]], 'pivot-table 支持 count';
+
+is-deeply rows($f.pivot-table(
+    :index<g>, :columns<c>, :values<v>, :agg<sum>, :fill-value(0),
+)), [['a',20,10,0], ['b',15,5,30]], 'pivot-table fill-value';
+
+is-deeply rows($f.pivot-table(
+    :index<g>, :columns<c>, :values<v>, :agg<sum>, :fill-value(0), :margins,
+)), [['a',20,10,0,30], ['b',15,5,30,50], ['All',35,15,30,80]],
+    'pivot-table margins 加行/列合计';
+
+is-deeply rows($f.pivot-table(:index<g>, :columns<c>, :values<v>)),
+    lrows($f.lazy.pivot-table(:index<g>, :columns<c>, :values<v>)),
+    'lazy/eager pivot-table 一致';
+
+throws-like { $f.pivot-table(:index<g>, :columns<c>, :values<v>, :agg<bogus>) },
+    Duckula::X::Frame, 'pivot-table 拒绝未知聚合';
+throws-like { $f.pivot-table(:index<g>, :columns(<c v>), :values<v>) },
+    Duckula::X::Frame, 'pivot-table 要求 columns 是单列';
+throws-like { $f.pivot-table(:index<g>, :columns<c>, :values<nope>) },
+    Duckula::X::Frame, 'pivot-table 拒绝不存在的 value 列';
+
+done-testing;

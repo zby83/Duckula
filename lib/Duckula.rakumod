@@ -27,9 +27,11 @@ use Duckula::Session;
 #|   $df.with-row-index / .iloc(...)   显式行号列与位置取值（v0.21.0）
 #|   $df.set-index(...) / .reindex(...) 声明式 key 与按 key 对齐（v0.22.0）
 #|   $s.str.upper / .dt.year           pandas 风格访问器（v0.23.0）
+#|   group-by.transform / .apply      分组广播与逐组函数（v0.24.0）
+#|   $df.crosstab / .pivot-table      交叉表与聚合透视（v0.24.0）
 unit module Duckula;
 
-our $VERSION = '0.23.0';
+our $VERSION = '0.24.0';
 
 my Duckula::Session $default;
 
