@@ -8,6 +8,7 @@ use Duckula::Expr;
 use Duckula::Stats;
 use Duckula::FrameOps;
 use Duckula::TimeSeries;
+use Duckula::Dtype;
 use Duckula::X::Series;
 
 # 类还没声明，不能用类型名做前向引用，改查类名（同样可靠）。
@@ -90,8 +91,11 @@ class Duckula::Series does Iterable {
     has $!view;
     has $!result;
     has $!frame;
+    has $!dtype;
 
-    submethod BUILD(Str :$!name = '', :$!view!, :$!result, :$!frame) { }
+    submethod BUILD(Str :$!name = '', :$!view!, :$!result, :$!frame, :$dtype) {
+        $!dtype = $dtype;
+    }
 
     #| 来源 Frame。跨 Frame 运算要靠它的 index-cols 判断能否按 key 对齐；
     #| 手工构造的裸 Series 没有来源，这里给回 Nil。
@@ -327,13 +331,40 @@ class Duckula::Series does Iterable {
         self!source-frame.fill-nulls($!name, :$value, :$strategy).column($!name);
     }
 
+    #| 这一列 declared 的逻辑 dtype（v0.30.0）。来源 Frame 没声明过时，
+    #| 从 DuckDB 的物理类型反查；裸 Series 用 ColumnView 的 .type。
+    method dtype(--> Duckula::Dtype) {
+        return $!dtype if $!dtype.defined;
+        my $f = $!frame;
+        return $f.dtype-of($!name) if $f.defined;
+        my $t = $!view.defined && $!view.can('type') ?? ($!view.type // '').Str !! '';
+        dtype-from-sql($t);
+    }
+
+    #| pandas 的 `.cat`：只有 category dtype 才有，否则报错。
+    method cat(--> Duckula::CatAccessor) {
+        my $d = self.dtype;
+        die Duckula::X::Series.new(
+            reason => "Series '$!name' is not categorical (dtype '{$d.name}')"
+        ) unless $d.is-categorical;
+        my $s = self;
+        Duckula::CatAccessor.new(
+            col    => $!name,
+            dtype  => $d,
+            apply  => -> $e { $s.apply-expr($e) },
+        );
+    }
+
     #| 改类型（pandas 的 `astype` / Polars 的 `cast`）。
-    method cast(Str:D $type --> Duckula::Series) {
-        self!source-frame.cast($!name => $type).column($!name);
+    #| 既接受 SQL 类型串，也接受 Duckula::Dtype（nullable / category）。
+    method cast($type, Bool :$strict = False --> Duckula::Series) {
+        self!source-frame.cast($!name => $type, :$strict).column($!name);
     }
 
     #| `astype` 是 pandas 的拼法，`cast` 是 Polars 的；两个都留。
-    method astype(Str:D $type --> Duckula::Series) { self.cast($type) }
+    method astype($type, Bool :$strict = False --> Duckula::Series) {
+        self.cast($type, :$strict);
+    }
 
     # ============================================================
     # 元素级运算（v0.20.0）

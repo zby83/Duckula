@@ -1,0 +1,138 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Dtype;
+use Duckula::Expr;
+use Duckula::X::Frame;
+use Duckula::X::Series;
+
+# v0.30.0：dtype 系统
+#   nullable 类型：pandas 扩展 dtype（Int64）与 numpy 风格（int64）的 NA 策略
+#   Categorical：categories / ordered / cat.codes / 未知值映射为 NULL
+#   安全：类型名白名单，类别值走 sql-literal；惰性路径与 eager 语义一致
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+
+my $d = duckula;
+my $df = $d.sql(q[
+  select * from (values
+    (1, 10.0), (2, NULL), (3, 30.0)
+  ) t(id, amount)
+]);
+my $s = $df{'id'};
+
+# ---------------------------------------------------------------- dtype 工厂
+is dtype('Int64').sql-type, 'BIGINT', 'Int64 maps to BIGINT';
+ok dtype('Int64').nullable, 'pandas Int64 is nullable';
+nok dtype('int64').nullable, 'numpy int64 is non-nullable';
+is dtype('UInt32').sql-type, 'UINTEGER', 'UInt32 maps to UINTEGER';
+is dtype('Float32').sql-type, 'FLOAT', 'Float32 maps to FLOAT';
+is dtype('boolean').sql-type, 'BOOLEAN', 'pandas boolean maps to BOOLEAN';
+is dtype('datetime64[ns]').sql-type, 'TIMESTAMP', 'naive datetime maps to TIMESTAMP';
+is dtype('datetime64[ns, Asia/Shanghai]').sql-type, 'TIMESTAMPTZ',
+   'aware datetime maps to TIMESTAMPTZ';
+is dtype('datetime64[ns, Asia/Shanghai]').name, 'datetime64[ns, Asia/Shanghai]',
+   'aware datetime keeps the zone in its logical name';
+is dtype('DECIMAL(18,4)').sql-type, 'DECIMAL(18,4)', 'raw SQL type accepted';
+is dtype-from-sql('VARCHAR').name, 'string', 'physical VARCHAR reverse-maps to string';
+is dtype-from-sql('BIGINT').name, 'Int64', 'physical BIGINT reverse-maps to Int64';
+isa-ok dtype('Int64'), Duckula::Dtype, 'dtype() returns a Duckula::Dtype';
+is dtype('Int64').Str, 'Int64', 'Dtype stringifies to its logical name';
+ok dtype('category', categories => <a b>).is-categorical, 'category dtype detected';
+ok dtype('category').nullable, 'category is nullable by default';
+ok dtype('category', :ordered).ordered, 'ordered flag stored';
+
+# 注入形状：类型名没法绑定参数，必须挡在拼进 SQL 之前
+ok dies({ dtype('BIGINT; DROP TABLE x') }), 'statement-like type name rejected';
+ok dies({ dtype("VARCHAR'OR'1") }), 'quoted type name rejected';
+ok dies({ dtype('') }), 'empty type name rejected';
+ok dies({ dtype('datetime64[ns, x; DROP]') }), 'malformed time zone rejected';
+
+# ---------------------------------------------------------------- schema/dtype
+isa-ok $df.schema, Hash, 'Frame.schema returns a Hash';
+isa-ok $df.schema<id>, Duckula::Dtype, 'schema values are Dtype objects';
+is $df.schema<id>.name, 'Int32', 'schema reverse-maps INTEGER to Int32';
+is $df.dtypes<id>, 'INTEGER', 'dtypes still returns raw DuckDB type names';
+is $df.dtype-of('amount').name, 'DECIMAL(3,1)', 'dtype-of reverses DECIMAL';
+ok dies({ $df.dtype-of('nope') }), 'dtype-of checks column names';
+is $s.dtype.name, 'Int32', 'Series.dtype uses its source Frame schema';
+ok ~$df.info.contains('Dtype'), 'info() keeps its Dtype column';
+
+# ---------------------------------------------------------------- cast/dtype
+my $f32 = $df.cast('amount' => dtype('Float32'));
+is $f32.schema<amount>.name, 'Float32', 'cast with a Dtype object';
+is $f32.dtypes<amount>, 'FLOAT', 'cast maps to the physical FLOAT type';
+is-deeply $f32{'amount'}.to-list.Array, [10e0, Any, 30e0],
+          'cast keeps NULLs with a nullable dtype';
+is $df.cast('id' => 'VARCHAR').dtypes<id>, 'VARCHAR',
+   'raw SQL type strings still work in cast';
+is $df.astype('id' => 'VARCHAR').dtypes<id>, 'VARCHAR',
+   'Frame.astype alias works';
+is $df.lazy.cast('id' => 'VARCHAR').collect.dtypes<id>, 'VARCHAR',
+   'LazyFrame.cast works';
+is $df.lazy.astype('id' => 'VARCHAR').collect.dtypes<id>, 'VARCHAR',
+   'LazyFrame.astype alias works';
+
+# nullable 语义：小写 numpy 风格遇到 NA 报错，pandas 扩展 dtype 放行
+ok dies({ $df.cast('amount' => dtype('float64')) }),
+   'non-nullable dtype rejects NULLs';
+nok dies({ $df.cast('amount' => dtype('Float64')) }),
+    'nullable dtype accepts NULLs';
+ok dies({ $df.cast('amount' => dtype('Float64'), :strict) }),
+   ':strict forces the NULL check even for nullable dtypes';
+ok dies({ $df.lazy.cast('amount' => dtype('float64')).collect }),
+   'lazy path rejects NULLs for non-nullable dtype too';
+nok dies({ $df.lazy.cast('amount' => dtype('Float64')).collect }),
+    'lazy path accepts NULLs for nullable dtype';
+
+is $s.astype('Int64').dtype.name, 'Int64', 'Series.astype accepts alias';
+isa-ok $s.cast(dtype('Int64')), Duckula::Series, 'Series.cast accepts Dtype';
+ok dies({ $s.cat }), 'Series.cat rejects non-categorical dtype';
+
+# ---------------------------------------------------------------- Categorical
+my $cat-df = $d.sql(q[
+  select * from (values ('a', 1), ('b', 2), ('c', 3)) t(label, id)
+]);
+my $cat = $cat-df.cast('label' => dtype('category', categories => <b a c>));
+is-deeply $cat{'label'}.cat.categories.Array, ['b', 'a', 'c'],
+          'explicit categories keep their given order';
+is-deeply $cat{'label'}.cat.codes.to-list.Array, [1, 0, 2],
+          'cat.codes follows the category order';
+nok $cat{'label'}.cat.ordered, 'category is unordered by default';
+
+my $cat-s = $cat-df{'label'}.astype(
+    dtype('category', categories => <a b>, ordered => True));
+is-deeply $cat-s.cat.codes.to-list.Array, [0, 1, Any],
+          'unknown categories map to NULL (pandas behaviour)';
+ok $cat-s.cat.ordered, 'ordered flag survives cast';
+is-deeply $cat-s.to-list.Array, ['a', 'b', Any],
+          'unknown values become NULL in the column itself';
+
+my $inferred = $cat-df.cast('label' => dtype('category'));
+is-deeply $inferred{'label'}.cat.categories.Array, ['a', 'b', 'c'],
+          'categories inferred from data when not supplied';
+is-deeply $inferred{'label'}.cat.codes.to-list.Array, [0, 1, 2],
+          'inferred categories produce sequential codes';
+
+# 类别值里有引号：必须走 sql-literal，不能拼进 CASE 当 SQL
+my $quoted = $d.sql(q[select * from (values ('a', 1), ('b''c', 2)) t(label, id)]);
+my $qcat = $quoted.cast('label' => dtype('category', categories => ["b'c", 'a']));
+is-deeply $qcat{'label'}.cat.codes.to-list.Array, [1, 0],
+          'quotes in category values are escaped as literals';
+nok dies({ $quoted.cast('label' => dtype('category', categories => ["'); DROP TABLE x"])) }),
+    'category values never break out of the SQL literal';
+
+# 惰性路径：声明的 dtype 在 collect 后贴回 Frame
+my $lf = $cat-df.lazy.cast(
+    'label' => dtype('category', categories => <a b c>, ordered => True));
+isa-ok $lf.schema<label>, Duckula::Dtype, 'LazyFrame.schema returns Dtype objects';
+is-deeply $lf.collect{'label'}.cat.codes.to-list.Array, [0, 1, 2],
+          'lazy categorical codes match eager result';
+ok $lf.collect{'label'}.cat.ordered, 'ordered flag survives collect';
+is $lf.collect.schema<label>.name, 'category', 'dtype metadata attached on collect';
+
+done-testing;

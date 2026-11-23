@@ -17,6 +17,7 @@ use Duckula::Arrow;
 use Duckula::Write;
 use Duckula::FrameOps;
 use Duckula::TimeSeries;
+use Duckula::Dtype;
 use Duckula::X::Frame;
 
 #| DuckDB 里「Raku 没有原生对应类型、被驱动解码成十进制字符串」的类型。
@@ -46,6 +47,11 @@ class Duckula::Frame {
     #| 空 List 表示没有 key，跨 Frame 的逐行运算仍被拒绝。
     has List $.index-cols = ();
 
+    #| 用户显式声明的逻辑 dtype（v0.30.0）。物理类型仍由 DuckDB 决定，
+    #| 这里只记住 nullable / categories 这类 SQL 里没有的语义。派生时
+    #| 原样带过去，cast 时按列更新。
+    has Hash $!dtype-meta = {};
+
     has $!result;
     has Bool $!materialized = False;
     has Bool $!names-known = False;
@@ -53,10 +59,11 @@ class Duckula::Frame {
     has @!rows;
 
     #| 内部构造：允许把已执行好的 Result 一并交进来，避免二次执行。
-    submethod BUILD(:$!session, Str :$relation-sql!, :$result, :$index-cols) {
+    submethod BUILD(:$!session, Str :$relation-sql!, :$result, :$index-cols, :$dtype-meta) {
         $!relation-sql = $relation-sql.trim.subst(/ ';' $ /, '').trim;
         $!result = $result;
         $!index-cols = $index-cols.defined ?? $index-cols.List !! ();
+        $!dtype-meta = $dtype-meta.defined ?? $dtype-meta.Hash !! {};
     }
 
     method !materialize(--> Nil) {
@@ -362,12 +369,18 @@ class Duckula::Frame {
     #| 需要造下游 Frame，但不能 `use Duckula::Frame`（会与 Frame 的
     #| `use Duckula::GroupBy` 形成预编译循环）。有了这个方法，它们只要
     #| `$frame.derived($sql)`，一个类型名都不用写。
-    method derived(Str:D $sql --> Duckula::Frame) {
+    method derived(Str:D $sql, Hash :$dtype-meta --> Duckula::Frame) {
         Duckula::Frame.new(
             session    => $!session,
             relation-sql => $sql,
             index-cols => $!index-cols,
+            dtype-meta => $dtype-meta.defined ?? $dtype-meta !! $!dtype-meta,
         );
+    }
+
+    #| 给 collect 出来的 Frame 贴上惰性路径声明的 dtype 元数据。
+    method with-dtype-meta(Hash:D $meta --> Duckula::Frame) {
+        self.derived($!relation-sql, :dtype-meta($meta));
     }
 
     #| 取一列，返回 Series（ColumnView 的薄包装，零拷贝）。
@@ -386,7 +399,10 @@ class Duckula::Frame {
 
         my List $views = $res.column-views.List;
 
-        Duckula::Series.new(name => $name, view => $views[$idx], result => $res, frame => self);
+        Duckula::Series.new(
+            name => $name, view => $views[$idx], result => $res, frame => self,
+            dtype => $!dtype-meta{$name},
+        );
     }
 
     # ---------------------------------------------------------------- 逻辑索引
@@ -987,7 +1003,7 @@ class Duckula::Frame {
     #| 没提到的列原样保留。类型名过白名单（见 `Duckula::Clean::check-type-name`）：
     #| `CAST(x AS ...)` 里的类型不能参数绑定，只能拼文本，所以必须校验。
     #| 表达式级的转换用 `col('x').cast('BIGINT')`。
-    multi method cast(*@maps --> Duckula::Frame) {
+    multi method cast(*@maps, Bool :$strict = False --> Duckula::Frame) {
         my @names = self.names;
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
         my @pairs = as-pairs($map, 'cast');
@@ -995,22 +1011,32 @@ class Duckula::Frame {
         die Duckula::X::Frame.new(reason => 'cast needs at least one column')
             unless @pairs.elems;
 
-        my %type-of;
+        my %target;
         for @pairs -> $p {
             my Str $c = $p.key.Str;
             need-cols(($c,), @names, 'cast');
-            %type-of{$c} = check-type-name($p.value.Str);
+            my $d = as-dtype($p.value);
+            %target{$c} = resolve-dtype($!session, $!relation-sql, $c, $d);
+            check-dtype-nulls($!session, $!relation-sql, $c, %target{$c}, :$strict);
         }
 
         my @items = @names.map(-> $c {
-            %type-of{$c}:exists
-                ?? 'CAST(' ~ quote-ident($c) ~ ' AS ' ~ %type-of{$c} ~ ') AS '
-                 ~ quote-ident($c)
+            %target{$c}:exists
+                ?? cast-expr-for($c, %target{$c}) ~ ' AS ' ~ quote-ident($c)
                 !! quote-ident($c) ~ ' AS ' ~ quote-ident($c);
         });
 
+        my %meta = $!dtype-meta.Hash;
+        %meta{$_} = %target{$_} for %target.keys;
+
         self.derived('SELECT ' ~ @items.join(', ')
-                          ~ " FROM ({$!relation-sql}) AS __duckula_cast");
+                          ~ " FROM ({$!relation-sql}) AS __duckula_cast",
+                     :dtype-meta(%meta));
+    }
+
+    #| pandas 的拼法；语义与 cast 完全一致。
+    multi method astype(*@maps, Bool :$strict = False --> Duckula::Frame) {
+        self.cast(|@maps, :$strict);
     }
 
     #| 展开列表列（pandas / Polars 的 `explode`）。
@@ -1260,6 +1286,26 @@ class Duckula::Frame {
             %out{$row[0].Str} = $row[1].Str;
         }
         %out;
+    }
+
+    #| 列名 → Duckula::Dtype（v0.30.0）。`.dtypes` 仍是原始 DuckDB 类型串，
+    #| 这里补上 nullable / categories 这些逻辑语义；没有被 cast 声明过的列
+    #| 按物理类型反查一个 dtype。
+    method schema(--> Hash) {
+        my %out;
+        for self.dtypes.kv -> $c, $t {
+            my Str $name = $c.Str;
+            %out{$name} = $!dtype-meta{$name}.defined
+                ?? $!dtype-meta{$name}
+                !! dtype-from-sql($t.Str);
+        }
+        %out;
+    }
+
+    #| 单列的 dtype，列名走白名单。
+    method dtype-of(Str:D $name --> Duckula::Dtype) {
+        need-cols(($name,), self.names, 'dtype-of');
+        self.schema{$name};
     }
 
     #| 一页文字摘要，形状接近 pandas 的 `DataFrame.info()`。

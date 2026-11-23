@@ -45,9 +45,10 @@ use Duckula::Session;
 #|   $df.sort-index / .swaplevel    索引排序与层交换（v0.28.0）
 #|   $s.read-sql / $df.to-sql       SQL 库读写，attach 外部 DuckDB（v0.29.0）
 #|   $s.dt.tz-localize / .to-period 时区与 Period（v0.29.0）
+#|   $df.schema / $s.dtype / $s.cat.codes nullable 类型与 Categorical（v0.30.0）
 unit module Duckula;
 
-our $VERSION = '0.29.0';
+our $VERSION = '0.30.0';
 
 my Duckula::Session $default;
 

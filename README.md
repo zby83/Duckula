@@ -291,6 +291,21 @@ say $ts.dt.to-period('M').to-list;                    # 周期起点
 say $ts.dt.period-end('M').to-list;                   # 周期终点（最后一秒）
 say $ts.dt.period-ordinal('Q').to-list;               # 季序号
 say $df.with-column(col('ts').to-period('M').alias('month')).rows;
+
+# 30. dtype 系统：nullable 类型与 Categorical（v0.30.0）
+say $df.dtypes;                             # 原始 DuckDB 类型串（老 API 不变）
+say $df.schema;                             # 列名 → Duckula::Dtype
+say $df.dtype-of('id').name;                # Int32
+say $df{'id'}.dtype.gist;                   # Series 的 dtype
+say $df.cast('amount' => dtype('Float32')){'amount'}.to-list;
+say $df.astype('id' => 'VARCHAR').rows;     # Frame 也有 astype 别名
+# 'int64' 遇到 NULL 报错；'Int64' 允许 NULL；:strict 强制检查
+say $df.cast('amount' => dtype('Int64'), :strict).rows;
+my $cat = $df.cast('label' => dtype('category', categories => <a b>, :ordered));
+say $cat{'label'}.cat.categories;           # [a b]
+say $cat{'label'}.cat.codes.to-list;        # 按 categories 顺序编码，未知值 → NULL
+say $cat{'label'}.cat.ordered;              # True
+say $df.lazy.cast('label' => dtype('category')).collect{'label'}.cat.codes.to-list;
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -362,6 +377,14 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.30.0**：dtype 系统。新增 `Duckula::Dtype`：`dtype()` 接受 pandas/numpy
+  别名、带时区的 `datetime64[ns, Zone]` 与原始 DuckDB 类型名；`.schema` /
+  `.dtype-of` / `Series.dtype` 返回带 `nullable` / `categories` / `ordered`
+  的 dtype 对象（`.dtypes` 仍返回原始类型串，老 API 不变）。小写 numpy 风格
+  dtype 在 cast 时真的检查 NULL，`Int64` 等扩展 dtype 放行，`:strict` 可强制
+  检查。Categorical 物理存 VARCHAR，`cat.categories` / `cat.ordered` /
+  `cat.codes` 提供编码，类别未指定时从数据推断；eager 与 lazy 语义一致，
+  类别值走 `sql-literal` 防注入。共 1473 项回归测试。
 - **v0.29.0**：SQL 库读写与时区/Period。`read-sql` / `read-sql-table` /
   `scan-sql-table` 走 DuckDB 原生 `ATTACH` 外部 `.duckdb` 库（不用扩展），
   `to-sql` 对齐 pandas 的 `if_exists` 三态（fail / replace / append），

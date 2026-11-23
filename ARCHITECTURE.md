@@ -1708,6 +1708,33 @@ bitmap 都会踩 DB::DuckDB 在 rakupp 上的既有解码缺陷，单列纯字�
 Windows 与 WSL MoarVM 均为 1415 项全绿；rakupp 新增 58 项全过，全量仍是
 HUGEINT / Arrow IPC / explode / `for |$s` 四处既有失败。
 
+### 8.30 dtype 系统：nullable 类型与 Categorical（v0.30.0）
+
+新模块 `Duckula::Dtype` 把 pandas 的两层类型信息分开装：**物理类型**仍是
+DuckDB 的 `DESCRIBE` 结果（`.dtypes` 保持原样），**逻辑 dtype** 是贴在列上的
+元数据（`.schema` / `.dtype-of` / `Series.dtype` 返回 `Duckula::Dtype`）。
+这样能补上 SQL 类型里没有的语义，又不碰执行路径 —— 所有计算照旧下推 DuckDB。
+
+`dtype($spec)` 接受三类写法：pandas 扩展 dtype（`Int64` / `Float32` /
+`boolean` / `string`，默认可空）、numpy 风格（`int64` / `float64` / `bool`，
+默认非空）、带时区的 `datetime64[ns, Asia/Shanghai]`（时区名过
+`check-tz`，物理类型 TIMESTAMPTZ）；没见过的字符串当原生 SQL 类型，
+仍过 `Clean::check-type-name` 的形态白名单。非空 dtype 在 cast 前会跑
+`SELECT count(*) FILTER (WHERE col IS NULL)` 真正检查，`:strict` 可让可空
+dtype 也检查；因此 `astype('int64')` 遇到 NA 报错而 `astype('Int64')` 放行的
+pandas 差异是实打实的，不是只改了个名字。
+
+Categorical 物理存 VARCHAR：cast 时用 `CASE ... IN (字面量...)` 把未知值
+变成 NULL（与 pandas `CategoricalDtype` 一致），类别顺序只存在 Dtype 元数据里。
+`.cat.codes` 由 `CASE WHEN col = 'x' THEN i ...` 现算，不加隐藏列、不改源表；
+类别没给时先 `SELECT DISTINCT CAST(col AS VARCHAR) ... ORDER BY 1` 推断。
+列值用 `sql-literal` 转义，列名用 `quote-ident`，类型名过白名单，注入形状
+挡在拼 SQL 之前。元数据通过 `Frame.derived` / `LazyFrame.!derive` 传播，
+`LazyFrame.collect` 时贴回结果 Frame，所以两条路径的 `.cat` / `.schema` 一致。
+
+`Frame` 与 `LazyFrame` 都有了 `astype` 别名；`Series.cast` / `.astype` 既接受
+字符串也接受 Dtype 对象。回归 `t/35-dtype.rakutest`（58 项），全量 1473 项。
+
 ---
 
 ## 9. SQL 入口与混合查询

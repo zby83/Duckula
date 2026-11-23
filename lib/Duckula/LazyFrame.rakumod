@@ -11,6 +11,7 @@ use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
 use Duckula::Plan;
+use Duckula::Dtype;
 use Duckula::Write;
 use Duckula::X::Frame;
 
@@ -37,17 +38,28 @@ class Duckula::LazyFrame {
     #| 声明式 key 列（v0.22.0）。只在元数据里，不改变 Plan 树。
     has List $.index-cols = ();
 
+    #| 声明式逻辑 dtype（v0.30.0），collect 时贴回 Frame。
+    has Hash $!dtype-meta = {};
+
     has @!names-cache;
     has Bool $!names-known = False;
+
+    # 私有属性不会被默认 BUILD 从 .new 的具名参数里填，必须自己接一下。
+    submethod BUILD(:$!session!, :$!plan!, :$index-cols, :$dtype-meta) {
+        $!index-cols = $index-cols.defined ?? $index-cols.List !! ();
+        $!dtype-meta = $dtype-meta.defined ?? $dtype-meta.Hash !! {};
+    }
 
     #| 已经收集好的 `Frame`（`collect` 的产物），只用来避免重复执行。
     method lazy(--> Duckula::LazyFrame) { self }
 
-    method !derive(Duckula::Plan:D $p, List :$index-cols --> Duckula::LazyFrame) {
+    method !derive(Duckula::Plan:D $p, List :$index-cols,
+                   Hash :$dtype-meta --> Duckula::LazyFrame) {
         Duckula::LazyFrame.new(
             session    => $!session,
             plan       => $p,
             index-cols => $index-cols.defined ?? $index-cols !! $!index-cols,
+            dtype-meta => $dtype-meta.defined ?? $dtype-meta !! $!dtype-meta,
         );
     }
 
@@ -80,6 +92,7 @@ class Duckula::LazyFrame {
             ?? $!session.sql($sql, |$params)
             !! $!session.sql($sql);
         $f = $f.set-index($!index-cols.List) if $!index-cols.elems;
+        $f = $f.with-dtype-meta($!dtype-meta) if $!dtype-meta.elems;
         $f;
     }
 
@@ -704,7 +717,7 @@ class Duckula::LazyFrame {
     }
 
     #| 改列类型（语义见 `Frame.cast`）。
-    multi method cast(*@maps --> Duckula::LazyFrame) {
+    multi method cast(*@maps, Bool :$strict = False --> Duckula::LazyFrame) {
         my @names = self.names;
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
         my @pairs = as-pairs($map, 'cast');
@@ -712,21 +725,48 @@ class Duckula::LazyFrame {
         die Duckula::X::Frame.new(reason => 'cast needs at least one column')
             unless @pairs.elems;
 
-        my %type-of;
+        my ($sql, $params) = self!compiled;
+        my %target;
         for @pairs -> $p {
             my Str $c = $p.key.Str;
             need-cols(($c,), @names, 'cast');
-            %type-of{$c} = check-type-name($p.value.Str);
+            my $d = as-dtype($p.value);
+            %target{$c} = resolve-dtype($!session, $sql, $c, $d, $params.List);
+            check-dtype-nulls($!session, $sql, $c, %target{$c}, $params.List, :$strict);
         }
 
         my @items = @names.map(-> $c {
-            %type-of{$c}:exists
-                ?? 'CAST(' ~ quote-ident($c) ~ ' AS ' ~ %type-of{$c} ~ ') AS '
-                 ~ quote-ident($c)
+            %target{$c}:exists
+                ?? cast-expr-for($c, %target{$c}) ~ ' AS ' ~ quote-ident($c)
                 !! quote-ident($c) ~ ' AS ' ~ quote-ident($c);
         });
 
-        self!derive(plan-project($!plan, items => @items.List));
+        my %meta = $!dtype-meta.Hash;
+        %meta{$_} = %target{$_} for %target.keys;
+        self!derive(plan-project($!plan, items => @items.List), :dtype-meta(%meta));
+    }
+
+    #| pandas 的拼法；语义与 cast 一致。
+    multi method astype(*@maps, Bool :$strict = False --> Duckula::LazyFrame) {
+        self.cast(|@maps, :$strict);
+    }
+
+    #| 列名 → Duckula::Dtype（v0.30.0），见 Frame.schema。
+    method schema(--> Hash) {
+        my ($sql, $params) = self!compiled;
+        my Str $q = 'DESCRIBE SELECT * FROM (' ~ $sql
+                  ~ ') AS __duckula_lazy_dtypes';
+        my $res = $params.elems
+            ?? $!session.conn.query($q, |$params.List)
+            !! $!session.conn.query($q);
+        my %out;
+        for $res.arrays.List -> $row {
+            my Str $name = $row[0].Str;
+            %out{$name} = $!dtype-meta{$name}.defined
+                ?? $!dtype-meta{$name}
+                !! dtype-from-sql($row[1].Str);
+        }
+        %out;
     }
 
     #| 展开列表列（语义见 `Frame.explode`）。unnest 是合法投影，进计划树。
