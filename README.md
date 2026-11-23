@@ -318,6 +318,10 @@ say $s.combine-first($t).to-list;                      # Series 按 key 补齐
 say $df.applymap(-> $v { $v * 2 }).rows;               # 逐元素映射
 say $df.set-index('id').verify_integrity;              # 重复标签报错，唯一返回 True
 say $df.set-index('id').reindex(1, 9, :fill(-1)).rows; # 缺失行补值
+
+# 32. Arrow IPC 在 rakupp 上也可用（v0.31.1）
+$df.arrow.write-ipc('out.arrow');        # C Data Interface → IPC 字节
+say $d.read-arrow('out.arrow').rows;     # 自往返； rakupp 下同样成立
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -389,6 +393,10 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.31.1**：Arrow IPC  rakupp 兼容。写出侧 `ArrayView.buffer/children` 与
+  读侧 `Bytes` 的指针统一归一化（`CArray[Pointer]` 在 rakupp 下返回
+  `CArray[int64]`），`DB::DuckDB` 同步升到 1.2.1；`t/14-arrow-ipc` 在
+  rakupp 下从写不出文件变为全绿。
 - **v0.31.0**：函数式与对齐长尾。新增 `merge_asof`（DuckDB 原生 ASOF JOIN 的
   backward/forward + `by` + tolerance，nearest 用距离排序兜底，eager/lazy
   同语义），`pipe`（Frame/LazyFrame/Series/GroupBy）、`combine-first`（按 key

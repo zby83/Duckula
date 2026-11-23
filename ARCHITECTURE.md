@@ -1768,6 +1768,26 @@ ASOF JOIN 不保证左表行序，SQL 末尾按 `on` 键（再按 `by` 键）排
 传播；现在统一走 `derived(:$index-cols)`。`derived` 因此新增 `:index-cols`
 具名参数。回归 `t/36-longtail.rakutest`（34 项），全量 1507 项。
 
+### 8.31.1 Arrow IPC 的 rakupp 指针归一化（v0.31.1）
+
+rakupp 的 NativeCall 在索引 `CArray[Pointer]` 时给出的是 `CArray[int64]`
+元素，而 MoarVM 给出 `Pointer`。此前 `DB::DuckDB::Arrow` 的 `Schema.column`
+把该元素直接塞进 `has Pointer $.addr`，`Duckula::ArrowIPC::ArrayView.buffer`
+也直接把它作为 `--> Pointer` 返回，于是 rakupp 下第一次 `write-ipc` 就在
+类型检查处失败（测试里表现为文件空、chunk "没产出"——其实是 schema 传完了、
+写消息前就崩了）。
+
+修复分两层：`DB::DuckDB` 1.2.1 在 `Column.buffer/children`、`Chunk.column`、
+`Schema.column` 和 import 出参处统一 `Pointer.new($raw.Int)`；Duckula 在
+`ArrayView.buffer/children`、`array-at` 做同样的归一化，并把
+`ArrowRead::Bytes` 的指针属性从 `Pointer[uint8]` 放宽成 `Pointer`
+（rakupp 的 `nativecast(Pointer[uint8], Buf)` 返回未参数化 Pointer）。
+顺手去掉 `DB::DuckDB` 源码里的 UTF-8 BOM——rakupp 不接受 BOM。
+
+结果：rakupp 下 `t/14-arrow-ipc.rakutest` 38 项全过（此前 3 项失败），
+`t/20-arrow-cache` 只剩嵌套容器渲染这一处既有失败；`t/17-arrow-read`
+则推进到更后面的 Appender 列表写入差异。MoarVM 两端全量 1507 项仍全绿。
+
 ---
 
 ## 9. SQL 入口与混合查询

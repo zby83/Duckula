@@ -52,7 +52,10 @@ class Bytes {
     has Int $.len;
 
     has CArray[uint8] $!ca;
-    has Pointer[uint8] $!ptr;
+    # rakupp 的 nativecast(Pointer[uint8], Buf) 产出未参数化的 Pointer，
+    # 赋值到 Pointer[uint8] 属性会类型检查失败；两种后端都按 Pointer 存，
+    # 带类型的 .add 由 nativecast 的返回值自己提供。
+    has Pointer $!ptr;
 
     submethod TWEAK() {
         $!len = $!buf.elems - $!base unless $!len.defined;

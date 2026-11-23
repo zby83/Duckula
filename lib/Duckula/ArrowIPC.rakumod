@@ -231,7 +231,11 @@ class ArrayView {
         my $base = $!arr.buffers;
         return Pointer unless $base.defined && $base.Int;
         return Pointer if $j >= $!arr.n-buffers;
-        nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $j))[0] // Pointer;
+        my $raw = nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $j))[0];
+        return Pointer unless $raw.defined && $raw.Int;
+        # rakupp 把 CArray[Pointer] 的元素读成 CArray[int64]，MoarVM 读成
+        # Pointer；统一回真正的 Pointer 再走 Pointer 类型的返回槽。
+        Pointer.new($raw.Int);
     }
 
     method children(--> List) {
@@ -239,7 +243,8 @@ class ArrayView {
         return () unless $base.defined && $base.Int;
         my @kids;
         for ^$!arr.n-children -> int $i {
-            my $p = nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $i))[0];
+            my $raw = nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $i))[0];
+            my $p = Pointer.new($raw.Int);
             @kids.push: ArrayView.new(arr => nativecast(ArrowArray, $p));
         }
         @kids.List;
@@ -286,7 +291,8 @@ sub array-at($chunk, @path --> ArrowArray) {
     my $arr = nativecast(ArrowArray, $chunk.addr);
     for @path -> $k {
         my $kids = nativecast(CArray[Pointer], $arr.children);
-        $arr = nativecast(ArrowArray, $kids[$k]);
+        my $raw = $kids[$k];
+        $arr = nativecast(ArrowArray, Pointer.new($raw.Int));
     }
     $arr;
 }

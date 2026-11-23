@@ -47,9 +47,10 @@ use Duckula::Session;
 #|   $s.dt.tz-localize / .to-period 时区与 Period（v0.29.0）
 #|   $df.schema / $s.dtype / $s.cat.codes nullable 类型与 Categorical（v0.30.0）
 #|   $df.merge-asof / .combine-first / .pipe   近似连接与函数式长尾（v0.31.0）
+#|   Arrow IPC 写/读在 rakupp 下的指针归一化（v0.31.1）
 unit module Duckula;
 
-our $VERSION = '0.31.0';
+our $VERSION = '0.31.1';
 
 my Duckula::Session $default;
 
