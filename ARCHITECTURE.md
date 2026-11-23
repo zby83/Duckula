@@ -1732,6 +1732,10 @@ Categorical 物理存 VARCHAR：cast 时用 `CASE ... IN (字面量...)` 把未�
 挡在拼 SQL 之前。元数据通过 `Frame.derived` / `LazyFrame.!derive` 传播，
 `LazyFrame.collect` 时贴回结果 Frame，所以两条路径的 `.cat` / `.schema` 一致。
 
+顺带把 `Frame.info` 与非空检查里的 `count()` 包成 `CAST(... AS VARCHAR)`：
+DuckDB 把 count 标成 nullable BIGINT，rakupp 上 DB::DuckDB 的 bitmap 解码会崩，
+`deserialize → .Int` 回整数能绕开这个既有缺陷（与 §8.29 的 `list-dbs` 同因）。
+
 `Frame` 与 `LazyFrame` 都有了 `astype` 别名；`Series.cast` / `.astype` 既接受
 字符串也接受 Dtype 对象。回归 `t/35-dtype.rakutest`（58 项），全量 1473 项。
 

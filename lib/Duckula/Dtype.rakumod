@@ -188,8 +188,10 @@ our sub resolve-dtype($session, Str:D $source-sql, Str:D $col,
 our sub check-dtype-nulls($session, Str:D $source-sql, Str:D $col,
                           Duckula::Dtype:D $d, @params = (), Bool:D :$strict = False --> Nil) is export {
     return unless $strict || !$d.nullable;
-    my Str $q = 'SELECT count(*) FILTER (WHERE ' ~ quote-ident($col) ~ ' IS NULL) '
-              ~ 'FROM (' ~ $source-sql ~ ') AS __duckula_dtype_nulls';
+    # count() 是 nullable BIGINT，rakupp 上有 bitmap 解码缺陷；VARCHAR 稳定。
+    my Str $q = 'SELECT CAST(count(*) FILTER (WHERE ' ~ quote-ident($col)
+              ~ ' IS NULL) AS VARCHAR) FROM (' ~ $source-sql
+              ~ ') AS __duckula_dtype_nulls';
     my $res = @params.elems
         ?? $session.conn.query($q, |@params.List)
         !! $session.conn.query($q);

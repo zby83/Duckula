@@ -1313,10 +1313,14 @@ class Duckula::Frame {
     #| 同一条 SELECT 里算完，只有类型来自额外的 DESCRIBE。
     method info(--> Str) {
         my List $names = self.names;
+        # count() 是 nullable BIGINT，rakupp 上 DB::DuckDB 的 bitmap 解码有
+        # 既有缺陷（见 §8.29 的 list-dbs）；转成 VARCHAR 再 .Int 两端都稳。
         my @counts = $names.kv.map(-> $i, $n {
-            'count(' ~ quote-ident($n) ~ ') AS ' ~ quote-ident("__nn_$i")
+            'CAST(count(' ~ quote-ident($n) ~ ') AS VARCHAR) AS '
+              ~ quote-ident("__nn_$i")
         });
-        my Str $q = 'SELECT count(*) AS ' ~ quote-ident('__duckula_n')
+        my Str $q = 'SELECT CAST(count(*) AS VARCHAR) AS '
+                  ~ quote-ident('__duckula_n')
                   ~ (@counts.elems ?? ', ' ~ @counts.join(', ') !! '')
                   ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_info';
         my @row = $!session.conn.query($q).arrays.List[0].List;
