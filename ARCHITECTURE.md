@@ -1788,6 +1788,41 @@ rakupp 的 NativeCall 在索引 `CArray[Pointer]` 时给出的是 `CArray[int64]
 `t/20-arrow-cache` 只剩嵌套容器渲染这一处既有失败；`t/17-arrow-read`
 则推进到更后面的 Appender 列表写入差异。MoarVM 两端全量 1507 项仍全绿。
 
+### 8.32 Arrow::IPC 拆包：驱动无关的 FlatBuffers 编解码（v0.32.0）
+
+此前 `Duckula::ArrowIPC`（1008 行）与 `Duckula::ArrowRead`（1170 行）把三件
+不同的事混在一个模块里：FlatBuffers 编解码、Arrow C Data Interface 的视图
+适配、以及 DuckDB 类型映射 / 建表灌数据。结果是 Rakuish 或 DB::DuckDB 要用
+Arrow IPC 就得依赖整个 Duckula。
+
+v0.32.0 把前两件抽成独立发行包 **`Arrow::IPC` 0.1.0**（`C:/Users/Admin/Arrow-IPC`）：
+
+| 独立包模块 | 内容 | 依赖 |
+|---|---|---|
+| `Arrow::IPC::FlatBuf` | 小端 FlatBuffers 构造器（table/vector/string/对齐） | `NativeCall` |
+| `Arrow::IPC::Format` | Arrow format 串 <-> Type union 标签 | 无 |
+| `Arrow::IPC::CData` | ArrowArray/ArrowSchema 的 CStruct + 鸭子视图 + 指针归一化 | `NativeCall` |
+| `Arrow::IPC::Write` | schema/record/dictionary batch + footer + `emit-ipc` | 上面三个 |
+| `Arrow::IPC::Read` | `Bytes`/`Tbl`/`AField` + 嵌套列解码 + `decode-ipc` | Format |
+
+独立包**不 use DB::DuckDB / Duckula**：写侧靠鸭子接口
+（`.schema` / `.chunks(&code)` / `.column($i)` / `.buffer($j)`），读侧输出
+Arrow format 串而非 DuckDB 类型串。CStruct 声明是 Arrow 标准布局，不属于
+任何驱动，所以可以安全地放在独立包里——rakupp 的 `CArray[Pointer]` 归一化
+也随 `CData` / `Bytes` 一起搬过去，行为不变。
+
+Duckula 侧只剩两层薄适配（合计 337 行，原 2178 行）：
+
+- `Duckula::ArrowIPC`（17 行）：`write-ipc` / `ipc-buf` / `parse-format` 转发；
+- `Duckula::ArrowRead`（320 行）：`duck-type`（Arrow format -> DuckDB 类型，
+  含 list/struct/map 递归）、`render`/`cell`（DuckDB 容器字面量）、
+  `read-arrow`（CREATE TEMP TABLE + Appender）、解码缓存。
+
+`Session` / `Frame` / `Arrow` 的公开 API 完全不变。回归
+`t/01-ipc.rakutest`（29 项，只 use `Arrow::IPC`）、
+`t/02-write.rakutest`（12 项，用真实 C-data 视图），
+Duckula 全量 1507 项保持全绿——包括 pyarrow 互操作。
+
 ---
 
 ## 9. SQL 入口与混合查询

@@ -48,9 +48,10 @@ use Duckula::Session;
 #|   $df.schema / $s.dtype / $s.cat.codes nullable 类型与 Categorical（v0.30.0）
 #|   $df.merge-asof / .combine-first / .pipe   近似连接与函数式长尾（v0.31.0）
 #|   Arrow IPC 写/读在 rakupp 下的指针归一化（v0.31.1）
+#|   Arrow IPC 编解码拆到独立 Arrow::IPC 包，Duckula 只留类型映射与灌表（v0.32.0）
 unit module Duckula;
 
-our $VERSION = '0.31.1';
+our $VERSION = '0.32.0';
 
 my Duckula::Session $default;
 

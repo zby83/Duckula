@@ -334,8 +334,13 @@ Arrow IPC 的字节由 Duckula 自己编码（一个最小 FlatBuffers 构造器
 Message/Schema/File 布局），**不需要 DuckDB 的 `arrow` 扩展**。覆盖基本类型、
 decimal、date/time/timestamp、list/struct/map、BLOB 以及 ENUM（走 DictionaryBatch）。
 
-读侧（`Duckula::ArrowRead`）是同一套词汇表反着用：FlatBuffers 的 `Type` union 先
-翻译成 Arrow format 字符串，再交给写侧的 `parse-format` 归一，所以解码分支与编码
+FlatBuffers 编解码本身已经拆成独立包 **`Arrow::IPC`**（v0.1.0），不依赖
+DuckDB 或 Duckula；Duckula 只保留 DuckDB 类型映射、临时表创建与 Appender
+灌入这一层薄适配。Rakuish / DB::DuckDB 要用 Arrow IPC，直接依赖 `Arrow::IPC`
+即可。
+
+读侧是同一套词汇表反着用：FlatBuffers 的 `Type` union 先
+翻译成 Arrow format 字符串，再交给 `parse-format` 归一，所以解码分支与编码
 分支一一对称。DuckDB 没有内置的 `read_arrow`（`arrow` 扩展没有 mingw 构建），因此
 这里走「解码成 Raku 值 → `CREATE TEMP TABLE` → Appender 灌入」：没有裸指针、没有
 废弃的 `duckdb_arrow_array_scan`，每个不支持的类型都能报出**列名 + Arrow 类型**。
@@ -393,6 +398,7 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.32.0**：Arrow IPC 拆成独立 `Arrow::IPC` 包；Duckula 变为类型映射 + 灌表薄适配，行为不变。
 - **v0.31.1**：Arrow IPC  rakupp 兼容。写出侧 `ArrayView.buffer/children` 与
   读侧 `Bytes` 的指针统一归一化（`CArray[Pointer]` 在 rakupp 下返回
   `CArray[int64]`），`DB::DuckDB` 同步升到 1.2.1；`t/14-arrow-ipc` 在
