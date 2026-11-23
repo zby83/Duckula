@@ -1,0 +1,171 @@
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::Stats;
+
+# 统计与 top-n（v0.25.0）
+#
+# 覆盖：Series corr/cov/skew/kurt/nlargest/nsmallest、跨 Frame 按 key 对齐、
+# 散布矩阵与协方差矩阵、spearman、keep 三种模式、eager/lazy 一致、错误路径。
+
+my $d = duckula;
+
+sub rows($x)  { $x.rows.Array }
+sub lrows($x) { $x.collect.rows.Array }
+sub near($a, $b, $eps = 1e-9) {
+    $a.defined && $b.defined && abs(($a - $b).Num) < $eps;
+}
+
+my $f = $d.sql(q{select * from (values (1,10,2),(2,20,4),(3,30,5),(4,40,7)) as t(id,a,b)});
+my $a = $f{'a'};
+my $b = $f{'b'};
+
+# ------------------------------------------------------------ Series 相关与协方差
+
+ok near($a.corr($b), 0.9922778767136677e0), 'Series.corr pearson';
+ok near($a.cov($b), 26.666666666666668e0), 'Series.cov 样本协方差（ddof=1）';
+ok near($a.cov($b, ddof => 0), 20e0), 'Series.cov 总体协方差（ddof=0）';
+ok near($a.corr($b, method => 'spearman'), 1e0), 'Series.corr spearman 单调数据为 1';
+ok near($a.corr($a), 1e0), '自相关为 1';
+ok near($a.cov($a), $a.var), '自协方差等于方差';
+
+throws-like { $a.cov($b, ddof => 2) }, Duckula::X::Frame,
+    'cov 拒绝 ddof 不为 0/1';
+throws-like { $a.corr($b, method => 'kendall') }, Duckula::X::Frame,
+    'corr 拒绝未实现的方法';
+
+# ------------------------------------------------------------ Series 分布
+
+my $u = $d.sql(q{select * from (values (1),(2),(3),(4),(5)) as t(x)}){'x'};
+ok near($u.skew, 0e0), 'Series.skew 对称分布为 0';
+ok near($u.kurt, -1.2e0), 'Series.kurt 超额峰度（1..5 均匀）';
+ok near($a.skew, 0e0), 'Series.skew 等差数列为 0';
+ok $a.kurt.defined, 'Series.kurt 有值';
+
+my $one = $d.sql(q{select 1 as x}){'x'};
+ok $one.kurt === Any || !$one.kurt.defined, '单行 kurt 为 NULL（pandas 同）';
+
+# ------------------------------------------------------------ Series top-n
+
+my $t = $d.sql(q{select * from (values (1,5),(2,5),(3,3),(4,8)) as t(id,v)});
+my $sv = $t{'v'};
+is-deeply $sv.nlargest(2).to-list.Array, [8, 5], 'Series.nlargest 降序';
+is-deeply $sv.nsmallest(2).to-list.Array, [3, 5], 'Series.nsmallest 升序';
+is $sv.nlargest(2).name, 'v', 'top-n 保持列名';
+is $sv.nlargest(2).sum, 13, 'top-n 返回的仍是 raw Series（可聚合）';
+is $sv.nlargest(0).elems, 0, 'nlargest(0) 空结果';
+
+my $tie = $d.sql(q{select * from (values (1,10),(2,10),(3,1)) as t(id,v)});
+is-deeply $tie{'id'}.sort.Array, [1, 2, 3], 'tie Frame 数据就绪';
+
+# ------------------------------------------------------------ 跨 Frame 按 key 对齐
+
+my $g = $d.sql(q{select * from (values (2,5),(1,7),(4,9)) as t(id,a)}).set-index('id');
+my $h = $d.sql(q{select * from (values (1,10),(2,20),(3,30)) as t(id,b)}).set-index('id');
+ok near($g{'a'}.corr($h{'b'}), -1e0), '跨 Frame 相同 key 按 key 对齐求相关';
+ok near($g{'a'}.cov($h{'b'}), -10e0), '跨 Frame 按 key 对齐求协方差';
+ok near($g{'a'}.corr($h{'b'}, method => 'spearman'), -1e0),
+    '跨 Frame spearman 也走对齐';
+
+throws-like { $a.corr($d.sql(q{select 1 as x}){'x'}) }, Duckula::X::Series,
+    '没有 key 的跨 Frame 相关被拒绝';
+my $other-key = $d.sql(q{select * from (values (1,2)) as t(other,x)})
+                  .set-index('other');
+throws-like { $g{'a'}.corr($other-key{'x'}) }, Duckula::X::Series,
+    'key 名不同的跨 Frame 相关被拒绝';
+
+my $d2 = Duckula::Session.new;
+my $h2 = $d2.sql(q{select * from (values (1,10)) as t(id,b)}).set-index('id');
+throws-like { $g{'a'}.corr($h2{'b'}) }, Duckula::X::Series,
+    '跨 session 的相关被拒绝';
+
+# ------------------------------------------------------------ Frame 相关矩阵
+
+my $cm = $f.corr;
+is-deeply $cm.names.Array, ['index', 'id', 'a', 'b'], '相关矩阵列名';
+is-deeply $cm.index-cols.Array, ['index'], '相关矩阵首列声明为 key';
+is-deeply $cm.reindex('a').rows.Array, ([[ 'a', 0.9999999999999999e0,
+                                          0.9999999999999999e0,
+                                          0.9922778767136677e0 ],]),
+    '相关矩阵可按行标签 reindex';
+ok near(rows($cm)[0][1], 1e0), '相关矩阵对角线为 1';
+ok near(rows($cm)[0][3], rows($cm)[2][1]), '相关矩阵对称';
+
+is-deeply $f.corr(columns => <a b>).names.Array, ['index', 'a', 'b'],
+    'corr 可指定列';
+ok near(rows($f.corr(method => 'spearman'))[0][3], 1e0), 'spearman 矩阵';
+throws-like { $f.corr(columns => 'nope') }, Duckula::X::Frame,
+    'corr 拒绝不存在的列';
+throws-like { $f.corr(method => 'kendall') }, Duckula::X::Frame,
+    'corr 矩阵拒绝未知方法';
+
+# 行标签撞名时自动改名
+my $with-index = $d.sql(q{select * from (values (1,10)) as t(index,a)});
+is-deeply $with-index.corr.names.Array, ['index_', 'index', 'a'],
+    '原表已有 index 列时行标签自动改名';
+
+# ------------------------------------------------------------ Frame 协方差矩阵
+
+my $vm = $f.cov(columns => <a b>);
+is-deeply $vm.names.Array, ['index', 'a', 'b'], '协方差矩阵列名';
+ok near(rows($vm)[0][2], 26.666666666666668e0), '协方差矩阵值';
+ok near(rows($f.cov(columns => <a b>, ddof => 0))[0][2], 20e0),
+    '协方差矩阵 ddof=0';
+ok near(rows($vm)[0][2], rows($vm)[1][1]), '协方差矩阵对称';
+
+# ------------------------------------------------------------ Frame skew / kurt
+
+is-deeply $f.skew(columns => <a b>).names.Array, ['a', 'b'],
+    'skew 返回单行 Frame，列名保持原样';
+ok near($f.skew(columns => <a>).rows[0][0], 0e0), 'Frame.skew 值';
+ok near($f.kurt(columns => <a>).rows[0][0], -1.2e0), 'Frame.kurt 值';
+throws-like { $f.skew(columns => 'nope') }, Duckula::X::Frame,
+    'skew 拒绝不存在的列';
+
+# ------------------------------------------------------------ Frame top-n
+
+my $ft = $d.sql(q{select * from (values (1,10,5),(2,20,5),(3,30,3),(4,40,8)) as t(id,a,v)});
+is-deeply rows($ft.nlargest(2, 'v')), [[4,40,8], [1,10,5]],
+    'nlargest 按列降序、first 破平局';
+is-deeply rows($ft.nsmallest(2, 'v')), [[3,30,3], [1,10,5]],
+    'nsmallest 按列升序、first 破平局';
+is-deeply rows($ft.nlargest(2, 'v', keep => 'last')), [[4,40,8], [2,20,5]],
+    'keep=last 取同值中扫描序靠后的行';
+is-deeply rows($ft.nlargest(3, 'v', keep => 'all')).elems, 3,
+    'keep=all 保留并列';
+is-deeply rows($ft.nlargest(0, 'v')), [], 'nlargest(0) 空结果';
+
+my $multi = $d.sql(q{select * from (values (1,'x',5),(2,'x',5),(3,'x',3),(4,'y',8)) as t(id,g,v)});
+is-deeply rows($multi.nlargest(3, <g v>)),
+    [[4,'y',8], [1,'x',5], [2,'x',5]],
+    '多列排序：先 g 后 v，同值按扫描序';
+is-deeply rows($ft.nlargest(2)), [[4,40,8], [3,30,3]],
+    '不给 columns 时按全部列排序';
+throws-like { $ft.nlargest(2, 'nope') }, Duckula::X::Frame,
+    'nlargest 拒绝不存在的列';
+throws-like { $ft.nlargest(-1, 'v') }, Duckula::X::Frame,
+    'nlargest 拒绝负数';
+throws-like { $ft.nlargest(2, 'v', keep => 'middle') }, Duckula::X::Frame,
+    'nlargest 拒绝未知 keep';
+
+# ------------------------------------------------------------ eager / lazy 一致
+
+my $l = $f.lazy;
+is-deeply lrows($l.corr), rows($f.corr), 'lazy corr 与 eager 一致';
+is-deeply $l.corr.collect.index-cols.Array, ['index'],
+    'lazy corr 的 key 声明传播到 collect 结果';
+is-deeply lrows($l.cov(columns => <a b>)), rows($f.cov(columns => <a b>)),
+    'lazy cov 与 eager 一致';
+is-deeply lrows($l.skew(columns => <a b>)), rows($f.skew(columns => <a b>)),
+    'lazy skew 与 eager 一致';
+is-deeply lrows($l.kurt(columns => <a b>)), rows($f.kurt(columns => <a b>)),
+    'lazy kurt 与 eager 一致';
+is-deeply lrows($l.nlargest(2, 'a')), rows($f.nlargest(2, 'a')),
+    'lazy nlargest 与 eager 一致';
+is-deeply lrows($l.nsmallest(2, 'a')), rows($f.nsmallest(2, 'a')),
+    'lazy nsmallest 与 eager 一致';
+is-deeply lrows($f.filter(col('id') > 1).lazy.corr),
+    rows($f.filter(col('id') > 1).corr),
+    '带 filter 的 lazy 统计与 eager 一致';
+
+done-testing;

@@ -1457,6 +1457,43 @@ NULL，用 `coalesce(CAST(key AS VARCHAR), 'All')` 补成 'All'（代价是 key 
 
 回归 `t/26-group-sugar.rakutest`（47 项）；双端各 1083 项全绿。
 
+### 8.23 统计函数与 top-n（v0.25.0）
+
+补齐 pandas 覆盖矩阵第 4 块。DuckDB 原生提供 `corr` / `covar_samp` /
+`covar_pop` / `skewness` / `kurtosis`，所以这层主要是语义对齐和 SQL 构件。
+
+| API | 语义 |
+|---|---|
+| `Series.corr($other, :$method)` | pearson（默认）/ spearman；跨 Frame 要有相同 `set-index` key |
+| `Series.cov($other, :$ddof)` | 样本协方差，`:ddof(0)` 为总体 |
+| `Series.skew` / `.kurt` | 偏度 / 超额峰度（DuckDB 的 `kurtosis` 即 pandas `excess=True`） |
+| `Series.nlargest/nsmallest($n, :$keep)` | 返回仍是 raw ColumnView 的 Series |
+| `Frame.corr/cov(:$columns, :$method, :$ddof)` | N×N 矩阵，首列行标签并 `set-index` |
+| `Frame.skew/kurt(:$columns)` | 单行 Frame，列名保持原样 |
+| `Frame.nlargest/nsmallest($n, $columns, :$keep)` | 多列排序，全部原列保留 |
+
+**相关矩阵为什么不用 N 段 `UNION ALL`**：LazyFrame 的 relation-sql 可能带 `?`
+占位符，复制 N 遍就要重复绑 N 遍参数。改成 `CROSS JOIN` 一张标签表 +
+`CASE WHEN 标签 THEN corr(...) END` 条件聚合，源 SQL 只出现一次，一次扫描出
+整张矩阵。行标签若撞上原列名会自动加下划线，并用 `set-index` 声明为 key，
+这样 `.reindex('a')` 能按标签取行。
+
+**spearman 的两个坑**：
+
+1. DuckDB 不接受 `corr(rank() OVER (...), ...)`（窗口函数不能直接嵌进聚合），
+   必须先投影 rank 再聚合。
+2. NULL 的「排位」不能参与 corr。实测 `(a=7,b=10),(a=5,b=20)` 两个有效点
+   外加两行单侧 NULL 时，直接给 rank 会算出 0.6 而不是 -1。修法是
+   `CASE WHEN col IS NULL THEN NULL ELSE rank() OVER (ORDER BY col) END` ——
+   NULL 行的秩是 NULL，`corr` 自然按 pairwise 忽略，和 pandas 一致。
+
+**top-n 的破平局**：先给每行编扫描序 `__duckula_scan`，再用
+`row_number() OVER (ORDER BY by..., scan ASC/DESC)` 取前 n。`keep=first`
+取同值中扫描序最前的，`last` 取最后的，`all` 换成 `rank()` 保留并列。
+辅助列起完会 `EXCLUDE` 掉，并且会避让真实列名。
+
+回归 `t/27-stats.rakutest`（61 项）；双端各 1144 项全绿。
+
 ---
 
 ## 9. SQL 入口与混合查询

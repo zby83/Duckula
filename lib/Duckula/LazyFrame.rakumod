@@ -5,6 +5,7 @@ use Duckula::Clean;
 use Duckula::Index;
 use Duckula::Reshape;
 use Duckula::GroupOps;
+use Duckula::Stats;
 use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
@@ -757,6 +758,66 @@ class Duckula::LazyFrame {
         my ($sql, $params) = self!compiled;
         self!derive(plan-source(
             sample-sql($sql, :$n, :$frac, :$seed), |$params.List
+        ));
+    }
+
+    # ------------------------------------------------------------ 统计（v0.25.0）
+    # 统计矩阵 / top-n 都是「整表重排 + 聚合」，不进 Plan 树，包成 Source；
+    # :index-cols 让 collect() 把矩阵的行标签声明贴回 Frame（见 §8.20）。
+
+    method corr(Str:D :$method = 'pearson', :$columns --> Duckula::LazyFrame) {
+        self!stats-source(:fn<corr>, :$method, :$columns);
+    }
+    method cov(Int:D :$ddof = 1, :$columns --> Duckula::LazyFrame) {
+        self!stats-source(:fn(cov-fn(:$ddof)), :$columns);
+    }
+
+    method !stats-source(Str:D :$fn!, Str:D :$method = 'pearson',
+                         :$columns! --> Duckula::LazyFrame) {
+        my @cols = norm-stat-cols($columns, self.names, $fn);
+        my Set $taken = self.names.Set;
+        my Str $label = 'index';
+        $label ~= '_' while $label ∈ $taken;
+        my ($sql, $params) = self!compiled;
+        my Str $out = stats-matrix-sql($sql, @cols,
+                                        :$fn, :$method, :$label);
+        self!derive(plan-source($out, |$params.List),
+                    index-cols => ($label,).List);
+    }
+
+    method skew(:$columns --> Duckula::LazyFrame) {
+        my @cols = norm-stat-cols($columns, self.names, 'skew');
+        my ($sql, $params) = self!compiled;
+        self!derive(plan-source(row-stats-sql($sql, @cols, 'skewness'),
+                                |$params.List));
+    }
+    method kurt(:$columns --> Duckula::LazyFrame) {
+        my @cols = norm-stat-cols($columns, self.names, 'kurt');
+        my ($sql, $params) = self!compiled;
+        self!derive(plan-source(row-stats-sql($sql, @cols, 'kurtosis'),
+                                |$params.List));
+    }
+
+    method nlargest(Int:D $n, $columns = Nil,
+                    Str:D :$keep = 'first' --> Duckula::LazyFrame) {
+        my @by = $columns.defined
+            ?? norm-stat-cols($columns, self.names, 'nlargest')
+            !! self.names;
+        my ($sql, $params) = self!compiled;
+        self!derive(plan-source(
+            top-n-sql($sql, @by, $n, desc => True, :$keep, known => self.names),
+            |$params.List,
+        ));
+    }
+    method nsmallest(Int:D $n, $columns = Nil,
+                     Str:D :$keep = 'first' --> Duckula::LazyFrame) {
+        my @by = $columns.defined
+            ?? norm-stat-cols($columns, self.names, 'nsmallest')
+            !! self.names;
+        my ($sql, $params) = self!compiled;
+        self!derive(plan-source(
+            top-n-sql($sql, @by, $n, desc => False, :$keep, known => self.names),
+            |$params.List,
         ));
     }
 

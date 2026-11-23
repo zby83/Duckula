@@ -217,6 +217,14 @@ say $df.group-by('city').apply(-> $g { $g.head(1) }).rows;   # 逐组，N+1 查�
 say $df.crosstab(:index<city>, :columns<channel>, :normalize<index>).rows;
 say $df.pivot-table(:index<city>, :columns<quarter>, :values<amount>,
                     :fill-value(0), :margins).rows;
+
+# 24. 统计与 top-n（v0.25.0）
+say $s.corr($df{'other'});                 # pearson；method => 'spearman'
+say $s.skew; say $s.kurt;                   # 偏度 / 超额峰度
+say $df.corr(columns => <a b>).rows;        # 相关矩阵（首列行标签）
+say $df.cov(ddof => 0).rows;                # 协方差矩阵
+say $df.nlargest(5, 'amount').rows;         # keep => first / last / all
+say $s.nsmallest(3).to-list;
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -283,6 +291,11 @@ $s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
 
 ## 状态
 
+- **v0.25.0**：统计与 top-n。`corr/cov/skew/kurt` 覆盖 Series 与 Frame；
+  相关/协方差矩阵首列是行标签（声明为 key），`spearman` 用秩子查询，
+  `ddof` 对齐 pandas 的样本/总体语义；`nlargest/nsmallest` 支持多列排序与
+  `keep=first/last/all` 三种破平局策略。跨 Frame 的相关沿用 `set-index` 的
+  按 key 对齐。详见 ARCHITECTURE §8.23。共 1144 项回归测试。
 - **v0.24.0**：分组糖。`group-by.transform` 把组内聚合用 `OVER` 广播回每行，
   `group-by.filter` 用窗口谓词保留整组，`group-by.apply` 逐组调 Raku 函数
   再 UNION ALL 拼回（N+1 次查询，明确标注代价）；`crosstab` 支持四种

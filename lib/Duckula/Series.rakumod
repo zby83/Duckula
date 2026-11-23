@@ -4,6 +4,7 @@ use Duckula::Clean;
 use Duckula::Index;
 use Duckula::Accessor;
 use Duckula::Expr;
+use Duckula::Stats;
 use Duckula::X::Series;
 
 # 类还没声明，不能用类型名做前向引用，改查类名（同样可靠）。
@@ -529,6 +530,63 @@ class Duckula::Series does Iterable {
     }
     method all(--> Mu) {
         self!scalar('coalesce(bool_and(CAST(' ~ col($!name).render ~ ' AS BOOLEAN)), false)');
+    }
+
+    # ------------------------------------------------------------ 相关与分布（v0.25.0）
+
+    #| 两列相关 / 协方差。同来源 Frame 直接算；跨 Frame 要有相同的 set-index key，
+    #| 走 FULL OUTER JOIN 按 key 对齐 —— 和 v0.22.0 的 Series 四则运算同一条规矩，
+    #| 没有 key 就拒绝，绝不按位置对齐。
+    method !pair-stat(Duckula::Series:D $other, Str:D $fn,
+                      Str:D :$method = 'pearson' --> Mu) {
+        my $f = self!source-frame;
+        my $g = $other!source-frame;
+        my Str $sql;
+        if $f === $g {
+            $sql = pair-stat-sql($f.relation-sql, $!name, $other.name, $fn, :$method);
+        }
+        else {
+            my @ka = $f.index-cols.List;
+            my @kb = $g.index-cols.List;
+            die Duckula::X::Series.new(
+                reason => 'cannot correlate Series from different Frames without '
+                        ~ 'matching key columns; call set-index with the same keys '
+                        ~ 'on both Frames'
+            ) unless @ka.elems && @ka eqv @kb && $f.session === $g.session;
+            $sql = align-stat-sql($f.relation-sql, $g.relation-sql, @ka,
+                                  $!name, $other.name, $fn, :$method);
+        }
+        my @rows = $f.derived($sql).rows;
+        @rows.elems ?? @rows[0][0] !! Any;
+    }
+
+    #| Pearson（默认）或 Spearman 秩相关。
+    method corr(Duckula::Series:D $other, Str:D :$method = 'pearson' --> Mu) {
+        self!pair-stat($other, 'corr', :$method);
+    }
+
+    #| 样本协方差；:$ddof(0) 改为总体协方差。
+    method cov(Duckula::Series:D $other, Int:D :$ddof = 1 --> Mu) {
+        self!pair-stat($other, cov-fn(:$ddof));
+    }
+
+    #| 偏度 / 超额峰度（DuckDB 的 kurtosis 即 pandas 默认的 excess=True）。
+    method skew(--> Mu) { self!scalar('skewness(' ~ col($!name).render ~ ')') }
+    method kurt(--> Mu) { self!scalar('kurtosis(' ~ col($!name).render ~ ')') }
+
+    #| 按值取前 / 后 n 个，返回仍是 raw ColumnView 的 Series。
+    #| keep=first（默认）按扫描序破平局，last 取末尾，all 保留并列。
+    method !top-n(Int:D $n, Bool:D :$desc!, Str:D :$keep! --> Duckula::Series) {
+        my $f = self!source-frame;
+        my Str $sql = top-n-sql($f.relation-sql, ($!name,), $n,
+                                :$desc, :$keep, known => $f.names);
+        $f.derived($sql).column($!name);
+    }
+    method nlargest(Int:D $n, Str:D :$keep = 'first' --> Duckula::Series) {
+        self!top-n($n, desc => True, :$keep);
+    }
+    method nsmallest(Int:D $n, Str:D :$keep = 'first' --> Duckula::Series) {
+        self!top-n($n, desc => False, :$keep);
     }
 
     # ============================================================

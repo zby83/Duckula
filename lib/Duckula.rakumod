@@ -29,9 +29,11 @@ use Duckula::Session;
 #|   $s.str.upper / .dt.year           pandas 风格访问器（v0.23.0）
 #|   group-by.transform / .apply      分组广播与逐组函数（v0.24.0）
 #|   $df.crosstab / .pivot-table      交叉表与聚合透视（v0.24.0）
+#|   $s.corr($t) / $df.corr(...)      相关/协方差/分布统计（v0.25.0）
+#|   $df.nlargest(5, 'col')           前后 n 行与 tie 策略（v0.25.0）
 unit module Duckula;
 
-our $VERSION = '0.24.0';
+our $VERSION = '0.25.0';
 
 my Duckula::Session $default;
 

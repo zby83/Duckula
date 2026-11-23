@@ -5,6 +5,7 @@ use Duckula::Clean;
 use Duckula::Index;
 use Duckula::Reshape;
 use Duckula::GroupOps;
+use Duckula::Stats;
 use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
@@ -1062,6 +1063,60 @@ class Duckula::Frame {
     #| `REPEATABLE`，同一输入同一种子必得同一批行。
     method sample(Int :$n, :$frac, Int :$seed --> Duckula::Frame) {
         self.derived(sample-sql($!relation-sql, :$n, :$frac, :$seed));
+    }
+
+    # ------------------------------------------------------------ 统计（v0.25.0）
+
+    #| 相关矩阵。首列是行标签（真实列，声明为 key），其余列名是原数值列。
+    #| pearson / spearman；:$columns 不给时用全部列。
+    method corr(Str:D :$method = 'pearson', :$columns --> Duckula::Frame) {
+        self!stats-matrix(:fn<corr>, :$method, :$columns);
+    }
+
+    #| 协方差矩阵；:$ddof(0) 改为总体协方差。
+    method cov(Int:D :$ddof = 1, :$columns --> Duckula::Frame) {
+        self!stats-matrix(:fn(cov-fn(:$ddof)), :$columns);
+    }
+
+    method !stats-matrix(Str:D :$fn!, Str:D :$method = 'pearson',
+                         :$columns! --> Duckula::Frame) {
+        my @cols = norm-stat-cols($columns, self.names, $fn);
+        # 行标签列不能撞上原列名，否则矩阵里会有两个同名列。
+        my Set $taken = self.names.Set;
+        my Str $label = 'index';
+        $label ~= '_' while $label ∈ $taken;
+        my Str $sql = stats-matrix-sql($!relation-sql, @cols,
+                                        :$fn, :$method, :$label);
+        self.derived($sql).set-index($label);
+    }
+
+    #| 每列偏度 / 超额峰度，返回单行 Frame（列名保持原样）。
+    method skew(:$columns --> Duckula::Frame) {
+        my @cols = norm-stat-cols($columns, self.names, 'skew');
+        self.derived(row-stats-sql($!relation-sql, @cols, 'skewness'));
+    }
+    method kurt(:$columns --> Duckula::Frame) {
+        my @cols = norm-stat-cols($columns, self.names, 'kurt');
+        self.derived(row-stats-sql($!relation-sql, @cols, 'kurtosis'));
+    }
+
+    #| 按列值取前 / 后 n 行（pandas 的 nlargest / nsmallest）。
+    #| $columns 可给一列或多列，不给时按全部列排序；keep 见 Stats 构件层。
+    method nlargest(Int:D $n, $columns = Nil,
+                    Str:D :$keep = 'first' --> Duckula::Frame) {
+        my @by = $columns.defined
+            ?? norm-stat-cols($columns, self.names, 'nlargest')
+            !! self.names;
+        self.derived(top-n-sql($!relation-sql, @by, $n,
+                               desc => True, :$keep, known => self.names));
+    }
+    method nsmallest(Int:D $n, $columns = Nil,
+                     Str:D :$keep = 'first' --> Duckula::Frame) {
+        my @by = $columns.defined
+            ?? norm-stat-cols($columns, self.names, 'nsmallest')
+            !! self.names;
+        self.derived(top-n-sql($!relation-sql, @by, $n,
+                               desc => False, :$keep, known => self.names));
     }
 
     #| 每列一行的数据概览（DuckDB 的 `SUMMARIZE`）。
