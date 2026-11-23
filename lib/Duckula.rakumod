@@ -31,9 +31,12 @@ use Duckula::Session;
 #|   $df.crosstab / .pivot-table      交叉表与聚合透视（v0.24.0）
 #|   $s.corr($t) / $df.corr(...)      相关/协方差/分布统计（v0.25.0）
 #|   $df.nlargest(5, 'col')           前后 n 行与 tie 策略（v0.25.0）
+#|   $s.read-json / .scan-json        JSON / NDJSON 读入（v0.26.0）
+#|   $s.read-excel / .scan-excel      XLSX 读入（v0.26.0）
+#|   $s.read-parquet / .scan-parquet  Parquet 读入（v0.4.0 起）
 unit module Duckula;
 
-our $VERSION = '0.25.0';
+our $VERSION = '0.26.0';
 
 my Duckula::Session $default;
 

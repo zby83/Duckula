@@ -7,6 +7,8 @@ use Duckula::LazyFrame;
 use Duckula::Plan;
 use Duckula::Write;
 use Duckula::ArrowRead;
+use Duckula::IO;
+use Duckula::ExcelRead;
 use Duckula::X::Frame;
 
 #| 一次数据分析会话：一个 DuckDB 连接 + 小写入口 `$session.sql(...)`。
@@ -120,6 +122,104 @@ class Duckula::Session {
             session => self,
             plan    => plan-source('SELECT * FROM read_parquet(?)', $path),
         );
+    }
+
+    #| 读 JSON / NDJSON（`.json` / `.ndjson` / `.jsonl`）。
+    #|
+    #| DuckDB 自己嗅探是数组还是逐行对象；需要时可以钉死：
+    #|   $s.read-json('x.json', :format<array>);
+    #|   $s.read-json('x.ndjson', :format<newline_delimited>, :ignore-errors);
+    #|
+    #| 路径走绑定参数；`format` / `records` 走白名单，都不接受 SQL 片段。
+    method read-json(
+        Str:D $path,
+        Str :$format,
+        Str :$records,
+        Int :$maximum-depth,
+        Bool :$ignore-errors,
+        --> Duckula::Frame
+    ) {
+        self.sql(
+            Duckula::IO::json-source-sql(
+                :$format, :$records, :$maximum-depth, :$ignore-errors
+            ),
+            $path
+        );
+    }
+
+    #| 惰性读 JSON：计划里的路径仍然是绑定参数，collect 时才扫文件。
+    method scan-json(
+        Str:D $path,
+        Str :$format,
+        Str :$records,
+        Int :$maximum-depth,
+        Bool :$ignore-errors,
+        --> Duckula::LazyFrame
+    ) {
+        Duckula::LazyFrame.new(
+            session => self,
+            plan    => plan-source(
+                Duckula::IO::json-source-sql(
+                    :$format, :$records, :$maximum-depth, :$ignore-errors
+                ),
+                $path
+            ),
+        );
+    }
+
+    #| 读 Excel（`.xlsx`）。
+    #|
+    #|   my $df = $s.read-excel('book.xlsx');
+    #|   my $df = $s.read-excel('book.xlsx', :sheet<Sheet2>, :!header);
+    #|
+    #| 两条路：DuckDB 装了 `excel` 扩展就直接用 `read_xlsx`（纯 SQL、惰性列
+    #| 读取）；否则用 `Duckula::ExcelRead` 解 xlsx 到临时表（与 read-arrow
+    #| 一样的急切路径）。Windows 的 mingw 构建没有官方 excel 扩展，走的
+    #| 就是后者。支持 sharedStrings / inlineStr / 数字 / 布尔 / 公式结果；
+    #| 日期按 Excel 序号读出，样式与合并单元格不解析。
+    method read-excel(
+        Str:D $path,
+        Str :$sheet,
+        Bool:D :$header = True,
+        Bool:D :$all-varchar = False,
+        --> Duckula::Frame
+    ) {
+        die Duckula::X::Frame.new(
+            reason => 'read-excel needs file-system access, but this session is sandboxed'
+        ) if $!sandboxed;
+
+        Duckula::IO::excel-available(self)
+            ?? self.sql(
+                   Duckula::IO::excel-source-sql(:$sheet, :$header, :$all-varchar),
+                   $path
+               )
+            !! Duckula::ExcelRead::read-excel(
+                   self, $path, :$sheet, :$header, :$all-varchar
+               );
+    }
+
+    #| 惰性读 Excel。和 `read-arrow` 一样需要先把内容解到临时表，所以
+    #| 建计划之前会做一次急切的读取；后续算子仍是惰性的。
+    method scan-excel(
+        Str:D $path,
+        Str :$sheet,
+        Bool:D :$header = True,
+        Bool:D :$all-varchar = False,
+        --> Duckula::LazyFrame
+    ) {
+        my $frame = self.read-excel($path, :$sheet, :$header, :$all-varchar);
+        Duckula::LazyFrame.new(
+            session => self,
+            plan    => plan-source($frame.relation-sql),
+        );
+    }
+
+    #| 只看 xlsx 骨架：所有 sheet 名 + 行列数，不建临时表。
+    method describe-excel(Str:D $path --> Hash) {
+        die Duckula::X::Frame.new(
+            reason => 'describe-excel needs file-system access, but this session is sandboxed'
+        ) if $!sandboxed;
+        Duckula::ExcelRead::describe-xlsx($path);
     }
 
     #| 读 Arrow IPC 文件（`.arrow` / `.arrows`）。

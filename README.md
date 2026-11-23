@@ -225,6 +225,13 @@ say $df.corr(columns => <a b>).rows;        # 相关矩阵（首列行标签）
 say $df.cov(ddof => 0).rows;                # 协方差矩阵
 say $df.nlargest(5, 'amount').rows;         # keep => first / last / all
 say $s.nsmallest(3).to-list;
+
+# 25. 读文件补齐（v0.26.0）
+my $j = $d.read-json('orders.json');        # JSON 数组 / NDJSON 自动嗅探
+my $n = $d.scan-json('events.ndjson', :format<newline_delimited>);
+my $x = $d.read-excel('book.xlsx');         # 有 excel 扩展走 read_xlsx
+my $p = $d.read-parquet('orders.parquet');  # Parquet 从 v0.4.0 起就有
+say $d.describe-excel('book.xlsx');         # sheets / rows / cols
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -291,6 +298,14 @@ $s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
 
 ## 状态
 
+- **v0.26.0**：读文件补齐。`read-json` / `scan-json` 走 DuckDB 的
+  `read_json_auto`，路径绑定参数，`format` / `records` / `ignore-errors`
+  等选项全部过白名单或 `sql-literal`；`read-excel` / `scan-excel` 优先用
+  DuckDB `excel` 扩展的 `read_xlsx`，没有扩展时（Windows mingw 构建官方仓库
+  没有 `excel`）回退到纯 Raku 的 XLSX 解码 + 临时表，支持 sharedStrings /
+  inlineStr / 数字 / 布尔，日期按 Excel 序号读出；`describe-excel` 只看骨架。
+  Parquet 的 `read-parquet` / `scan-parquet` 从 v0.4.0 就有，本版补了惰性
+  路径的回归测试。共 1175 项回归测试。详见 ARCHITECTURE §8.24。
 - **v0.25.0**：统计与 top-n。`corr/cov/skew/kurt` 覆盖 Series 与 Frame；
   相关/协方差矩阵首列是行标签（声明为 key），`spearman` 用秩子查询，
   `ddof` 对齐 pandas 的样本/总体语义；`nlargest/nsmallest` 支持多列排序与

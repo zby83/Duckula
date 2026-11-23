@@ -1,0 +1,121 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Session;
+use Duckula::IO;
+use Duckula::ExcelRead;
+use Duckula::X::Frame;
+
+# 阶段 15：读侧补齐。
+#   JSON / NDJSON -> read_json_auto（路径绑定参数，选项白名单）
+#   Parquet      -> read_parquet / scan_parquet（本来就有，这里补惰性覆盖）
+#   Excel        -> 有 excel 扩展走 read_xlsx，否则走纯 Raku 的 XLSX 解码
+# 三条路最后都返回一个普通 Frame，后续算子与来源无关。
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+
+my $d = Duckula::Session.new;
+my $dir = $*TMPDIR.add("duckula-io-{$*PID}");
+$dir.mkdir;
+END { $dir.dir>>.unlink; $dir.rmdir }
+
+my Str $json = $dir.add('orders.json').Str;
+spurt $json, q:to/JSON/;
+[{"city":"bj","amount":100},{"city":"sh","amount":200}]
+JSON
+
+my Str $ndjson = $dir.add('orders.ndjson').Str;
+spurt $ndjson, q:to/NDJSON/;
+{"city":"bj","amount":100}
+{"city":"sh","amount":200}
+NDJSON
+
+my Str $quoted = $dir.add("o'rders.json").Str;
+spurt $quoted, '[{"a":7}]';
+
+# ---------------- JSON ----------------
+{
+    my $f = $d.read-json($json);
+    is-deeply $f.names, ('city', 'amount'), 'read-json 推断列名';
+    is-deeply $f.rows.map(*[0]).List, ('bj', 'sh'), 'read-json 数组值';
+    is $f.rows.map(*[1]).sum, 300, 'read-json 数值列';
+    ok $f.relation-sql.starts-with("SELECT * FROM read_json_auto('"),
+        '路径固化进 relation-sql，但执行时是绑定参数';
+
+    my $n = $d.read-json($ndjson, :format<newline_delimited>);
+    is-deeply $n.rows.map(*[0]).List, ('bj', 'sh'), 'NDJSON + format 选项';
+
+    is $d.read-json($quoted).rows[0][0], 7, '路径含单引号仍安全';
+    is-deeply $d.scan-json($json).collect.rows.map(*[1]).List, (100, 200),
+        'scan-json 惰性结果与 read-json 一致';
+
+    ok dies({ $d.read-json($json, :format<drop table>) }),
+        'format 白名单拦住注入';
+    ok dies({ $d.read-json($json, :records<maybe>) }),
+        'records 白名单拦住任意值';
+    ok dies({ $d.read-json($json, :maximum-depth(0)) }),
+        'maximum-depth 必须为正';
+}
+
+# ---------------- Parquet ----------------
+{
+    my Str $pq = $dir.add('orders.parquet').Str;
+    $d.sql("COPY (SELECT 1 AS a UNION ALL SELECT 2) TO '$pq' (FORMAT PARQUET)",
+           :unsafe);
+    ok $pq.IO.e, '准备 parquet 夹具';
+    is-deeply $d.read-parquet($pq).rows.map(*[0]).List, (1, 2),
+        'read-parquet 读数';
+    is-deeply $d.scan-parquet($pq).collect.rows.map(*[0]).List, (1, 2),
+        'scan-parquet 惰性读数';
+}
+
+# ---------------- Excel ----------------
+{
+    my Str $xlsx = $*PROGRAM.parent.add('fixtures/simple.xlsx').Str;
+    ok $xlsx.IO.e, 'xlsx 夹具存在';
+
+    my $raw = Duckula::ExcelRead::read-excel($d, $xlsx);
+    is-deeply $raw.names, ('city', 'amount'), 'XLSX 解码表头来自第一行';
+    is-deeply $raw.rows.map(*[0]).List, ('bj', 'sh'), 'sharedStrings 解出中文以外也正确';
+    is-deeply $raw.rows.map(*[1]).List, (100e0, 200e0), 'Excel 数字走 DOUBLE';
+
+    my $no-head = Duckula::ExcelRead::read-excel($d, $xlsx, :!header);
+    is-deeply $no-head.names, ('col_1', 'col_2'), ':!header 生成列名';
+    is $no-head.rows.elems, 3, ':!header 保留表头行作为数据';
+
+    my $text = Duckula::ExcelRead::read-excel($d, $xlsx, :all-varchar);
+    is-deeply $text.rows.map(*[1]).List, ('100', '200'), ':all-varchar 全读成字符串';
+
+    my $via-session = $d.read-excel($xlsx);
+    is-deeply $via-session.rows, $raw.rows, 'Session.read-excel 与兜底解码一致';
+    is-deeply $d.read-excel($xlsx, :sheet<Sheet1>).rows, $raw.rows,
+        ':sheet 指定表名';
+    is-deeply $d.scan-excel($xlsx).collect.rows, $raw.rows,
+        'scan-excel 惰性结果一致';
+
+    my $desc = $d.describe-excel($xlsx);
+    is-deeply $desc<sheets>.List, ('Sheet1',), 'describe-excel 列出 sheet';
+    is $desc<rows>, 3, 'describe-excel 行数含表头';
+    is $desc<cols>, 2, 'describe-excel 列数';
+
+    ok dies({ Duckula::ExcelRead::read-excel($d, $xlsx, :sheet<Nope>) }),
+        '不存在的 sheet 报错';
+
+    my Str $sql = Duckula::IO::excel-source-sql(:sheet(q[O'Brien]));
+    ok $sql.contains(q[sheet = 'O''Brien']), 'sheet 名里的引号被转义';
+    ok $sql.contains('read_xlsx(?, '), 'Excel 路径同样留绑定参数';
+}
+
+# ---------------- 沙箱 ----------------
+{
+    my $s = Duckula::Session.new(:sandbox);
+    ok dies({ $s.read-json($json) }), '沙箱拒绝 read-json';
+    ok dies({ $s.read-excel($*PROGRAM.parent.add('fixtures/simple.xlsx').Str) }),
+        '沙箱拒绝 read-excel';
+}
+
+done-testing;

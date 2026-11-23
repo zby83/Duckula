@@ -183,11 +183,15 @@ use Duckula;
 
 my $df = duckula.read-csv("orders.csv");        # ✅ v0.4.0
 my $df = duckula.read-parquet("orders.parquet");# ✅ v0.4.0
+my $df = duckula.read-json("orders.json");      # ✅ v0.26.0（§8.24）
+my $df = duckula.read-excel("book.xlsx");       # ✅ v0.26.0（§8.24）
 my $df = duckula.sql("select * from read_csv_auto('orders.csv')");
 
 # 惰性入口（Polars 的 scan_csv）：只建计划节点，一个字节都不读
 my $lf = duckula.scan-csv("orders.csv");        # ✅ v0.9.0
 my $lf = duckula.scan-parquet("orders.parquet");# ✅ v0.9.0
+my $lf = duckula.scan-json("events.ndjson");   # ✅ v0.26.0
+my $lf = duckula.scan-excel("book.xlsx");      # ✅ v0.26.0（先解码，再建计划）
 ```
 
 `read-csv` / `read-parquet` 的**路径作为绑定参数**传入，不拼进 SQL 文本；
@@ -1493,6 +1497,51 @@ NULL，用 `coalesce(CAST(key AS VARCHAR), 'All')` 补成 'All'（代价是 key 
 辅助列起完会 `EXCLUDE` 掉，并且会避让真实列名。
 
 回归 `t/27-stats.rakutest`（61 项）；双端各 1144 项全绿。
+
+### 8.24 读侧补齐：JSON / Excel / Parquet（v0.26.0）
+
+读侧最后两块拼图。三者对外形态一致：`read-*` 返回 eager `Frame`，`scan-*`
+返回只攒计划的 `LazyFrame`（Excel 是例外，见下）。SQL 构件集中在
+`Duckula::IO`，纯函数、不碰连接。
+
+| API | SQL 来源 | 备注 |
+|---|---|---|
+| `read-json` / `scan-json` | `read_json_auto(?)` | JSON 数组与 NDJSON 自动嗅探；可 `:format<array\|newline_delimited\|unstructured>` |
+| `read-parquet` / `scan-parquet` | `read_parquet(?)` | v0.4.0 起就有；本版补惰性回归 |
+| `read-excel` / `scan-excel` | `read_xlsx(?)` 或 Raku 解码 | 扩展优先，缺失时回退 |
+| `describe-excel` | 只看 zip 里的 workbook.xml | 返回全部 sheet 名 + 行列数 |
+
+**防注入**：路径在 eager 路径里是 `Session.sql('SELECT ... (?)', $path)` 的绑定
+参数，在 lazy 路径里是 `plan-source(sql, $path)` 的参数，`relation-sql` 里
+看到的是 `render-bindings` 事后固化的字面量。选项不能绑定，所以 `format`
+限定在 `<auto newline_delimited array unstructured>`、`records` 限定在
+`<auto true false>`，`maximum-depth` 必须正整数，sheet 名和格式串走
+`sql-literal`。测试里用 `o'rders.json` 这类路径验证过。
+
+**Excel 为什么要回退**：`read_xlsx` 来自 DuckDB 的 `excel` 扩展。Windows 上
+DB::DuckDB 链的是 `windows_amd64_mingw` 构建，官方扩展仓库对这个平台没有
+`excel` 包（`INSTALL excel` 直接 404）；Linux 上则能正常安装。所以
+`Duckula::IO::excel-available` 先试 `LOAD`，再试 `INSTALL`+`LOAD`，都不行就
+交给 `Duckula::ExcelRead`：
+
+1. 从 xlsx 的 central directory 读 zip 条目；deflate 用 `Compress::Zlib::Raw`
+   的 `inflateInit2(stream, -15)` 解 raw deflate（普通 `uncompress` 要 zlib
+   头，不能直接用）；
+2. 解 `xl/sharedStrings.xml` / `sheetN.xml` 里的 shared string、inline string、
+   数字、布尔与公式结果，按 `r="B2"` 这种列号放列，不靠单元格出现顺序；
+3. 按列推类型（全数字 → DOUBLE，与 `read_xlsx` 对齐），建连接级临时表，
+   用 `Session.insert` 灌行，再返回指向那张表的 Frame。
+
+这个回退和 `read-arrow`（§8.18）是同一种折中：**只有字节解码在 Raku 里做，
+算还是交给 DuckDB**。代价是急切、连接私有，且不支持样式、日期格式与合并
+单元格——日期按 Excel 内部的序号读出。需要完整语义时用带 `excel` 扩展的
+DuckDB 构建，上层 API 不变。
+
+`scan-excel` 因为要先有临时表，建计划前会做一次急切读取；这点与
+`scan-csv` / `scan-json` 不同，已在方法文档里注明。
+
+回归 `t/28-io.rakutest`（31 项）；xlsx 夹具 `t/fixtures/simple.xlsx` 是最小的
+sharedStrings 工作簿（Python 标准库 zipfile 生成，不依赖 openpyxl）。
 
 ---
 
