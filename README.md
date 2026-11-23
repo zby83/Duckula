@@ -271,6 +271,26 @@ say $df.to-json('out.json');                # JSON 数组
 say $df.to-json('out.ndjson', :format<newline-delimited>);
 say $df.to-excel('out.xlsx', :sheet<Data>); # 纯 Raku XLSX 写出，不依赖扩展
 say $df.lazy.to-json('lazy.json');          # 惰性路径同语义
+
+# 29. SQL 库读写与时区/Period（v0.29.0）
+my $w = $d.attach-db('warehouse.duckdb', 'wh'); # ATTACH，返回带引号别名
+say $d.to-sql('orders', $df, :db<warehouse.duckdb>, :alias<wh>,
+              :if-exists<replace>);          # fail / replace / append 三态
+say $d.read-sql('select * from wh.orders where id > ?', 5).rows; # 值走绑定
+say $d.read-sql-table('orders', :db<warehouse.duckdb>).rows;     # 省去前缀
+say $d.scan-sql-table('orders', :db<warehouse.duckdb>).collect.rows;
+say $df.to-sql('clean', :db<warehouse.duckdb>);# Frame / LazyFrame 两入口
+say $d.list-dbs;                            # 当前挂着的库
+$d.detach-db('wh');
+
+my $ts = $df{'ts'};
+say $ts.dt.tz-localize('Asia/Shanghai').to-list;      # naive → aware
+say $ts.dt.tz-localize('UTC').dt.tz-convert('Asia/Shanghai').to-list;
+say $ts.dt.tz-offset('Asia/Shanghai').to-list;        # 偏移小时数：8 / 5.5
+say $ts.dt.to-period('M').to-list;                    # 周期起点
+say $ts.dt.period-end('M').to-list;                   # 周期终点（最后一秒）
+say $ts.dt.period-ordinal('Q').to-list;               # 季序号
+say $df.with-column(col('ts').to-period('M').alias('month')).rows;
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -342,6 +362,12 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.29.0**：SQL 库读写与时区/Period。`read-sql` / `read-sql-table` /
+  `scan-sql-table` 走 DuckDB 原生 `ATTACH` 外部 `.duckdb` 库（不用扩展），
+  `to-sql` 对齐 pandas 的 `if_exists` 三态（fail / replace / append），
+  Frame/LazyFrame/Session 三入口；`dt.tz-localize` / `tz-convert` / `tz-offset`
+  和 `dt.to-period` / `period-end` / `period-ordinal` 补齐时区与 Period，
+  表达式层同步可用。共 1415 项回归测试。
 - **v0.28.0**：真正的 Index / MultiIndex。`Frame.index()` / `Series.index()`
   返回 `Duckula::IndexLabels`：`names` / `name` / `nlevels` / `to-list` /
   `rows` / `is-unique` / `contains` / `get-level-values`。新增 `loc(标签)`、

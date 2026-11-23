@@ -136,6 +136,44 @@ class Duckula::Expr {
         Duckula::Expr.new(sql => "length({$!sql})", columns => $!columns);
     }
 
+    # ---- 时区与 Period（v0.29.0）：让 with-column 也能用
+    method tz-localize(Str:D $tz --> Duckula::Expr) {
+        Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::tz-localize-sql($!sql, $tz),
+            columns => $!columns,
+        );
+    }
+    method tz-convert(Str:D $tz --> Duckula::Expr) {
+        Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::tz-convert-sql($!sql, $tz),
+            columns => $!columns,
+        );
+    }
+    method tz-offset(Str:D $tz --> Duckula::Expr) {
+        Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::tz-offset-sql($!sql, $tz),
+            columns => $!columns,
+        );
+    }
+    method to-period(Str:D $freq --> Duckula::Expr) {
+        Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::period-start-sql($!sql, $freq),
+            columns => $!columns,
+        );
+    }
+    method period-end(Str:D $freq --> Duckula::Expr) {
+        Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::period-end-sql($!sql, $freq),
+            columns => $!columns,
+        );
+    }
+    method period-ordinal(Str:D $freq --> Duckula::Expr) {
+        Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::period-ordinal-sql($!sql, $freq),
+            columns => $!columns,
+        );
+    }
+
     #| 类型转换（pandas 的 `astype` / Polars 的 `cast`）：
     #|
     #|   col('id').cast('VARCHAR')

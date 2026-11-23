@@ -1,0 +1,118 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::TimeSeries;
+use Duckula::X::Series;
+
+# v0.29.0：时区与 Period
+#   时区：tz-localize / tz-convert / tz-offset，链式与表达式层
+#   Period：to-period / period-end / period-ordinal，频率白名单
+#   安全：时区名与频率走校验 + sql-literal，注入形状被拒
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+
+my $d = duckula;
+my $df = $d.sql(q[
+  select * from (values
+    ('2026-01-01 00:00:00'::timestamp, 10),
+    ('2026-02-10 10:20:30'::timestamp, 20),
+    ('2026-12-31 23:59:59'::timestamp, 30)
+  ) t(ts, amount)
+]);
+my $s = $df{'ts'};
+
+# ---------------------------------------------------------------- tz-localize
+is-deeply $s.dt.tz-localize('Asia/Shanghai').to-list,
+          ('2026-01-01 00:00:00+08', '2026-02-10 10:20:30+08', '2026-12-31 23:59:59+08'),
+          'tz-localize pins naive wall clock to a zone';
+# TIMESTAMPTZ 的显示跟随会话时区（这里是 Asia/Shanghai），所以把 UTC 的
+# aware 值再 tz-convert 回 UTC 墙钟来检验，避免依赖会话设置。
+is-deeply $s.dt.tzlocalize('UTC').dt.tz-convert('UTC').to-list,
+          $s.to-list,
+          'tzlocalize alias works with UTC';
+
+# ---------------------------------------------------------------- tz-convert
+is-deeply $s.dt.tz-localize('Asia/Shanghai').dt.tz-convert('UTC').to-list,
+          ('2025-12-31 16:00:00', '2026-02-10 02:20:30', '2026-12-31 15:59:59'),
+          'tz-convert after localize shifts the wall clock';
+is-deeply $s.dt.tz-localize('UTC').dt.tzconvert('Asia/Shanghai').to-list,
+          ('2026-01-01 08:00:00', '2026-02-10 18:20:30', '2027-01-01 07:59:59'),
+          'tzconvert alias converts the other direction';
+
+# 同一时刻换时区，再换回来应还原
+my $round = $s.dt.tz-localize('Asia/Shanghai').dt.tz-convert('UTC')
+             .dt.tz-localize('UTC').dt.tz-convert('Asia/Shanghai');
+is-deeply $round.to-list, $s.to-list, 'localize/convert round-trips';
+
+# ---------------------------------------------------------------- tz-offset
+# 偏移以「相对 UTC 的小时数」返回，不依赖会话时区。
+is-deeply $s.dt.tz-offset('Asia/Shanghai').to-list, (8e0, 8e0, 8e0),
+          'tz-offset reports the zone offset in hours';
+is-deeply $s.dt.tz-offset('UTC').to-list, (0e0, 0e0, 0e0),
+          'UTC offset is zero';
+is-deeply $s.dt.tz-offset('Asia/Kolkata').to-list, (5.5e0, 5.5e0, 5.5e0),
+          'tz-offset handles half-hour zones';
+
+# ---------------------------------------------------------------- Period start
+is-deeply $s.dt.to-period('M').to-list,
+          ('2026-01-01 00:00:00', '2026-02-01 00:00:00', '2026-12-01 00:00:00'),
+          'to-period M truncates to the month start';
+is-deeply $s.dt.period-start('Q').to-list,
+          ('2026-01-01 00:00:00', '2026-01-01 00:00:00', '2026-10-01 00:00:00'),
+          'period-start Q truncates to the quarter start';
+is-deeply $s.dt.to-period('Y').to-list,
+          ('2026-01-01 00:00:00', '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+          'to-period Y truncates to the year start';
+is-deeply $s.dt.to-period('D').to-list,
+          ('2026-01-01 00:00:00', '2026-02-10 00:00:00', '2026-12-31 00:00:00'),
+          'to-period D truncates to midnight';
+is-deeply $s.dt.to-period('h').to-list,
+          ('2026-01-01 00:00:00', '2026-02-10 10:00:00', '2026-12-31 23:00:00'),
+          'to-period h truncates to the hour';
+
+# ---------------------------------------------------------------- Period end
+is-deeply $s.dt.period-end('M').to-list,
+          ('2026-01-31 23:59:59', '2026-02-28 23:59:59', '2026-12-31 23:59:59'),
+          'period-end M is the last second of the month';
+is-deeply $s.dt.period-end('Y').to-list,
+          ('2026-12-31 23:59:59', '2026-12-31 23:59:59', '2026-12-31 23:59:59'),
+          'period-end Y is the last second of the year';
+is-deeply $s.dt.period-end('D')[1], '2026-02-10 23:59:59',
+          'period-end D is the last second of the day';
+
+# ---------------------------------------------------------------- Period ordinal
+is-deeply $s.dt.period-ordinal('M').to-list, (1, 2, 12),
+          'period-ordinal M gives the month number';
+is-deeply $s.dt.period-ordinal('Q').to-list, (1, 1, 4),
+          'period-ordinal Q gives the quarter number';
+is-deeply $s.dt.period-ordinal('D').to-list, (1, 41, 365),
+          'period-ordinal D gives the day of year';
+
+# ---------------------------------------------------------------- 表达式层
+my $eager = $df.with-column(col('ts').tz-localize('Asia/Shanghai').alias('aware'));
+is-deeply $eager.rows.map(*[2]).Array,
+          ['2026-01-01 00:00:00+08', '2026-02-10 10:20:30+08', '2026-12-31 23:59:59+08'],
+          'column-level tz-localize works in with-column';
+my $lazy = $df.lazy.with-column(col('ts').to-period('M').alias('month')).collect;
+is-deeply $lazy.rows.map(*[2]).Array,
+          ['2026-01-01 00:00:00', '2026-02-01 00:00:00', '2026-12-01 00:00:00'],
+          'column-level to-period works on LazyFrame';
+
+# ---------------------------------------------------------------- 安全
+dies-ok { $s.dt.to-period('"; drop table x; --') },
+         'injection-shaped frequency is rejected';
+dies-ok { $s.dt.tz-localize("Asia/Shanghai'; drop table x; --") },
+         'injection-shaped time zone is rejected';
+dies-ok { $s.dt.to-period('X') }, 'unknown frequency is rejected';
+dies-ok { $s.dt.tz-convert('') }, 'empty time zone is rejected';
+dies-ok { Duckula::TimeSeries::check-tz('Asia/Shanghai 12') },
+         'time zone with a space is rejected';
+is Duckula::TimeSeries::check-tz('Etc/GMT+8'), 'Etc/GMT+8',
+   'time zone with a plus sign is accepted';
+
+done-testing;

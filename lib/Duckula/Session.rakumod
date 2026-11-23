@@ -9,6 +9,7 @@ use Duckula::Write;
 use Duckula::ArrowRead;
 use Duckula::IO;
 use Duckula::ExcelRead;
+use Duckula::SqlDb;
 use Duckula::X::Frame;
 
 #| 一次数据分析会话：一个 DuckDB 连接 + 小写入口 `$session.sql(...)`。
@@ -107,6 +108,82 @@ class Duckula::Session {
     method read-parquet(Str:D $path --> Duckula::Frame) {
         self.sql('SELECT * FROM read_parquet(?)', $path);
     }
+
+    # ============================================================
+    # SQL 数据库读写（v0.29.0，对标 pandas read_sql / to_sql）
+    # ============================================================
+
+    #| 执行一段 SQL 读成 Frame，和 `sql` 的区别是它明确服务于「外部库」：
+    #| 给了 `:$db` 就先 `ATTACH` 成 `:$alias`，SQL 里用 `<alias>.<table>` 限定名。
+    #| 不给 `:$db` 时等价于 `sql`（读当前连接能看见的表）。
+    #|
+    #|   $s.read-sql('SELECT * FROM ext.orders WHERE amount > ?', 5,
+    #|               :db<warehouse.duckdb>, :alias<ext>);
+    #|
+    #| SQL 照旧过 Guard 的只读判定；路径走 sql-literal、别名走 quote-ident。
+    method read-sql(
+        Str:D $sql,
+        *@args,
+        Str :$db,
+        Str :$alias = 'duckula_ext',
+        Bool:D :$read-only = True,
+        Bool :$unsafe = False,
+        --> Duckula::Frame
+    ) {
+        Duckula::SqlDb::attach-db(self, $db, $alias, :$read-only) if $db.defined;
+        self.sql($sql, |@args, :$unsafe);
+    }
+
+    #| 读外部库的一张表，省去自己写 `<alias>.<table>`。
+    method read-sql-table(
+        Str:D $table,
+        Str :$db!,
+        Str :$alias = 'duckula_ext',
+        Str :$schema,
+        Bool:D :$read-only = True,
+        --> Duckula::Frame
+    ) {
+        Duckula::SqlDb::attach-db(self, $db, $alias, :$read-only);
+        self.sql(
+            Duckula::SqlDb::read-sql-table-sql($table, :$alias, :$schema)
+        );
+    }
+
+    #| 惰性读外部库的一张表。ATTACH 是连接级副作用，建计划前先做掉。
+    method scan-sql-table(
+        Str:D $table,
+        Str :$db!,
+        Str :$alias = 'duckula_ext',
+        Str :$schema,
+        Bool:D :$read-only = True,
+        --> Duckula::LazyFrame
+    ) {
+        Duckula::SqlDb::attach-db(self, $db, $alias, :$read-only);
+        Duckula::LazyFrame.new(
+            session => self,
+            plan    => plan-source(
+                Duckula::SqlDb::read-sql-table-sql($table, :$alias, :$schema)
+            ),
+        );
+    }
+
+    #| 挂一个外部 DuckDB 库，返回可用的限定名前缀（已 quote 的别名）。
+    method attach-db(
+        Str:D $path,
+        Str:D $alias = 'duckula_ext',
+        Bool:D :$read-only = False,
+        --> Str
+    ) {
+        Duckula::SqlDb::attach-db(self, $path, $alias, :$read-only);
+    }
+
+    #| 拆掉一个已挂的外部库。
+    method detach-db(Str:D $alias --> Nil) {
+        Duckula::SqlDb::detach-db(self, $alias);
+    }
+
+    #| 当前连接挂着哪些库。
+    method list-dbs(--> List) { Duckula::SqlDb::list-dbs(self) }
 
     #| 惰性读 CSV：只建计划节点，一行都不读。`collect` 时才真正扫文件。
     method scan-csv(Str:D $path --> Duckula::LazyFrame) {
@@ -312,6 +389,50 @@ class Duckula::Session {
             }
         };
         Duckula::Write::create-table(self, $sql, $name, :$replace, :$temporary);
+    }
+
+    #| 把一个结果集写进 SQL 库的表（对标 pandas `DataFrame.to_sql`）。
+    #|
+    #|   $s.to-sql('clean_orders', $frame);                 # 当前库
+    #|   $s.to-sql('orders', $frame, :db<wh.duckdb>, :alias<ext>,
+    #|             :if-exists<append>);
+    #|
+    #| `:$db` 给了就先 ATTACH 外部库；不给就写当前连接。外部库写入要求非
+    #| 沙箱会话。`:if-exists` 三态：fail / replace（默认）/ append。
+    method to-sql(
+        Str:D $table,
+        $source,
+        Str :$db,
+        Str :$alias = 'duckula_ext',
+        Str :$schema,
+        Str:D :$if-exists = 'replace',
+        --> Int
+    ) {
+        my Str $sql = do {
+            if $source ~~ Str:D { $source }
+            elsif $source.can('collect') { $source.collect.relation-sql }
+            elsif $source.can('relation-sql') { $source.relation-sql }
+            else {
+                die Duckula::X::Frame.new(
+                    reason => 'to-sql expects a Frame, a LazyFrame or a SQL string, '
+                            ~ 'got ' ~ $source.^name
+                );
+            }
+        };
+
+        if $db.defined {
+            die Duckula::X::Frame.new(
+                reason => 'to-sql to an external database needs file-system access, '
+                        ~ 'but this session is sandboxed'
+            ) if $!sandboxed;
+            Duckula::SqlDb::attach-db(self, $db, $alias);
+        }
+
+        Duckula::SqlDb::write-sql-table(
+            self, $sql, $table, :$if-exists,
+            alias => ($db.defined ?? $alias !! Str),
+            :$schema
+        );
     }
 
     #| 在一个 Frame 的上下文里执行 SQL，`self` 指代该 Frame。

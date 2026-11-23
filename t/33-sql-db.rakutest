@@ -1,0 +1,109 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Session;
+use Duckula::SqlDb;
+use Duckula::X::Frame;
+
+# v0.29.0：SQL 数据库读写（对标 pandas read_sql / to_sql）。
+#   read-sql / read-sql-table / scan-sql-table —— 外部 DuckDB 库
+#   to-sql —— fail / replace / append 三态，Frame 与 LazyFrame 两入口
+#   安全：路径与别名转义、注入形状只当标识符、沙箱拒绝外部库
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+sub rows($x) { $x.rows.Array }
+
+my $dir = '/tmp/duckula-sql-db-' ~ $*PID;
+$dir.IO.mkdir;
+my $db  = "$dir/warehouse.duckdb";
+my $alt = "$dir/o'brien.duckdb";
+END { try { run 'rm', '-rf', $dir } }
+
+my $d = duckula;
+
+# ---------------------------------------------------------------- attach
+my $alias = $d.attach-db($db, 'wh');
+is $alias, '"wh"', 'attach-db returns the quoted alias';
+my @dbs = $d.list-dbs;
+ok @dbs.grep(*<name> eq 'wh'), 'attached db shows up in list-dbs';
+ok $d.list-dbs.grep(*<name> eq 'wh')[0]<path>.ends-with('warehouse.duckdb'),
+   'list-dbs reports the file path';
+
+# 幂等：同路径同别名再挂一次不报错
+lives-ok { $d.attach-db($db, 'wh') }, 'attach is idempotent for the same path';
+dies-ok { $d.attach-db($alt, 'wh') },
+        'attaching a different path to the same alias fails';
+
+# ---------------------------------------------------------------- to-sql
+my $df = $d.sql(q[select 1 id, 'a' city union all select 2 id, 'b' city]);
+is $d.to-sql('orders', $df, :db($db), :alias<wh>), 2, 'to-sql writes rows to external db';
+is-deeply rows($d.read-sql('select * from wh.orders order by id', :db($db), :alias<wh>)),
+          [[1, 'a'], [2, 'b']], 'read-sql reads them back in order';
+
+# fail 三态
+dies-ok { $d.to-sql('orders', $df, :db($db), :alias<wh>, :if-exists<fail>) },
+        'if_exists=fail refuses an existing table';
+is $d.to-sql('orders', $df, :db($db), :alias<wh>, :if-exists<replace>), 2,
+   'if_exists=replace rebuilds the table';
+is $d.to-sql('orders', $d.sql(q[select 3 id, 'c' city]), :db($db), :alias<wh>,
+             :if-exists<append>), 1, 'if_exists=append adds rows';
+is-deeply rows($d.read-sql('select * from wh.orders order by id', :db($db), :alias<wh>)),
+          [[1, 'a'], [2, 'b'], [3, 'c']], 'append kept the old rows';
+dies-ok { $d.to-sql('missing', $df, :db($db), :alias<wh>, :if-exists<append>) },
+        'append to a missing table fails';
+dies-ok { $d.to-sql('x', $df, :db($db), :alias<wh>, :if-exists<bogus>) },
+        'unknown if_exists is rejected';
+
+# Frame / LazyFrame 入口
+is $df.to-sql('from_frame', :db($db), :alias<wh>), 2, 'Frame.to-sql writes';
+is $df.lazy.to-sql('from_lazy', :db($db), :alias<wh>), 2, 'LazyFrame.to-sql writes';
+is-deeply rows($d.read-sql('select * from wh.from_lazy order by id')),
+          [[1, 'a'], [2, 'b']], 'lazy content is correct';
+
+# ---------------------------------------------------------------- read paths
+is-deeply rows($d.read-sql-table('orders', :db($db), :alias<wh>)),
+          [[1, 'a'], [2, 'b'], [3, 'c']], 'read-sql-table omits the prefix';
+is-deeply rows($d.scan-sql-table('orders', :db($db), :alias<wh>).collect),
+          [[1, 'a'], [2, 'b'], [3, 'c']], 'scan-sql-table collects the same rows';
+is-deeply rows($d.read-sql('select * from wh.orders where id > ?', 1,
+                           :db($db), :alias<wh>)),
+          [[2, 'b'], [3, 'c']], 'read-sql binds parameters';
+dies-ok { $d.read-sql('delete from wh.orders', :db($db), :alias<wh>) },
+        'read-sql keeps the read-only guard';
+
+# schema 限定
+is $d.to-sql('orders_schema', $df, :db($db), :alias<wh>, :schema<main>), 2,
+   'explicit schema works';
+
+# ---------------------------------------------------------------- injection
+my $evil = 'x"; drop table wh.orders; --';
+is $d.to-sql($evil, $df, :db($db), :alias<wh>), 2,
+   'injection-shaped table name is just an identifier';
+ok $d.list-dbs.grep(*<name> eq 'wh'), 'table still exists after the injection attempt';
+is $d.read-sql('select count(*) from wh.orders').rows[0][0].Int, 3,
+   'orders was not dropped';
+is $d.attach-db($alt, 'qdb'), '"qdb"',
+   'path with a single quote attaches normally (no SQL injection)';
+ok $d.list-dbs.grep(*<name> eq 'qdb'),
+   'quoted path is treated as a path, not SQL text';
+
+# ---------------------------------------------------------------- sandbox
+my $sand = Duckula::Session.new(:sandbox);
+dies-ok { $sand.read-sql('select * from wh.orders', :db($db), :alias<wh>) },
+         'sandboxed session refuses read-sql with an external db';
+dies-ok { $sand.read-sql-table('orders', :db($db), :alias<wh>) },
+         'sandboxed session refuses read-sql-table';
+dies-ok { $sand.to-sql('t', $sand.sql(q[select 1 id]), :db($db), :alias<wh>) },
+         'sandboxed session refuses to-sql to an external db';
+lives-ok { $sand.to-sql('local', $sand.sql(q[select 1 id])) },
+          'sandboxed session can still write to a local table';
+
+# ---------------------------------------------------------------- detach
+$d.detach-db('wh');
+ok !$d.list-dbs.grep(*<name> eq 'wh'), 'detach-db removes the alias';
+
+done-testing;

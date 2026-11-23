@@ -43,9 +43,11 @@ use Duckula::Session;
 #|   $df.to-json / .to-excel         JSON / XLSX 导出（v0.27.0）
 #|   $df.index / .loc / .xs          Index 对象与 MultiIndex 算子（v0.28.0）
 #|   $df.sort-index / .swaplevel    索引排序与层交换（v0.28.0）
+#|   $s.read-sql / $df.to-sql       SQL 库读写，attach 外部 DuckDB（v0.29.0）
+#|   $s.dt.tz-localize / .to-period 时区与 Period（v0.29.0）
 unit module Duckula;
 
-our $VERSION = '0.28.0';
+our $VERSION = '0.29.0';
 
 my Duckula::Session $default;
 

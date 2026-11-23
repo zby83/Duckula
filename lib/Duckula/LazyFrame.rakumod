@@ -159,6 +159,21 @@ class Duckula::LazyFrame {
                                      :$replace, :$temporary);
     }
 
+    #| 把本计划写进 SQL 库的表（对标 pandas `DataFrame.to_sql`，v0.29.0）。
+    #| 惰性路径直接把编译好的 SQL 交给 COPY/CREATE，不需要先 collect。
+    method to-sql(
+        Str:D $table,
+        Str :$db,
+        Str :$alias = 'duckula_ext',
+        Str :$schema,
+        Str:D :$if-exists = 'replace',
+        --> Int
+    ) {
+        $!session.to-sql(
+            $table, self!write-sql, :$db, :$alias, :$schema, :$if-exists
+        );
+    }
+
     #| 追加到已有表，返回插入行数。
     method append-to(Str:D $table --> Int) {
         Duckula::Write::insert-into($!session, self!write-sql, $table);

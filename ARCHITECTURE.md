@@ -1667,6 +1667,47 @@ v0.21 的显式行号与 v0.22 的 `index-cols` 元数据解决了「按位置�
 回归 `t/32-index-labels.rakutest`（84 项）。Windows 与 WSL MoarVM 均为
 1357 项全绿；rakupp 新增 84 项全过。
 
+### 8.29 SQL 库读写与时区/Period（v0.29.0）
+
+**SQL 库读写。** 新模块 `Duckula::SqlDb` 把 pandas 的 `read_sql` / `to_sql`
+落到 DuckDB 原生的 `ATTACH` 上——sqlite/postgres 那些要装扩展的在当前 mingw
+构建里装不上（和 excel 一样），所以只支持 DuckDB 自己的 `.duckdb` 库文件。
+外部库的表必须写 `<alias>.<table>` 限定名（DuckDB 不跨 catalog 搜裸名），
+`read-sql-table` / `scan-sql-table` 帮你省掉前缀。防注入延续 §9：路径走
+`sql-literal`（ATTACH 不接受绑定参数）、别名/表名/schema 走 `quote-ident`、
+`if_exists` 走白名单、用户 SQL 照旧过 Guard 的只读判定。
+
+`attach-db` 幂等：先查 `duckdb_databases()`，同路径同别名直接复用（DuckDB
+不允许同一别名换 READ_ONLY/READ_WRITE 模式重挂），路径不同则报错。`to-sql`
+的 `:if-exists` 三态对齐 pandas——`fail`（已存在报错）/ `replace`（默认，
+重建）/ `append`（INSERT，返回本次插入行数而非表总行数）。写外部库要求非
+沙箱会话；写当前库不受限，因为数据不出库。
+
+`list-dbs` 把 `duckdb_databases()` 用 `string_agg` 拼成单个非 nullable 的
+VARCHAR 再 Raku 侧 split——`path` 的 nullable bitmap 与 `readonly` 的 BOOLEAN
+bitmap 都会踩 DB::DuckDB 在 rakupp 上的既有解码缺陷，单列纯字符串两端都稳。
+
+**时区与 Period。** 加在 `Duckula::TimeSeries`（SQL 构造函数）与
+`Duckula::DtAccessor` / `Duckula::Expr`（方法层）：
+
+| API | SQL | 语义 |
+|---|---|---|
+| `dt.tz-localize($tz)` | `CAST(col AS TIMESTAMP) AT TIME ZONE 'tz'` | naive 墙钟钉到时区 → TIMESTAMPTZ |
+| `dt.tz-convert($tz)` | `CAST(col AS TIMESTAMPTZ) AT TIME ZONE 'tz'` | 同一时刻换时区显示 → TIMESTAMP |
+| `dt.tz-offset($tz)` | 两个 localize 的 `epoch` 差 / 3600 | 相对 UTC 的偏移小时数（8 / 5.5） |
+| `dt.to-period($freq)` | `date_trunc(part, col)` | 周期起点 |
+| `dt.period-end($freq)` | 起点 + 一步 − 1 秒 | 周期终点（最后一秒） |
+| `dt.period-ordinal($freq)` | `year/quarter/month/...` | 周期内序号 |
+
+时区名与频率都走校验 + `sql-literal`/白名单。偏移不用 `strftime('%z')`——
+那个取的是**会话时区**，与目标时区无关；改用两个 `AT TIME ZONE` 的 epoch
+差才与目标时区绑定。TIMESTAMPTZ 的显示也跟随会话时区，所以测 UTC 要再
+`tz-convert('UTC')` 回墙钟比较，而不是读显示串。
+
+回归 `t/33-sql-db.rakutest`（31 项）与 `t/34-tz-period.rakutest`（27 项）。
+Windows 与 WSL MoarVM 均为 1415 项全绿；rakupp 新增 58 项全过，全量仍是
+HUGEINT / Arrow IPC / explode / `for |$s` 四处既有失败。
+
 ---
 
 ## 9. SQL 入口与混合查询

@@ -1,6 +1,7 @@
 use v6.d;
 use Duckula::SQL;
 use Duckula::Expr;
+use Duckula::TimeSeries;
 use Duckula::X::Series;
 
 #| Series 访问器（v0.23.0）：对标 pandas 的 `.str` / `.dt`。
@@ -192,4 +193,57 @@ class Duckula::DtAccessor {
     method epoch()    { self!call('epoch') }
     method last-day() { self!call('last_day') }
     method lastday()  { self.last-day }
+
+    # ---- 时区（v0.29.0）
+    #| 把 naive 墙钟钉到某时区 → TIMESTAMPTZ。
+    method tz-localize(Str:D $tz ) {
+        self!run(Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::tz-localize-sql(col-expr($!col), $tz),
+            columns => Set.new($!col),
+        ));
+    }
+    method tzlocalize(Str:D $tz ) { self.tz-localize($tz) }
+
+    #| TIMESTAMPTZ 换成目标时区的墙钟 → TIMESTAMP。
+    method tz-convert(Str:D $tz ) {
+        self!run(Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::tz-convert-sql(col-expr($!col), $tz),
+            columns => Set.new($!col),
+        ));
+    }
+    method tzconvert(Str:D $tz ) { self.tz-convert($tz) }
+
+    #| UTC 偏移字符串（如 '+08'）。
+    method tz-offset(Str:D $tz ) {
+        self!run(Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::tz-offset-sql(col-expr($!col), $tz),
+            columns => Set.new($!col),
+        ));
+    }
+
+    # ---- Period（v0.29.0）
+    #| 周期起点。freq: Y/Q/M/W/D/h/min/s（对齐 resample 的写法）。
+    method to-period(Str:D $freq ) {
+        self!run(Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::period-start-sql(col-expr($!col), $freq),
+            columns => Set.new($!col),
+        ));
+    }
+    method period-start(Str:D $freq ) { self.to-period($freq) }
+
+    #| 周期终点（周期最后一刻）。
+    method period-end(Str:D $freq ) {
+        self!run(Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::period-end-sql(col-expr($!col), $freq),
+            columns => Set.new($!col),
+        ));
+    }
+
+    #| 周期内的序号（年/季/月/周/日/时…）。
+    method period-ordinal(Str:D $freq ) {
+        self!run(Duckula::Expr.new(
+            sql     => Duckula::TimeSeries::period-ordinal-sql(col-expr($!col), $freq),
+            columns => Set.new($!col),
+        ));
+    }
 }

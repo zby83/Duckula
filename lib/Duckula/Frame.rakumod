@@ -326,6 +326,22 @@ class Duckula::Frame {
                                      :$replace, :$temporary);
     }
 
+    #| 把本 Frame 写进 SQL 库的表（对标 pandas `DataFrame.to_sql`，v0.29.0）。
+    #| 不给 `:$db` 时等价于 `to-table`（写当前库）；给了就 ATTACH 外部库再写。
+    #| `:if-exists` 三态 fail / replace（默认）/ append。
+    method to-sql(
+        Str:D $table,
+        Str :$db,
+        Str :$alias = 'duckula_ext',
+        Str :$schema,
+        Str:D :$if-exists = 'replace',
+        --> Int
+    ) {
+        $!session.to-sql(
+            $table, self, :$db, :$alias, :$schema, :$if-exists
+        );
+    }
+
     #| 追加到已有表（`INSERT INTO ... SELECT`），返回插入行数。
     #|
     #| 列按位置对齐。表不存在、列数与类型不兼容都让 DuckDB 当场报错 ——

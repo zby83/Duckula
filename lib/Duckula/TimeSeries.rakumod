@@ -191,3 +191,90 @@ class Duckula::Resample {
                    ~ ') AS __duckula_resampled ORDER BY 1');
     }
 }
+
+# ============================================================
+# 时区与 Period（v0.29.0）
+# ============================================================
+#
+# 时区：DuckDB 原生 `AT TIME ZONE` 双向转换，时区名走 sql-literal。
+#   tz-localize:  naive TIMESTAMP → TIMESTAMPTZ（把墙钟钉到某时区）
+#   tz-convert:   TIMESTAMPTZ → 另一时区的墙钟 TIMESTAMP（同一时刻换显示）
+# Period：用 date_trunc 求周期起点，起点 + 一个周期 - 一个最小单位求终点。
+# 频率字符串走白名单，绝不拼进 SQL 原文。
+
+#| 时区名的基本形状校验。DuckDB 自己会进一步查 IANA 库；这里先挡住
+#| 引号/分号/空白这类明显不是时区名的字符（具体名字仍走 sql-literal）。
+our sub check-tz(Str:D $tz --> Str) is export {
+    die Duckula::X::Frame.new(reason => 'time zone name cannot be empty')
+        unless $tz.chars;
+    die Duckula::X::Frame.new(
+        reason => "invalid time zone name {$tz.raku}; expected an IANA name "
+                ~ "like 'Asia/Shanghai' or 'UTC'"
+    ) unless $tz ~~ /^ <[A..Z a..z 0..9 _ \/ + \-]> + $/;
+    $tz;
+}
+
+#| naive TIMESTAMP 钉到某时区 → TIMESTAMPTZ。
+our sub tz-localize-sql(Str:D $col, Str:D $tz --> Str) is export {
+    '(CAST(' ~ $col ~ ' AS TIMESTAMP) AT TIME ZONE ' ~ sql-literal(check-tz($tz)) ~ ')';
+}
+
+#| TIMESTAMPTZ 换成目标时区的墙钟 → TIMESTAMP。
+our sub tz-convert-sql(Str:D $col, Str:D $tz --> Str) is export {
+    '(CAST(' ~ $col ~ ' AS TIMESTAMPTZ) AT TIME ZONE ' ~ sql-literal(check-tz($tz)) ~ ')';
+}
+
+#| 某时区相对 UTC 的偏移小时数（如 8 或 5.5）。
+#|
+#| 不用 strftime 的 %z：那个取的是**会话时区**的偏移，与目标时区无关
+#| （TIMESTAMPTZ 的显示也跟着会话时区走）。改用两个 localize 的 epoch 差：
+#| 同一墙钟钉到目标时区和 UTC，时刻差就是该时区的偏移秒数，除以 3600 得小时。
+our sub tz-offset-sql(Str:D $col, Str:D $tz --> Str) is export {
+    my Str $t   = sql-literal(check-tz($tz));
+    my Str $utc = sql-literal('UTC');
+    '((epoch(CAST(' ~ $col ~ ' AS TIMESTAMP) AT TIME ZONE ' ~ $utc ~ ')'
+        ~ ' - epoch(CAST(' ~ $col ~ ' AS TIMESTAMP) AT TIME ZONE ' ~ $t ~ '))'
+        ~ ' / 3600.0)';
+}
+
+#| Period 频率白名单。value 是 date_trunc 的 part；step 用于终点计算。
+my constant %PERIOD = (
+    y    => %(part => 'year',       step => 'INTERVAL 1 YEAR',   back => 'INTERVAL 1 SECOND', ordinal => 'year'),
+    a    => %(part => 'year',       step => 'INTERVAL 1 YEAR',   back => 'INTERVAL 1 SECOND', ordinal => 'year'),
+    q    => %(part => 'quarter',    step => 'INTERVAL 3 MONTH',  back => 'INTERVAL 1 SECOND', ordinal => 'quarter'),
+    m    => %(part => 'month',      step => 'INTERVAL 1 MONTH',  back => 'INTERVAL 1 SECOND', ordinal => 'month'),
+    w    => %(part => 'week',       step => 'INTERVAL 7 DAY',    back => 'INTERVAL 1 SECOND', ordinal => 'week'),
+    d    => %(part => 'day',        step => 'INTERVAL 1 DAY',    back => 'INTERVAL 1 SECOND', ordinal => 'dayofyear'),
+    h    => %(part => 'hour',       step => 'INTERVAL 1 HOUR',   back => 'INTERVAL 1 SECOND', ordinal => 'hour'),
+    't'  => %(part => 'minute',     step => 'INTERVAL 1 MINUTE', back => 'INTERVAL 1 SECOND', ordinal => 'minute'),
+    min  => %(part => 'minute',     step => 'INTERVAL 1 MINUTE', back => 'INTERVAL 1 SECOND', ordinal => 'minute'),
+    s    => %(part => 'second',     step => 'INTERVAL 1 SECOND', back => 'INTERVAL 1 MILLISECOND', ordinal => 'second'),
+);
+
+our sub check-period-freq(Str:D $freq --> Hash) is export {
+    my Str $f = $freq.trim.lc;
+    die Duckula::X::Frame.new(
+        reason => "unsupported period frequency '$freq'; use one of "
+                ~ <%PERIOD.keys.sort.join(', ')>
+    ) unless %PERIOD{$f};
+    %PERIOD{$f};
+}
+
+#| 周期起点：date_trunc(part, col)。
+our sub period-start-sql(Str:D $col, Str:D $freq --> Str) is export {
+    my %p = check-period-freq($freq);
+    'date_trunc(' ~ sql-literal(%p<part>) ~ ', ' ~ $col ~ ')';
+}
+
+#| 周期终点：起点 + 一个周期 - 一个最小单位，落在周期最后一刻。
+our sub period-end-sql(Str:D $col, Str:D $freq --> Str) is export {
+    my %p = check-period-freq($freq);
+    '(' ~ period-start-sql($col, $freq) ~ ' + ' ~ %p<step>
+        ~ ' - ' ~ %p<back> ~ ')';
+}
+
+#| 周期内的序号（年/季/月/周/日序号），对标 pandas Period 的序数部件。
+our sub period-ordinal-sql(Str:D $col, Str:D $freq --> Str) is export {
+    my %p = check-period-freq($freq);
+    %p<ordinal> ~ '(' ~ $col ~ ')';
+}
