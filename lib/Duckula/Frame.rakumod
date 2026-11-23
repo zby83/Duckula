@@ -14,6 +14,8 @@ use Duckula::LazyFrame;
 use Duckula::Plan;
 use Duckula::Arrow;
 use Duckula::Write;
+use Duckula::FrameOps;
+use Duckula::TimeSeries;
 use Duckula::X::Frame;
 
 #| DuckDB 里「Raku 没有原生对应类型、被驱动解码成十进制字符串」的类型。
@@ -292,6 +294,20 @@ class Duckula::Frame {
     ) {
         Duckula::Write::write-csv($!session, $!relation-sql, $path,
                                   :$header, :$delimiter, :$quote, :$null);
+    }
+
+    #| 写成 JSON，返回行数。`:format<array>`（默认）产出 JSON 数组，
+    #| `:format<newline-delimited>` 产出 NDJSON。路径走转义。
+    method to-json(Str:D $path, Str:D :$format = 'array' --> Int) {
+        Duckula::Write::write-json($!session, $!relation-sql, $path, :$format);
+    }
+
+    #| 写成 XLSX，返回行数。有 DuckDB excel 扩展时走 COPY，否则走纯 Raku
+    #| 的 XLSX 写出兜底；非默认 sheet 名一律走兜底路径。
+    method to-excel(Str:D $path, Str:D :$sheet = 'Sheet1' --> Int) {
+        Duckula::Write::write-excel($!session, $!relation-sql, $path,
+                                    :$sheet, rows => self.rows,
+                                    names => self.names);
     }
 
     #| 变成一张真表（`CREATE TABLE ... AS`），返回行数。
@@ -1129,6 +1145,167 @@ class Duckula::Frame {
     #| 一行」；这里还多出类型、近似唯一值数和空值率 —— 信息量更大。
     method describe(--> Duckula::Frame) {
         self.derived(describe-sql($!relation-sql));
+    }
+
+    # =================================================================
+    # 常用属性与函数式 API（v0.27.0）
+    # =================================================================
+
+    #| 列名 → DuckDB 类型名（来自 `DESCRIBE`，只问 schema 不搬数据）。
+    method dtypes(--> Hash) {
+        my $res = $!session.conn.query(
+            'DESCRIBE SELECT * FROM (' ~ $!relation-sql ~ ') AS __duckula_dtypes'
+        );
+        my %out;
+        for $res.arrays.List -> $row {
+            %out{$row[0].Str} = $row[1].Str;
+        }
+        %out;
+    }
+
+    #| 一页文字摘要，形状接近 pandas 的 `DataFrame.info()`。
+    #| 返回 Str（不直接打印），`say $df.info` 即可。每列的非空计数在
+    #| 同一条 SELECT 里算完，只有类型来自额外的 DESCRIBE。
+    method info(--> Str) {
+        my List $names = self.names;
+        my @counts = $names.kv.map(-> $i, $n {
+            'count(' ~ quote-ident($n) ~ ') AS ' ~ quote-ident("__nn_$i")
+        });
+        my Str $q = 'SELECT count(*) AS ' ~ quote-ident('__duckula_n')
+                  ~ (@counts.elems ?? ', ' ~ @counts.join(', ') !! '')
+                  ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_info';
+        my @row = $!session.conn.query($q).arrays.List[0].List;
+        my Int $n = @row[0].Int;
+        my Hash $types = self.dtypes;
+
+        my @lines = "Duckula::Frame: $n rows × {$names.elems} columns",
+                    '#   Column  Non-Null Count  Dtype';
+        for $names.kv -> $i, $name {
+            my Int $non-null = @row[$i + 1].Int;
+            @lines.push: sprintf('%-3d %-8s %-5d non-null      %s',
+                                 $i, $name, $non-null, $types{$name} // '?');
+        }
+        @lines.join("\n");
+    }
+
+    #| pandas 的 `DataFrame.size`：元素总数 = 行数 × 列数。
+    method size(--> Int) { self.elems * self.names.elems }
+
+    #| pandas 的 `DataFrame.empty`：没有行或没有列。
+    method empty(--> Bool) { self.elems == 0 || self.names.elems == 0 }
+
+    #| where / mask 共用的逐列条件替换。条件为 Expr 时走列名白名单；
+    #| 为字符串片段时走 Guard；为 Series 时要求来自同一个 Frame。
+    method !fill-frame($cond, $other, @args, Bool:D :$mask --> Duckula::Frame) {
+        my Str $c;
+        my Set $cols;
+        my Str $source = $!relation-sql;
+        if $cond ~~ Duckula::Series {
+            my $cf = $cond.frame;
+            die Duckula::X::Frame.new(
+                reason => 'condition Series must come from the same session'
+            ) unless $cf.defined && $cf.session === $!session;
+            die Duckula::X::Frame.new(
+                reason => 'condition Series must have the same columns as this Frame'
+            ) unless Set.new($cf.names) eqv self.names.Set;
+            die Duckula::X::Frame.new(
+                reason => "no condition column named '{$cond.name}'"
+            ) unless $cond.name ∈ $cf.names.Set;
+
+            # 布尔 Series 通常是 self 的派生 Frame（那一列已变成 true/false）。
+            # 直接用它的 SQL 当源会把原列也换成布尔值，所以按扫描序 JOIN
+            # 回 self：数据列取 self 的原值，条件列取派生后的布尔值。
+            my Set $known = self.names.Set;
+            my Str $ord = '__duckula_ord';
+            my Str $cc  = '__duckula_cond';
+            $ord ~= '_' while $ord ∈ $known;
+            $cc  ~= '_' while $cc ∈ $known || $cc eq $ord;
+            $source =
+                'SELECT __duckula_self.*, __duckula_cond.'
+              ~ quote-ident($cond.name) ~ ' AS ' ~ quote-ident($cc)
+              ~ ' FROM (SELECT *, row_number() OVER () AS ' ~ quote-ident($ord)
+              ~ ' FROM (' ~ $!relation-sql ~ ') AS __src_self) AS __duckula_self'
+              ~ ' LEFT JOIN (SELECT row_number() OVER () AS ' ~ quote-ident($ord)
+              ~ ', ' ~ quote-ident($cond.name) ~ ' FROM (' ~ $cf.relation-sql
+              ~ ') AS __src_cond) AS __duckula_cond USING (' ~ quote-ident($ord) ~ ')';
+            $c = col($cc).render;
+            $cols = Set.new;
+        } else {
+            ($c, $cols) = normalize-condition($cond, @args);
+        }
+        self!check-columns($cols, $mask ?? 'mask' !! 'where');
+
+        my Hash $types = self.dtypes;
+        my @exprs = self.names.map(-> $n {
+            fill-expression($n, $c, $other, :$mask, type => $types{$n})
+                ~ ' AS ' ~ quote-ident($n)
+        });
+        self.derived('SELECT ' ~ @exprs.join(', ')
+                     ~ ' FROM (' ~ $source ~ ') AS __duckula_fill');
+    }
+
+    #| 条件为真的位置保留原值，其余替换为 `$other`（默认 NULL）。
+    method where($cond, $other = Any, *@args --> Duckula::Frame) {
+        self!fill-frame($cond, $other, @args, :!mask);
+    }
+
+    #| 条件为真的位置替换为 `$other`，其余保留原值。
+    method mask($cond, $other = Any, *@args --> Duckula::Frame) {
+        self!fill-frame($cond, $other, @args, :mask);
+    }
+
+    #| pandas 的 `query`：就是 SQL 片段过滤，`and/or/not` 都能用；
+    #| 值走 `?` 绑定（`$df.query('amount > ?', 100)`）。
+    method query(Str:D $expr, *@args --> Duckula::Frame) {
+        self.filter($expr, |@args);
+    }
+
+    #| 把 Raku 闭包作用在指定列上，返回整张 Frame（该列被替换）。
+    #| 闭包作用于每个非 NULL 元素；NULL 原样保留。
+    method map(&fn, Str:D :$column! --> Duckula::Frame) {
+        die Duckula::X::Frame.new(reason => "no column named '$column'")
+            unless $column ∈ self.names.Set;
+        my @vals = self.column($column).to-list(:typed)
+                       .map(-> $v { $v.defined ?? &fn($v) !! $v }).List;
+        self.derived(replace-column-sql(
+            $!relation-sql, $column, @vals, self.names));
+    }
+
+    #| 函数式 apply。`:axis(0)` 逐列把闭包作用到每个元素（等价于对每列
+    #| 调 `.map`）；`:axis(1)` 逐行把闭包作用到一行 Array，结果写成新列
+    #| `__duckula_apply`（同名时自动加下划线）。
+    #|
+    #| 与 pandas 的区别：pandas 的 axis=0 是把**整列 Series** 交给闭包；
+    #| 这里按元素调用，更好预测，也避免把计算搬出 DuckDB 之后还要重建
+    #| Series。需要整列语义时直接写 `$df.column('x')` 再交给闭包。
+    method apply(&fn, Int:D :$axis = 0 --> Duckula::Frame) {
+        die Duckula::X::Frame.new(reason => 'apply axis must be 0 or 1')
+            unless $axis == 0 || $axis == 1;
+
+        if $axis == 0 {
+            my $f = self;
+            $f = $f.map(&fn, :column($_)) for self.names;
+            return $f;
+        }
+
+        my @vals = self.rows.map(-> $row { &fn($row) }).List;
+        my Str $col = '__duckula_apply';
+        $col ~= '_' while $col ∈ self.names.Set;
+        self.derived(add-column-sql(
+            $!relation-sql, $col, @vals, self.names));
+    }
+
+    #| 时间重采样。`$df.resample('15min', :on<ts>).agg(col('v').sum.alias('s'))`。
+    #| 先按规则把时间列换成桶起点，再走 group-by，所以聚合语义、列名
+    #| 白名单和自动命名都与 group-by 一致；结果按时间升序。
+    method resample(Str:D $rule, Str:D :$on! --> Duckula::Resample) {
+        die Duckula::X::Frame.new(reason => "no column named '$on'")
+            unless $on ∈ self.names.Set;
+        Duckula::Resample.new(
+            frame  => self,
+            column => $on,
+            bucket => resample-bucket-sql($rule, $on),
+        );
     }
 
     #| pandas 风格的取列，但用的是 Raku 的 `{}` 而不是 `[]`：

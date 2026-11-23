@@ -1,6 +1,7 @@
 use v6.d;
 use Duckula::SQL;
 use Duckula::Clean;
+use Duckula::TimeSeries;
 use Duckula::X::Frame;
 
 #| 聚合函数名 → 自动命名用的后缀。
@@ -357,6 +358,109 @@ class Duckula::Expr {
         );
 
         $e.clone-with(label => $!label.defined ?? "{$!label}_rolling_{%AGG-SUFFIX{$fn}}" !! Str);
+    }
+
+    #| 通用窗口聚合（v0.27.0）：rolling / expanding 共用的骨架。
+    #| `min-periods > 1` 时用同一个帧的 count(*) 做门槛，不足的行给 NULL；
+    #| CASE 包住窗口后仍把 `window` 传下去，Frame.with-column 据此锚定行序。
+    method !window-agg(
+        Str:D $fn,
+        Str:D $frame,
+        Int:D $min-periods,
+        List $by,
+        List $order-by,
+        Bool:D $desc,
+        Str:D $suffix,
+        --> Duckula::Expr
+    ) {
+        my $e = self!make-window(
+            $fn ~ '(' ~ $!sql ~ ')', $by, $order-by, $desc, $frame);
+
+        if $min-periods > 1 {
+            my $c = self!make-window(
+                'count(' ~ $!sql ~ ')', $by, $order-by, $desc, $frame);
+            $e = Duckula::Expr.new(
+                sql     => 'CASE WHEN ' ~ $c.sql ~ ' >= ' ~ $min-periods
+                           ~ ' THEN ' ~ $e.sql ~ ' ELSE NULL END',
+                columns => $e.columns ∪ $c.columns,
+                label   => $e.label,
+                window  => $e.window,
+            );
+        }
+
+        $e.clone-with(
+            label => $!label.defined ?? "{$!label}_{$suffix}" !! Str);
+    }
+
+    #| `$s.rolling(3).mean` 这类调用落到这里的 Expr 版本。
+    #| fn 走白名单（pandas 名 → DuckDB 名），窗口帧由 TimeSeries 生成。
+    method rolling(
+        Str:D $fn,
+        Int:D $w,
+        *@by,
+        :$order-by,
+        Bool :$desc = False,
+        Bool :$center = False,
+        Int :$min-periods = 1,
+        --> Duckula::Expr
+    ) {
+        self!window-agg(
+            check-roll-fn($fn),
+            Duckula::TimeSeries::rolling-frame($w, :$center),
+            $min-periods,
+            self!keys(|@by),
+            $order-by.defined ?? self!keys($order-by) !! (),
+            $desc,
+            "rolling_{$fn}",
+        );
+    }
+
+    #| 从头累积到当前行（pandas 的 expanding）。
+    method expanding(
+        Str:D $fn,
+        *@by,
+        :$order-by,
+        Bool :$desc = False,
+        Int :$min-periods = 1,
+        --> Duckula::Expr
+    ) {
+        self!window-agg(
+            check-roll-fn($fn),
+            Duckula::TimeSeries::expanding-frame(),
+            $min-periods,
+            self!keys(|@by),
+            $order-by.defined ?? self!keys($order-by) !! (),
+            $desc,
+            "expanding_{$fn}",
+        );
+    }
+
+    #| 百分比变化：`x / lag(x, periods) - 1`。
+    #| 分母用 NULLIF 挡住除零 —— DuckDB 的 1/0 是 Inf，pandas 是 NaN。
+    method pct-change(
+        Int:D $periods = 1,
+        *@by,
+        :$order-by,
+        Bool :$desc = False,
+        --> Duckula::Expr
+    ) {
+        die Duckula::X::Frame.new(
+            reason => "pct-change periods must be >= 1, got $periods"
+        ) if $periods < 1;
+
+        my $lag = self!make-window(
+            'lag(' ~ $!sql ~ ', ' ~ $periods ~ ')',
+            self!keys(|@by),
+            $order-by.defined ?? self!keys($order-by) !! (),
+            $desc,
+            '',
+        );
+        Duckula::Expr.new(
+            sql     => '((' ~ $!sql ~ ') / NULLIF(' ~ $lag.sql ~ ', 0) - 1)',
+            columns => $lag.columns,
+            label   => $!label.defined ?? "{$!label}_pct" !! Str,
+            window  => $lag.window,
+        );
     }
 
     #| 换一个 label 造一份新 Expr（内部用，避免十处重复写全字段构造）。

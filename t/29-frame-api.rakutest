@@ -1,0 +1,112 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::X::Frame;
+
+# v0.27.0：DataFrame 常用属性与函数式 API
+#   dtypes / info / size / empty
+#   where / mask / query / map / apply
+#   以及 Raku 闭包值写回时的行序与类型保持。
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+sub rows($x)  { $x.rows.Array }
+sub lrows($x) { $x.collect.rows.Array }
+
+my $d = duckula;
+my $df = $d.sql(q[select * from (values
+    (1,'a',10,NULL), (2,'b',20,5), (3,'c',30,7)
+) t(id,city,amount,opt)]);
+
+# ---------------------------------------------------------------- 属性
+my Hash $types = $df.dtypes;
+is $types<id>,      'INTEGER', 'dtypes: INTEGER';
+is $types<city>,    'VARCHAR', 'dtypes: VARCHAR';
+is $types<amount>,  'INTEGER', 'dtypes: second INTEGER';
+ok $types<opt>:exists, 'dtypes: NULL-only column still present';
+
+my Str $info = $df.info;
+ok $info.contains('3 rows × 4 columns'), 'info: shape header';
+ok $info.contains('amount'), 'info: column listed';
+ok $info.contains('INTEGER'), 'info: dtype listed';
+ok $info ~~ /\d+ \s+ non\-null/, 'info: non-null count column';
+
+is $df.size, 12, 'size = rows × columns';
+ok !$df.empty, 'non-empty frame';
+ok $df.head(0).empty, 'head(0) is empty';
+ok $df.select('id').elems == 3, 'select still works alongside new methods';
+
+# ---------------------------------------------------------------- where / mask
+is-deeply rows($df.where(col('amount') > 15, 0)),
+    [[0, '0', 0, 0], [2, 'b', 20, 5], [3, 'c', 30, 7]],
+    'where replaces non-matching rows across mixed column types';
+
+is-deeply rows($df.mask(col('id') == 2, -1)),
+    [[1, 'a', 10, Any], [-1, '-1', -1, -1], [3, 'c', 30, 7]],
+    'mask replaces matching rows';
+
+is-deeply rows($df.where(col('city') == 'b', 'X')),
+    [[Any, 'X', Any, Any], [2, 'b', 20, 5], [Any, 'X', Any, Any]],
+    'where with string literal uses TRY_CAST (unconvertible becomes NULL)';
+
+my $flag = $df.column('amount').gt(15);
+is-deeply rows($df.where($flag, 0)),
+    [[0, '0', 0, 0], [2, 'b', 20, 5], [3, 'c', 30, 7]],
+    'where accepts a boolean Series from the same session';
+
+is-deeply rows($df.where('amount > ?', 0, 25)),
+    [[0, '0', 0, 0], [0, '0', 0, 0], [3, 'c', 30, 7]],
+    'where with bound SQL fragment';
+
+ok dies({ $df.where('amount > 0; DROP TABLE x', 0) }),
+    'where rejects multi-statement fragments';
+ok dies({ $df.where('amount > ?', 0) }),
+    'where rejects placeholder mismatch';
+ok dies({ $df.where(col('missing') > 0, 0) }),
+    'where checks Expr column names';
+
+# ---------------------------------------------------------------- query
+is-deeply rows($df.query('amount > 15 and id < 3')),
+    [[2, 'b', 20, 5],], 'query accepts SQL boolean operators';
+is-deeply rows($df.query('amount > ?', 25)),
+    [[3, 'c', 30, 7],], 'query binds values';
+is-deeply lrows($df.filter(col('amount') > 15).lazy.query('id < 3')),
+    rows($df.filter(col('amount') > 15).filter('id < 3')),
+    'lazy query matches eager filter';
+
+# ---------------------------------------------------------------- map / apply
+is-deeply rows($df.map(-> $v { $v * 2 }, :column<amount>)),
+    [[1, 'a', 20, Any], [2, 'b', 40, 5], [3, 'c', 60, 7]],
+    'Frame.map replaces one column and keeps row order';
+
+is-deeply rows($df.apply(-> $v { $v ~~ Str ?? $v.uc !! $v + 1 }, :axis(0))),
+    [[2, 'A', 11, Any], [3, 'B', 21, 6], [4, 'C', 31, 8]],
+    'Frame.apply axis=0 maps every column elementwise';
+
+is-deeply rows($df.apply(-> $row { $row[1] ~ $row[2] }, :axis(1))),
+    [[1, 'a', 10, Any, 'a10'],
+     [2, 'b', 20, 5, 'b20'],
+     [3, 'c', 30, 7, 'c30']],
+    'Frame.apply axis=1 appends a computed column';
+
+ok dies({ $df.apply(-> $v { $v }, :axis(2)) }), 'apply rejects invalid axis';
+ok dies({ $df.map(-> $v { $v }, :column<nope>) }), 'map rejects missing column';
+
+# ---------------------------------------------------------------- Series 侧
+my $s = $df.column('amount');
+is-deeply $s.map(-> $v { $v + 1 }).to-list, (11, 21, 31),
+    'Series.map returns a transformed Series';
+is-deeply $s.apply(-> $v { $v - 1 }).to-list, (9, 19, 29),
+    'Series.apply is an alias of map';
+is-deeply $s.where(col('amount') > 15, 0).to-list, (0, 20, 30),
+    'Series.where';
+is-deeply $s.mask(col('amount') > 15, 0).to-list, (10, 0, 0),
+    'Series.mask';
+is-deeply $df.column('opt').map(-> $v { $v * 10 }).to-list,
+    (Any, 50, 70), 'Series.map keeps NULL without calling the closure';
+
+done-testing;

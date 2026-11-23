@@ -5,6 +5,8 @@ use Duckula::Index;
 use Duckula::Accessor;
 use Duckula::Expr;
 use Duckula::Stats;
+use Duckula::FrameOps;
+use Duckula::TimeSeries;
 use Duckula::X::Series;
 
 # 类还没声明，不能用类型名做前向引用，改查类名（同样可靠）。
@@ -404,6 +406,147 @@ class Duckula::Series does Iterable {
     }
     method rolling-mean(Int $w --> Duckula::Series) {
         self!apply-expr(col($!name).rolling-mean($w));
+    }
+
+    # ============================================================
+    # 函数式 API 与时间窗口（v0.27.0）
+    # ============================================================
+
+    #| Raku 闭包算好的一列值写回 DuckDB，仍拿回 raw ColumnView。
+    #| 这是 map/apply/ewm 共用的桥：值先在 Raku 里过一遍，之后再回到
+    #| SQL-first 的世界，后续链式算子照常可用。
+    method !write-values(@vals --> Duckula::Series) {
+        my $f = self!source-frame;
+        my Str $sql = replace-column-sql(
+            $f.relation-sql, $!name, @vals, $f.names);
+        $f.derived($sql).column($!name);
+    }
+
+    #| 逐元素映射。NULL 不经闭包、原样保留（和 pandas 的常用写法一致）。
+    #| 闭包返回值支持数值、Bool、Str、Date/DateTime、Nil/Any。
+    method map(&fn --> Duckula::Series) {
+        my @vals = self.to-list.map(-> $v { $v.defined ?? &fn($v) !! $v }).List;
+        self!write-values(@vals);
+    }
+
+    #| `apply` 在 Series 上是 `map` 的同义词。
+    method apply(&fn --> Duckula::Series) { self.map(&fn) }
+
+    #| 条件替换（pandas 的 `Series.where`）：cond 为 True 保留原值，
+    #| 否则换成 `$other`（默认 NULL）。NULL 条件按 False 处理。
+    #| cond 可以是 Expr、同来源的布尔 Series，或带 `?` 绑定的 SQL 片段。
+    method where($cond, $other = Any, *@args --> Duckula::Series) {
+        my Str $c;
+        my Set $cols;
+        if is-series($cond) {
+            die Duckula::X::Series.new(
+                reason => 'condition Series must come from the same Frame'
+            ) unless self.same-origin($cond);
+            $c = col($cond.name).render;
+            $cols = Set.new($cond.name);
+        } else {
+            ($c, $cols) = normalize-condition($cond, @args);
+        }
+        my Str $type = ($!frame.defined ?? $!frame.dtypes{$!name} !! Str) // Str;
+        self!apply-expr(Duckula::Expr.new(
+            sql     => fill-expression($!name, $c, $other, :!mask, :$type),
+            columns => $cols ∪ Set.new($!name),
+        ));
+    }
+
+    #| `mask` 与 `where` 相反：cond 为 True 时替换，否则保留原值。
+    method mask($cond, $other = Any, *@args --> Duckula::Series) {
+        my Str $c;
+        my Set $cols;
+        if is-series($cond) {
+            die Duckula::X::Series.new(
+                reason => 'condition Series must come from the same Frame'
+            ) unless self.same-origin($cond);
+            $c = col($cond.name).render;
+            $cols = Set.new($cond.name);
+        } else {
+            ($c, $cols) = normalize-condition($cond, @args);
+        }
+        my Str $type = ($!frame.defined ?? $!frame.dtypes{$!name} !! Str) // Str;
+        self!apply-expr(Duckula::Expr.new(
+            sql     => fill-expression($!name, $c, $other, :mask, :$type),
+            columns => $cols ∪ Set.new($!name),
+        ));
+    }
+
+    #| 百分比变化：`(x - lag(x, n)) / lag(x, n)`。
+    method pct-change(Int:D $periods = 1 --> Duckula::Series) {
+        self!apply-expr(col($!name).pct-change($periods));
+    }
+
+    #| 滚动窗口对象：`$s.rolling(3).mean` / `.sum` / `.std` / ...
+    #| 默认窗口不满也算（min-periods=1）；`:center` 居中；`:min-periods`
+    #| 大于 1 时不足的行给 NULL。
+    method rolling(
+        Int:D $w,
+        Bool :$center = False,
+        Int :$min-periods = 1,
+        --> Duckula::Rolling
+    ) {
+        my $s = self;
+        Duckula::Rolling.new(
+            window => $w,
+            run    => -> Str $fn {
+                $s.apply-expr(
+                    col($s.name).rolling($fn, $w, :$center, :$min-periods)
+                );
+            },
+        );
+    }
+
+    #| 累积窗口对象：`$s.expanding.mean` / `.sum` / ...
+    method expanding(Int :$min-periods = 1 --> Duckula::Expanding) {
+        my $s = self;
+        Duckula::Expanding.new(
+            run => -> Str $fn {
+                $s.apply-expr(col($s.name).expanding($fn, :$min-periods));
+            },
+        );
+    }
+
+    #| 指数加权移动平均。必须给且只给一个 span / alpha / halflife。
+    #| 默认 `adjust => True`（pandas 的默认），窗口不满也算。
+    #| DuckDB 没有 EWMA 窗口函数，这里在 Raku 里递推后写回，属于非向量化路径。
+    method ewm(
+        Int :$span,
+        Num :$alpha,
+        Num :$halflife,
+        Bool :$adjust = True,
+        Int :$min-periods = 1,
+        --> Duckula::Ewm
+    ) {
+        my Int $given = ($span.defined ?? 1 !! 0)
+                      + ($alpha.defined ?? 1 !! 0)
+                      + ($halflife.defined ?? 1 !! 0);
+        die Duckula::X::Series.new(
+            reason => 'ewm() needs exactly one of :span, :alpha or :halflife'
+        ) unless $given == 1;
+
+        my Num $a = $alpha.defined ?? $alpha.Num
+                  !! $span.defined ?? 2e0 / ($span + 1)
+                  !! 1e0 - (0.5e0 ** (1e0 / $halflife.Num));
+        die Duckula::X::Series.new(
+            reason => "ewm decay must be in (0, 1], got {$a}"
+        ) unless 0e0 < $a <= 1e0;
+
+        my $s = self;
+        Duckula::Ewm.new(
+            values      => self.to-list.List,
+            alpha       => $a,
+            :$adjust,
+            :$min-periods,
+            write       => -> @vals {
+                my $f = $s!source-frame;
+                my Str $sql = replace-column-sql(
+                    $f.relation-sql, $s.name, @vals, $f.names);
+                $f.derived($sql).column($s.name);
+            },
+        );
     }
 
     # ============================================================

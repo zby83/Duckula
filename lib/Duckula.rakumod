@@ -34,9 +34,16 @@ use Duckula::Session;
 #|   $s.read-json / .scan-json        JSON / NDJSON 读入（v0.26.0）
 #|   $s.read-excel / .scan-excel      XLSX 读入（v0.26.0）
 #|   $s.read-parquet / .scan-parquet  Parquet 读入（v0.4.0 起）
+#|   $df.dtypes / .info / .size       常用属性（v0.27.0）
+#|   $df.where / .mask / .query       条件替换与 SQL 过滤（v0.27.0）
+#|   $df.map / .apply  / $s.map       Raku 闭包逐元素映射（v0.27.0）
+#|   $s.rolling(3).mean / .expanding 滚动与累积窗口（v0.27.0）
+#|   $s.pct-change / .ewm(:span(3))  百分比变化与指数加权（v0.27.0）
+#|   $df.resample('15min', :on<ts>)  时间重采样（v0.27.0）
+#|   $df.to-json / .to-excel         JSON / XLSX 导出（v0.27.0）
 unit module Duckula;
 
-our $VERSION = '0.26.0';
+our $VERSION = '0.27.0';
 
 my Duckula::Session $default;
 

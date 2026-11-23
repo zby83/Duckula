@@ -232,6 +232,33 @@ my $n = $d.scan-json('events.ndjson', :format<newline_delimited>);
 my $x = $d.read-excel('book.xlsx');         # 有 excel 扩展走 read_xlsx
 my $p = $d.read-parquet('orders.parquet');  # Parquet 从 v0.4.0 起就有
 say $d.describe-excel('book.xlsx');         # sheets / rows / cols
+
+# 26. 常用属性与函数式 API（v0.27.0）
+say $df.dtypes;                             # 列名 → DuckDB 类型
+say $df.info;                               # 一页文字摘要（返回 Str）
+say $df.size; say $df.empty;                # 元素总数 / 是否为空
+say $df.where(col('amount') > 100, 0).rows; # 条件为假的格子替换
+say $df.mask(col('id') == 2, -1).rows;      # 条件为真的格子替换
+say $df.query('amount > ?', 100).rows;      # SQL 片段过滤，值走绑定
+say $df.map(-> $v { $v * 2 }, :column<amount>).rows;
+say $df.apply(-> $row { $row[1] ~ $row[2] }, :axis(1)).rows;
+say $s.map(-> $v { $v + 1 }).to-list;
+
+# 27. 时间序列（v0.27.0）
+my $v = $df{'amount'};
+say $v.rolling(3).mean.to-list;             # 另有 sum/min/max/count/std/var/median
+say $v.rolling(3, :min-periods(3)).mean.to-list;
+say $v.expanding.sum.to-list;               # 从头累积
+say $v.pct-change.to-list;                  # 变化率，分母为 0 时给 NULL
+say $v.ewm(:span(10)).mean.to-list;         # 也可 :alpha / :halflife
+say $df.resample('15min', :on<ts>)          # ts 是时间列
+       .agg(col('amount').sum.alias('total')).rows;
+
+# 28. 导出（v0.27.0）
+say $df.to-json('out.json');                # JSON 数组
+say $df.to-json('out.ndjson', :format<newline-delimited>);
+say $df.to-excel('out.xlsx', :sheet<Data>); # 纯 Raku XLSX 写出，不依赖扩展
+say $df.lazy.to-json('lazy.json');          # 惰性路径同语义
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -274,17 +301,22 @@ $s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
 的类型是 **SELECT**、`EXPLAIN ANALYZE DELETE ...` 的类型是 **EXPLAIN**，两条都会真的
 改数据。`$s.sql(..., :unsafe)` 显式放开。
 
-写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做，一行都不经过 Raku；写表走
-`CREATE TABLE AS` / `INSERT INTO ... SELECT`，数据同样不出库。`COPY` **不接受绑定
-参数**，所以路径与表名必须转义（`sql-literal` 单引号双写、`quote-ident` 双引号双写），
-带引号的文件名和表名都实测可用。沙箱会话（`Session.new(:sandbox)`）写文件会被当场
-拒绝并说清原因，写表不受影响——表不出库。
+Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做，一行都不
+经过 Raku；写表走 `CREATE TABLE AS` / `INSERT INTO ... SELECT`，数据同样不出库。
+`COPY` **不接受绑定参数**，所以路径与表名必须转义（`sql-literal` 单引号双写、
+`quote-ident` 双引号双写），带引号的文件名和表名都实测可用。XLSX 是例外：
+`to-excel` 自己写一个最小 OOXML 包（stored ZIP + inlineStr），因为 DuckDB 的
+`COPY ... (FORMAT XLSX)` 在本机版本上不写表头，读回来会少一行。Raku 闭包
+（`map` / `apply` / `ewm`）同样要把值过一遍 Raku，写回时按扫描序 JOIN VALUES
+表，显式投影列名以免同名列被 `EXCLUDE` 一起排除。沙箱会话
+（`Session.new(:sandbox)`）写文件会被当场拒绝并说清原因，写表不受影响——表不出库。
 
 `Frame` 与 `LazyFrame` 语义完全一致（同一套列名白名单、表达式、聚合、join 规则），
 区别只在「什么时候拼 SQL」：`Frame` 每一步立刻套一层 `SELECT`，`LazyFrame` 攒计划树、
 `collect` 时融合成一条扁平 SQL。`LazyFrame.arrow` 会先 `collect`——Arrow 的 chunk
-就是执行结果本身，没法推迟。惰性路径的 `to-parquet` / `to-csv` / `to-table` 不需要
-`collect`：参数渲染成字面量后直接交给 `COPY`，省掉一次取数。
+就是执行结果本身，没法推迟。惰性路径的 `to-parquet` / `to-csv` / `to-json` / `to-table` 不需要
+`collect`：参数渲染成字面量后直接交给 `COPY`，省掉一次取数；`to-excel` 需要
+`collect` 拿列名与数据（Raku 写出）。
 
 ## 设计原则
 
@@ -298,6 +330,19 @@ $s.clear-arrow-cache;       # 强制下次重解，也释放缓存内存
 
 ## 状态
 
+- **v0.27.0**：按 pandas 差距清单补齐三块。① `Frame` 常用属性与函数式 API：
+  `dtypes` / `info` / `size` / `empty`、`where` / `mask` / `query`、
+  `map` / `apply` 以及 Series 同名方法；Raku 闭包算出的值经 VALUES 写回
+  DuckDB，保持原行序与列序（NULL 不经闭包）。② 时间序列：`rolling(w)` 返回
+  对象，支持 mean/sum/min/max/count/std/var/median、`:center` 与
+  `:min-periods`；`expanding`、`pct-change`（除零给 NULL）与 `ewm`
+  （span/alpha/halflife、adjust、min-periods）；`resample(rule, :on<col>)`
+  把子日频率下推到 `time_bucket`、日以上用 `date_trunc`，再接现成的
+  group-by。③ 导出：`to-json` / `to-excel`（eager 与 lazy 同语义）。
+  XLSX 一律走纯 Raku 写出——实测本机 DuckDB 的 `COPY ... (FORMAT XLSX)`
+  不写表头，读回会少一行——生成 stored ZIP + inlineStr，无需 zlib，
+  sheet 名被校验后写进 workbook。共 1273 项回归测试。详见
+  ARCHITECTURE §8.25–8.27。
 - **v0.26.0**：读文件补齐。`read-json` / `scan-json` 走 DuckDB 的
   `read_json_auto`，路径绑定参数，`format` / `records` / `ignore-errors`
   等选项全部过白名单或 `sql-literal`；`read-excel` / `scan-excel` 优先用

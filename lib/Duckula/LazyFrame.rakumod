@@ -134,6 +134,19 @@ class Duckula::LazyFrame {
                                   :$header, :$delimiter, :$quote, :$null);
     }
 
+    #| 写成 JSON / NDJSON，返回行数；语义等同 collect 之后导出。
+    method to-json(Str:D $path, Str:D :$format = 'array' --> Int) {
+        Duckula::Write::write-json($!session, self!write-sql, $path, :$format);
+    }
+
+    #| 写成 XLSX，返回行数；扩展不可用时走纯 Raku 兜底。
+    method to-excel(Str:D $path, Str:D :$sheet = 'Sheet1' --> Int) {
+        my $f = self.collect;
+        Duckula::Write::write-excel($!session, self!write-sql, $path,
+                                    :$sheet, rows => $f.rows,
+                                    names => $f.names);
+    }
+
     #| 变成一张真表，返回行数。
     method to-table(
         Str:D $name,
@@ -189,6 +202,11 @@ class Duckula::LazyFrame {
     multi method filter(Str:D $pred, *@args --> Duckula::LazyFrame) {
         check-fragment($pred, :params(@args.elems));
         self!derive(plan-filter($!plan, $pred, |@args));
+    }
+
+    #| pandas 风格别名：与 filter(Str) 完全同义。
+    method query(Str:D $expr, *@args --> Duckula::LazyFrame) {
+        self.filter($expr, |@args);
     }
 
     # ---------------------------------------------------------------- 逻辑索引

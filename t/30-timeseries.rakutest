@@ -1,0 +1,132 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::X::Frame;
+
+# v0.27.0：时间序列
+#   rolling（含 center / min-periods / 多种聚合）
+#   expanding / pct-change
+#   ewm（span / alpha / halflife / adjust / min-periods）
+#   resample（子日 time_bucket 与日以上 date_trunc）
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+sub near($a, $b, $eps = 1e-9) {
+    $a.defined && $b.defined && abs(($a - $b).Num) < $eps;
+}
+
+my $d = duckula;
+my $f = $d.sql(q[select * from (values (1,10),(2,20),(3,30),(4,40)) t(id,v)]);
+my $s = $f{'v'};
+
+# ---------------------------------------------------------------- rolling
+is-deeply $s.rolling(2).mean.to-list, (10e0, 15e0, 25e0, 35e0),
+    'rolling(2).mean';
+# sum(INTEGER) 在 DuckDB 里是 HUGEINT，驱动解码成十进制字符串（Frame 会
+# 还原成 Int，ColumnView 直读的 Series 保留字符串），所以这里按字符串断言。
+is-deeply $s.rolling(2).sum.to-list, ('10', '30', '50', '70'),
+    'rolling(2).sum';
+is-deeply $s.rolling(3).min.to-list, (10, 10, 10, 20),
+    'rolling(3).min';
+is-deeply $s.rolling(3).max.to-list, (10, 20, 30, 40),
+    'rolling(3).max';
+is-deeply $s.rolling(2).count.to-list, (1, 2, 2, 2),
+    'rolling(2).count';
+is-deeply $s.rolling(2, :min-periods(2)).mean.to-list,
+    (Any, 15e0, 25e0, 35e0), 'rolling min-periods makes short windows NULL';
+is-deeply $s.rolling(3, :center).mean.to-list,
+    (15e0, 20e0, 30e0, 35e0), 'rolling center';
+ok near($s.rolling(2).std.to-list[1], 7.0710678118654755e0),
+    'rolling(2).std uses sample standard deviation';
+ok dies({ $s.rolling(0).mean }), 'rolling window must be >= 1';
+ok dies({ $f.with-column(col('v').rolling(2).alias('x')) }),
+    'Expr.rolling needs an aggregator name';
+
+# 旧的便捷方法仍然可用
+is-deeply $s.rolling-mean(2).to-list, (10e0, 15e0, 25e0, 35e0),
+    'legacy rolling-mean still works';
+is-deeply $s.rolling-sum(2).to-list, ('10', '30', '50', '70'),
+    'legacy rolling-sum still works';
+
+# ---------------------------------------------------------------- expanding
+is-deeply $s.expanding.sum.to-list, ('10', '30', '60', '100'),
+    'expanding.sum';
+is-deeply $s.expanding.mean.to-list, (10e0, 15e0, 20e0, 25e0),
+    'expanding.mean';
+is-deeply $s.expanding(:min-periods(3)).mean.to-list,
+    (Any, Any, 20e0, 25e0), 'expanding min-periods';
+ok near($s.expanding.std.to-list[2], 10e0),
+    'expanding.std sample of 10,20,30 is 10';
+
+# ---------------------------------------------------------------- pct-change
+my @pct = $s.pct-change.to-list;
+ok !@pct[0].defined, 'pct-change first element is NULL';
+ok near(@pct[1], 1e0), 'pct-change 10 -> 20 is 100%';
+ok near(@pct[2], 0.5e0), 'pct-change 20 -> 30 is 50%';
+ok near(@pct[3], 1e0 / 3e0), 'pct-change 30 -> 40 is 1/3';
+ok dies({ $f.with-column(col('v').pct-change(0).alias('x')) }),
+    'pct-change periods must be >= 1';
+
+# 除零要给 NULL，不能是 Inf
+my $zero = $d.sql(q[select * from (values (1,0),(2,5)) t(id,v)]);
+ok !$zero{'v'}.pct-change.to-list[1].defined,
+    'pct-change guards division by zero';
+
+# ---------------------------------------------------------------- ewm
+my @ewm = $s.ewm(:span(3)).mean.to-list;
+ok near(@ewm[0], 10e0), 'ewm span=3 first value';
+ok near(@ewm[1], 16.666666666666668e0), 'ewm span=3 second value (adjust=True)';
+ok near(@ewm[2], 24.285714285714285e0), 'ewm span=3 third value';
+ok near(@ewm[3], 32.666666666666664e0), 'ewm span=3 fourth value';
+
+my @ewm-noadj = $s.ewm(:alpha(0.5e0), :!adjust).mean.to-list;
+is-deeply @ewm-noadj.List, (10e0, 15e0, 22.5e0, 31.25e0),
+    'ewm adjust=False recursion';
+ok near($s.ewm(:halflife(1e0)).mean.to-list[1], 16.666666666666668e0),
+    'ewm halflife=1 maps to alpha=0.5';
+ok !$s.ewm(:span(2), :min-periods(2)).mean.to-list[0].defined,
+    'ewm min-periods';
+
+ok dies({ $s.ewm.mean }), 'ewm needs a decay parameter';
+ok dies({ $s.ewm(:span(3), :alpha(0.5e0)).mean }),
+    'ewm rejects two decay parameters';
+ok dies({ $s.ewm(:span(0)).mean }), 'ewm rejects invalid span';
+
+# ---------------------------------------------------------------- resample
+my $ts = $d.sql(q[select * from (values
+    (TIMESTAMP '2026-01-01 00:01', 1),
+    (TIMESTAMP '2026-01-01 00:07', 2),
+    (TIMESTAMP '2026-01-01 00:31', 3),
+    (TIMESTAMP '2026-01-01 01:05', 4)
+) t(ts,v)]);
+
+my $r30 = $ts.resample('30min', :on<ts>)
+             .agg(col('v').sum.alias('total'), len().alias('n'));
+is-deeply $r30.rows.Array,
+    [['2026-01-01 00:00:00', 3, 2],
+     ['2026-01-01 00:30:00', 3, 1],
+     ['2026-01-01 01:00:00', 4, 1]],
+    'resample 30min buckets with multiple aggregations';
+
+is-deeply $ts.resample('H', :on<ts>)
+             .agg(col('v').sum.alias('total')).rows.Array,
+    [['2026-01-01 00:00:00', 6], ['2026-01-01 01:00:00', 4]],
+    'resample H (alias for hour)';
+
+is-deeply $ts.resample('D', :on<ts>)
+             .agg(col('v').sum.alias('total')).rows.Array,
+    [['2026-01-01 00:00:00', 10],],
+    'resample D uses date_trunc';
+
+ok dies({ $ts.resample('2M', :on<ts>) }),
+    'calendar rules do not accept multipliers';
+ok dies({ $ts.resample('nope', :on<ts>) }), 'unknown resample rule';
+ok dies({ $ts.resample('D', :on<missing>) }), 'resample checks the time column';
+ok dies({ $ts.resample('30min', :on<ts>).agg() }),
+    'resample().agg needs expressions';
+
+done-testing;

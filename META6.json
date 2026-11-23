@@ -1,6 +1,6 @@
 {
   "name": "Duckula",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "auth": "zef:skyter10086",
   "authors": [
     "skyter10086"
@@ -45,6 +45,9 @@
     "Duckula::Write": "lib/Duckula/Write.rakumod",
     "Duckula::IO": "lib/Duckula/IO.rakumod",
     "Duckula::ExcelRead": "lib/Duckula/ExcelRead.rakumod",
+    "Duckula::ExcelWrite": "lib/Duckula/ExcelWrite.rakumod",
+    "Duckula::FrameOps": "lib/Duckula/FrameOps.rakumod",
+    "Duckula::TimeSeries": "lib/Duckula/TimeSeries.rakumod",
     "Duckula::Frame": "lib/Duckula/Frame.rakumod",
     "Duckula::Series": "lib/Duckula/Series.rakumod",
     "Duckula::Expr": "lib/Duckula/Expr.rakumod",

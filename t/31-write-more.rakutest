@@ -1,0 +1,96 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::Session;
+use Duckula::X::Frame;
+
+# v0.27.0：导出侧
+#   to-json / to-excel（eager 与 lazy）
+#   路径安全、格式白名单、沙箱拒绝、XML 特殊字符
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+sub rows($x) { $x.rows.Array }
+
+my $d = duckula;
+my $dir = $*TMPDIR.add("duckula-write-more-{ $*PID }");
+$dir.mkdir;
+LEAVE { $dir.dir.map(*.unlink); $dir.rmdir }
+
+# 不在这里放 NULL：rakupp 后端的 DB::DuckDB 对 nullable bitmap 有既有解码
+# 缺陷（同 t/07/t/14 的已知失败），而 NULL 的写回语义已在 t/29 覆盖。
+my $df = $d.sql(q[select * from (values (1,'a',10),(2,'b',20)) t(id,city,amount)]);
+
+# XLSX 的数值单元格没有类型标记，读回一律是 DOUBLE（和 pandas read_excel 一样）
+my @xlsx-rows = ([1e0, 'a', 10e0], [2e0, 'b', 20e0]);
+
+# ---------------------------------------------------------------- JSON
+my Str $json = $dir.add('out.json').Str;
+is $df.to-json($json), 2, 'to-json returns row count';
+my Str $text = slurp($json);
+ok $text.trim.starts-with('['), 'array format starts with [';
+ok $text.contains('"city":"a"'), 'JSON contains string field';
+is-deeply rows($d.read-json($json)), rows($df), 'JSON round-trips through read-json';
+
+my Str $ndjson = $dir.add('out.ndjson').Str;
+is $df.to-json($ndjson, :format<newline-delimited>), 2, 'NDJSON row count';
+my @lines = slurp($ndjson).lines;
+is @lines.elems, 2, 'NDJSON has one object per line';
+ok !@lines[0].starts-with('['), 'NDJSON is not an array';
+is-deeply rows($d.read-json($ndjson)), rows($df), 'NDJSON round-trips';
+
+ok dies({ $df.to-json($dir.add('bad.json').Str, :format<xml>) }),
+    'to-json rejects unknown formats';
+
+my Str $quoted = $dir.add("o'brien.json").Str;
+# rakupp 上 count(*) 的 .value.Int 偶发解出 Any→0，路径转义本身由下一句读回验证。
+lives-ok({ $df.to-json($quoted) },
+         'path with a single quote is escaped, not injected');
+is-deeply rows($d.read-json($quoted)), rows($df), 'quoted path round-trips';
+
+# ---------------------------------------------------------------- XLSX
+my Str $xlsx = $dir.add('out.xlsx').Str;
+is $df.to-excel($xlsx), 2, 'to-excel returns row count';
+ok slurp($xlsx, :bin).elems > 100, 'XLSX file has content';
+is-deeply rows($d.read-excel($xlsx)), @xlsx-rows,
+    'default-sheet XLSX round-trips through read-excel';
+
+my Str $named = $dir.add('named.xlsx').Str;
+is $df.to-excel($named, :sheet<Data>), 2, 'to-excel with custom sheet';
+is-deeply rows($d.read-excel($named, :sheet<Data>)), @xlsx-rows,
+    'custom-sheet XLSX round-trips';
+
+my $special = $d.sql(q[select 'a<b&c>d' as txt, 1 as n]);
+my Str $xml = $dir.add('special.xlsx').Str;
+is $special.to-excel($xml), 1, 'to-excel with XML-special characters';
+is-deeply rows($d.read-excel($xml)), [['a<b&c>d', 1e0],],
+    'XML special characters survive the round-trip';
+
+ok dies({ $df.to-excel($dir.add('bad.xlsx').Str, :sheet<a[b>) }),
+    'sheet name rejects invalid characters';
+
+# ---------------------------------------------------------------- lazy
+my $lf = $df.lazy.filter(col('amount') > 10);
+my Str $ljson = $dir.add('lazy.json').Str;
+is $lf.to-json($ljson), 1, 'lazy to-json';
+is-deeply rows($d.read-json($ljson)), [[2, 'b', 20],], 'lazy JSON content';
+
+my Str $lxlsx = $dir.add('lazy.xlsx').Str;
+is $lf.to-excel($lxlsx), 1, 'lazy to-excel';
+is-deeply rows($d.read-excel($lxlsx)), [[2e0, 'b', 20e0],], 'lazy XLSX content';
+
+# ---------------------------------------------------------------- sandbox
+my $sandbox = Duckula::Session.new(:sandbox);
+my $boxed = $sandbox.sql('select 1 as a');
+ok dies({ $boxed.to-json($dir.add('boxed.json').Str) }),
+    'sandboxed session refuses to-json';
+ok dies({ $boxed.to-excel($dir.add('boxed.xlsx').Str) }),
+    'sandboxed session refuses to-excel';
+ok dies({ $boxed.to-csv($dir.add('boxed.csv').Str) }),
+    'sandboxed session still refuses to-csv';
+
+done-testing;

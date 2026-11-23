@@ -192,6 +192,15 @@ my $lf = duckula.scan-csv("orders.csv");        # ✅ v0.9.0
 my $lf = duckula.scan-parquet("orders.parquet");# ✅ v0.9.0
 my $lf = duckula.scan-json("events.ndjson");   # ✅ v0.26.0
 my $lf = duckula.scan-excel("book.xlsx");      # ✅ v0.26.0（先解码，再建计划）
+
+my %types = $df.dtypes;                        # ✅ v0.27.0（§8.25）
+say $df.info;                                  # ✅ v0.27.0（返回 Str）
+say $df.where(col("amount") > 100, 0).rows;    # ✅ v0.27.0
+say $s.rolling(3).mean.to-list;                # ✅ v0.27.0（§8.26）
+say $s.ewm(:span(10)).mean.to-list;            # ✅ v0.27.0
+say $df.resample("D", :on<ts>).agg(col("v").sum).rows; # ✅ v0.27.0
+$df.to-json("out.json");                       # ✅ v0.27.0（§8.27）
+$df.to-excel("out.xlsx");                      # ✅ v0.27.0
 ```
 
 `read-csv` / `read-parquet` 的**路径作为绑定参数**传入，不拼进 SQL 文本；
@@ -1542,6 +1551,88 @@ DuckDB 构建，上层 API 不变。
 
 回归 `t/28-io.rakutest`（31 项）；xlsx 夹具 `t/fixtures/simple.xlsx` 是最小的
 sharedStrings 工作簿（Python 标准库 zipfile 生成，不依赖 openpyxl）。
+
+### 8.25 常用属性与函数式 API（v0.27.0）
+
+`dtypes` 走 `DESCRIBE SELECT * FROM (...)`，只问 schema 不搬数据。`info`
+把每列的 `count(col)` 塞进同一条 SELECT，一次拿齐非空计数，拼成 pandas 风格
+的文字摘要后**返回 Str**（Raku 不替用户打印）。`size = rows × cols`，
+`empty = 没有行或没有列`。
+
+`where` / `mask` 是逐列的条件替换，默认填 NULL。三个细节值得记：
+
+- 条件为 NULL 时按 pandas 的 NaN 语义当 False：`COALESCE(cond, false)`；
+- 替换值用 `TRY_CAST(lit AS <列类型>)`：把字符串写进 INTEGER 列得到 NULL，
+  而不是整条查询被 DuckDB 的 Conversion Error 打断；类型名来自 DESCRIBE
+  但仍过 ASCII 白名单；
+- 条件可以是同会话的布尔 Series。这种 Series 通常是本 Frame 的派生
+  （那一列已变成 true/false），若直接拿它的 SQL 当源，数据列也会变成布尔。
+  所以按扫描序 `LEFT JOIN` 回原 Frame：数据取原值、条件取派生值。
+
+`query` 是 `filter(Str)` 的别名，`where` / `mask` 的字符串片段走
+`check-fragment`，带 `?` 时由 `render-bindings` 绑定。
+
+`map` / `apply` 是**唯一会把值搬进 Raku 再写回**的一组算子。写回 SQL
+（`Duckula::FrameOps`）踩过的坑都固化在代码里：
+
+1. `row_number() OVER ()` 从 1 开始，VALUES 的序号也必须从 1 开始；
+2. 不用 `SELECT * EXCLUDE (col)`——同名列 JOIN 进来后会被一起排除；
+   改成显式投影列，中层改名、外层按原名投影；
+3. 中层与外层都按扫描序 `ORDER BY`，否则 DuckDB 会重排；
+4. NaN / Inf 写 NULL，Num 字面量显式 `::DOUBLE`（否则被推断成 DECIMAL，
+   驱动再解码成字符串）；
+5. NULL 不经用户闭包，原样保留。
+
+代价是 N 行数据过一遍 Raku，不是向量化路径；需要高性能时写
+`with-column(col(...))` 表达式。
+
+### 8.26 时间序列（v0.27.0）
+
+`Expr.!window-agg` 是 `rolling` / `expanding` 的共用骨架。`Duckula::TimeSeries`
+只提供白名单函数名归一（`mean→avg`、`std→stddev_samp`、`var→var_samp`）与
+帧子句，不引用 Expr/Frame 类型，避免预编译循环。`min-periods > 1` 时用
+**同一个窗口帧**的 `count(col)` 做门槛；外包 CASE 后仍保留 Expr 的
+`window` 属性，Frame.with-column 据此锚定行序。`center` 帧把窗口对称铺在
+当前行两侧，偶数窗口多的一行放前面。
+
+`pct-change(n)` 是 `x / NULLIF(lag(x, n), 0) - 1`：DuckDB 的 `1/0` 是 Inf，
+pandas 是 NaN，这里统一给 NULL。
+
+`ewm` 在 Raku 侧递推后经 `map` 那条 VALUES 路径写回，因此是非向量化算子。
+`adjust=True`（默认）维护分子/分母两个衰减累积量，逐步除以分母；
+`adjust=False` 只维护上一个值。`:span` / `:alpha` / `:halflife` 必须给且只给
+一个，`halflife` 按 `alpha = 1 - 0.5^(1/halflife)` 换算。
+
+`resample(rule, :on<col>)` 先把时间列换成桶起点（`SELECT * REPLACE`），
+再交给现成的 `group-by(...).agg(...)`，最后按时间升序：聚合语义、列名
+白名单和自动命名都无需重写。子日规则（可带倍数，如 `15min`）下推到
+`time_bucket(INTERVAL '15 minutes', col)`；日以上用 `date_trunc`。
+与 pandas 的差异：`M/Q/Y` 落在周期**起点**（接近 Polars 的 `dt.truncate`），
+日历单位不接受倍数。`Duckula::Resample` 不引用 Frame 类型，`agg` 由调用方
+传入表达式。
+
+### 8.27 导出侧：JSON / XLSX（v0.27.0）
+
+`to-json` 走 `COPY (...) TO 'file' (FORMAT JSON, ARRAY true)` 或
+`FORMAT NDJSON`；路径走 `sql-literal`，格式字符串白名单。
+
+`to-excel` 曾尝试优先用 DuckDB 的 `COPY ... (FORMAT XLSX)`，实测在本机
+v2.0 上导出的文件**没有表头行**，用 `read_xlsx` 读回会把第一行数据当表头、
+少一行；Windows mingw 构建在官方扩展仓库里也没有 excel。于是改为一律用
+纯 Raku 写最小 OOXML：ZIP 用 method 0（stored，不需要 zlib/adflate），
+CRC32 自己算，字符串用 inlineStr，不写样式表。`Duckula::ExcelWrite` 里
+两个 Raku 层面的坑已注明——双引号插值里 `$v</v>` 会被解析成关联下标
+`$v{'/v'}`，必须写 `{$v}</v>`；`utf8` 是 `Buf[uint8]` 子类，
+不能绑定到 `Buf:D` 参数。sheet 名限制 31 字符并拒绝 `[]:*?/\`。
+
+`Frame.to-excel` 把已物化的 rows/names 交给 Write（ColumnView 解码路径），
+比 `Result.arrays` 在 rakupp 上稳定；`LazyFrame.to-excel` 先 `collect`，
+其余导出仍直接渲染 SQL，不额外取数。沙箱会话对所有写文件入口一律拒绝。
+
+回归 `t/29-frame-api.rakutest`（33 项）、`t/30-timeseries.rakutest`（39 项）、
+`t/31-write-more.rakutest`（26 项）。Windows 与 WSL MoarVM 均为 1273 项全绿；
+rakupp 新增 98 项全过，全量仍有 HUGEINT / Arrow IPC / explode / `for |$s`
+四处既有失败（与本次改动无关）。
 
 ---
 

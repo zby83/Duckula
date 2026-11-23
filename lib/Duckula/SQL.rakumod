@@ -28,8 +28,10 @@ multi sub sql-literal(Bool:D $value --> Str) is export {
 }
 
 multi sub sql-literal(Numeric:D $value --> Str) is export {
+    # NaN 自不等，Inf 直接比较；不同 Raku 版本的方法名（is-nan/isNaN、
+    # is-inf/isInfinite）不一致，用比较避免踩版本差异。
     die "refusing non-finite numeric literal"
-        if $value ~~ Num && ($value.is-nan || $value.is-inf);
+        if $value ~~ Num && ($value != $value || $value == Inf || $value == -Inf);
     $value.Str;
 }
 

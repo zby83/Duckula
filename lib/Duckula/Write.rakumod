@@ -1,6 +1,8 @@
 use v6.d;
 use Duckula::SQL;
 use Duckula::X::Frame;
+use Duckula::IO;
+use Duckula::ExcelWrite;
 
 #| 把结果「写出去」：落到 Parquet / CSV，或者写进一张真表。
 #|
@@ -123,6 +125,70 @@ our sub write-csv(
         "COPY ({clean-sql($sql)}) TO {sql-literal($path)} ({@opts.join(', ')})"
     );
     $rows;
+}
+
+#| 把结果写成 JSON（v0.27.0）。
+#|
+#|   $df.to-json('out.json');                       # JSON 数组
+#|   $df.to-json('out.ndjson', :format<newline-delimited>);
+#|
+#| `ARRAY true` 产出一个 JSON 数组，`FORMAT NDJSON` 产出行分隔 JSON。
+#| 和读入侧一样，路径走 sql-literal，格式字符串走白名单。
+our sub write-json(
+    $session,
+    Str:D $sql,
+    Str:D $path,
+    Str:D :$format = 'array',
+    --> Int
+) is export {
+    need-file-access($session, 'to-json');
+    my Str $fmt = $format.lc;
+    die Duckula::X::Frame.new(
+        reason => "unknown json format '$format'; use 'array' or 'newline-delimited'"
+    ) unless $fmt eq 'array' || $fmt eq 'newline-delimited';
+
+    my Str $opts = $fmt eq 'array'
+        ?? '(FORMAT JSON, ARRAY true)'
+        !! '(FORMAT NDJSON)';
+
+    my Int $rows = count-rows($session, $sql);
+    $session.conn.execute(
+        "COPY ({clean-sql($sql)}) TO {sql-literal($path)} $opts"
+    );
+    $rows;
+}
+
+#| 把结果写成 XLSX（v0.27.0）。
+#|
+#| 始终走纯 Raku 的 XLSX 写出。原先想优先用 DuckDB 的 COPY ... FORMAT XLSX，
+#| 但实测这个版本 COPY 出来的文件**没有表头行**，读回来会少一行；而扩展
+#| 在不同平台上的可用性也不一致（Windows mingw 版官方仓库没有 excel）。
+#| 自己写虽然多花一点 Raku 时间，却能保证表头、sheet 名和行序跨平台一致。
+our sub write-excel(
+    $session,
+    Str:D $sql,
+    Str:D $path,
+    Str:D :$sheet = 'Sheet1',
+    :$rows = Nil,
+    :$names = Nil,
+    --> Int
+) is export {
+    need-file-access($session, 'to-excel');
+
+    # Frame/LazyFrame 会把已经物化好的 rows/names 交进来：这是 ColumnView
+    # 的解码路径，比 Result.arrays 在 rakupp 上稳定（后者对 nullable bitmap
+    # 有既有的解码缺陷）。直接调用本函数时仍可只给 SQL。
+    my (@names, @rows);
+    if $names.defined && $rows.defined {
+        @names = $names.List;
+        @rows  = $rows.List;
+    } else {
+        my $res = $session.conn.query(clean-sql($sql));
+        @names = $res.names.List;
+        # 每行都钉成 Array，避免赋值时被展平成单元格字符串。
+        @rows = $res.arrays.map(-> $r { $r.Array }).List;
+    }
+    Duckula::ExcelWrite::write-xlsx($path, @names, @rows, :$sheet);
 }
 
 #| 把结果变成一张真表（`CREATE TABLE ... AS SELECT`）。
