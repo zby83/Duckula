@@ -3,6 +3,7 @@ use Duckula::SQL;
 use Duckula::Guard;
 use Duckula::Clean;
 use Duckula::Index;
+use Duckula::IndexLabels;
 use Duckula::Reshape;
 use Duckula::GroupOps;
 use Duckula::Stats;
@@ -223,7 +224,15 @@ class Duckula::LazyFrame {
         ));
     }
 
-    method index(Str:D :$name = 'index', Int:D :$offset = 0) {
+    multi method index(--> Duckula::IndexLabels) {
+        Duckula::IndexLabels.new(
+            lazy-frame => self,
+            levels     => $!index-cols.List,
+            row-based  => $!index-cols.elems == 0,
+        );
+    }
+
+    multi method index(Str:D :$name!, Int:D :$offset = 0) {
         my $src = $name ∈ self.names.Set
             ?? self
             !! self.with-row-index(:$name, :$offset);
@@ -239,27 +248,85 @@ class Duckula::LazyFrame {
         $src!derive(plan-source(iloc-sql($sql, $name, $rows), |$params));
     }
 
-    method loc(Str:D $col, $value --> Duckula::LazyFrame) {
+    multi method loc(Str:D $col, $value --> Duckula::LazyFrame) {
         die Duckula::X::Frame.new(
             reason => "loc: no column named '$col'; available: {self.names.join(', ')}"
         ) unless $col ∈ self.names.Set;
         self.filter(col($col) == $value);
     }
 
+    multi method loc($label --> Duckula::LazyFrame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(
+            reason => 'loc(label) needs a key; call set-index first'
+        ) unless @keys.elems;
+        self.filter(index-loc-expr(@keys, $label));
+    }
+
+    method xs($value, :$level = 0 --> Duckula::LazyFrame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(reason => 'xs needs a key; call set-index first')
+            unless @keys.elems;
+        my Int $i = level-index(@keys, $level);
+        my @rest = remove-level(@keys, $i);
+        my $f = self.filter(col(@keys[$i]) == $value);
+        @rest.elems ?? $f.set-index(@rest) !! $f.reset-index;
+    }
+
+    method sort-index(Bool :$desc = False --> Duckula::LazyFrame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(reason => 'sort-index needs a key; call set-index first')
+            unless @keys.elems;
+        my ($sql, $params) = self!compiled;
+        my Str $order = @keys.map({
+            quote-ident($_) ~ ($desc ?? ' DESC' !! ' ASC')
+        }).join(', ');
+        self!derive(plan-source(
+            'SELECT * FROM (' ~ $sql ~ ') AS __duckula_sort_index ORDER BY ' ~ $order,
+            |$params.List,
+        ));
+    }
+
+    method swaplevel($a = 0, $b = 1 --> Duckula::LazyFrame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(reason => 'swaplevel needs at least two levels')
+            unless @keys.elems >= 2;
+        self!derive($!plan, index-cols => swap-levels(@keys, $a, $b));
+    }
+
+    method droplevel($level = -1 --> Duckula::LazyFrame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(reason => 'droplevel needs a key; call set-index first')
+            unless @keys.elems;
+        self!derive($!plan, index-cols => remove-level(@keys, $level));
+    }
+
+    method get-level-values($level) { self.collect.index.get-level-values($level) }
+
     # ---------------------------------------------------------------- 声明式 key 索引
     # 与 eager 同语义：key 清单是元数据，不进 Plan 树；collect 时贴回 Frame。
 
-    method set-index(*@cols --> Duckula::LazyFrame) {
+    method set-index(*@cols, Bool :$append = False --> Duckula::LazyFrame) {
         my @flat = flatten-args(@cols);
-        check-index-cols(@flat, self.names, 'set-index');
-        self!derive($!plan, index-cols => @flat.List);
+        my @keys = $append ?? (|$!index-cols.List, |@flat) !! @flat;
+        check-index-cols(@keys, self.names, 'set-index');
+        self!derive($!plan, index-cols => @keys.List);
     }
 
-    method reset-index(Bool :$drop = False --> Duckula::LazyFrame) {
+    multi method reset-index(Bool :$drop = False --> Duckula::LazyFrame) {
         my @keys = self.index-cols.List;
         return self unless @keys.elems;
         my $f = self!derive($!plan, index-cols => ());
         $drop ?? $f.drop(@keys) !! $f;
+    }
+
+    multi method reset-index($level, Bool :$drop = False --> Duckula::LazyFrame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(reason => 'reset-index needs a key; call set-index first')
+            unless @keys.elems;
+        my @rest = remove-level(@keys, $level);
+        my $f = self!derive($!plan, index-cols => @rest.List);
+        $drop ?? $f.drop((@keys[level-index(@keys, $level)],).List) !! $f;
     }
 
     multi method reindex(--> Duckula::LazyFrame) { self.head(0) }

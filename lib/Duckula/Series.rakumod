@@ -2,6 +2,7 @@ use v6.d;
 use Duckula::SQL;
 use Duckula::Clean;
 use Duckula::Index;
+use Duckula::IndexLabels;
 use Duckula::Accessor;
 use Duckula::Expr;
 use Duckula::Stats;
@@ -96,6 +97,12 @@ class Duckula::Series does Iterable {
     #| 手工构造的裸 Series 没有来源，这里给回 Nil。
     method frame() { $!frame }
 
+    #| 来源 Frame 声明的 key 列；裸 Series 没有来源时返回空 List。
+    #| 之前这条信息只在四则运算内部读，v0.28.0 起作为公开自省入口。
+    method index-cols(--> List) {
+        $!frame.defined ?? $!frame.index-cols.List !! ();
+    }
+
     #| 变换类操作要求 Series 有来源 Frame。手工构造的裸 Series（没有 frame）
     #| 只能读值，不能变换 —— 报清楚，别让它静默返回旧值。
     method !source-frame() {
@@ -179,12 +186,26 @@ class Duckula::Series does Iterable {
     #| 行号索引列（0 基）。来源 Frame 已有同名行号列就直接取；
     #| 否则临时生成一列，不改动原 Frame。仍走 `.column`，拿到的是 raw
     #| ColumnView，可以继续 `.sum` / `.mean`，不只是打印用。
-    method index(Str:D :$name = 'index', Int:D :$offset = 0 --> Duckula::Series) {
+    multi method index(--> Duckula::IndexLabels) {
+        my $f = self!source-frame;
+        Duckula::IndexLabels.new(
+            frame     => $f,
+            levels    => $f.index-cols.List,
+            row-based => $f.index-cols.elems == 0,
+        );
+    }
+
+    multi method index(Str:D :$name!, Int:D :$offset = 0) {
         my $f = self!source-frame;
         my $src = $name ∈ $f.names.Set
             ?? $f
             !! $f.with-row-index(:$name, :$offset);
         $src.column($name);
+    }
+
+    #| 按索引标签取一个值/一行：有 key 时委托给来源 Frame.loc。
+    method loc($label --> Duckula::Series) {
+        self!source-frame.loc($label).column($!name);
     }
 
     # ============================================================

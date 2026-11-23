@@ -1338,10 +1338,10 @@ v0.21.0 走 Polars `with_row_index` 的路：**把行号作为一列显式产出
 | API | 语义 |
 |---|---|
 | `with-row-index(:$name, :$offset)` | `row_number() OVER () - 1 AS "index"`；同名列先 `EXCLUDE` 再覆盖 |
-| `index(:$name, :$offset)` | 取行号列；当前没有就临时生成一列，不改动原 Frame |
+| `index(:$name, :$offset)` | 取行号列；当前没有就临时生成一列，不改动原 Frame（v0.28 起无参形态改返回 IndexLabels，见 §8.28） |
 | `iloc($rows, :$name)` | Int / Range / Positional；负数借 `count(*) OVER ()` 从末尾算；List 按给定顺序返回 |
 | `loc($col, $value)` | 按列值定位，走 Expr 的参数绑定；多条件可链式收窄 |
-| `Series.index` | 来源 Frame 的行号列，仍是 raw ColumnView，可继续 `.sum` / `.mean` |
+| `Series.index` | 无参时是 IndexLabels（v0.28）；带 `:name`/`:offset` 仍是 raw ColumnView，可继续 `.sum` / `.mean` |
 
 **两个 SQL 坑**：
 
@@ -1366,9 +1366,9 @@ key 是**用户声明的真实列**，不是隐藏序号 —— 所以 sort / fi
 
 | API | 语义 |
 |---|---|
-| `set-index(*@cols)` | 记录 key 列清单；列本身留在数据里（不像 pandas 会移走） |
+| `set-index(*@cols, :$append)` | 记录 key 列清单；列本身留在数据里（不像 pandas 会移走）；`:append` 追加 level |
 | `index-cols` | 查看当前 key 声明 |
-| `reset-index(:$drop)` | 清掉声明；`:drop` 顺手删列 |
+| `reset-index(:$drop)` / `reset-index($level, :$drop)` | 清掉全部或一个 level 的声明；`:drop` 顺手删列 |
 | `reindex(*@rows)` | 按 key 值列表过滤+重排，缺失 key 留一行 NULL（LEFT JOIN） |
 | Series 二元运算 | 同 Frame 直接算；不同 Frame 有相同 key 时 FULL OUTER JOIN 对齐 |
 
@@ -1633,6 +1633,39 @@ CRC32 自己算，字符串用 inlineStr，不写样式表。`Duckula::ExcelWrit
 `t/31-write-more.rakutest`（26 项）。Windows 与 WSL MoarVM 均为 1273 项全绿；
 rakupp 新增 98 项全过，全量仍有 HUGEINT / Arrow IPC / explode / `for |$s`
 四处既有失败（与本次改动无关）。
+
+### 8.28 真正的 Index / MultiIndex（v0.28.0）
+
+v0.21 的显式行号与 v0.22 的 `index-cols` 元数据解决了「按位置取」和
+「按身份对齐」，但还不是一个 Index 对象：没有 `names/nlevels`，多列 key
+只在 `reindex`/对齐里体现，拿不到标签本身，也没有 `xs/swaplevel/sort_index`。
+
+这一版新增 `Duckula::IndexLabels`（类名避开已有的 `Duckula::Index` SQL 构件模块）。
+它只持有**来源（Frame 或 LazyFrame）+ level 列名**：有 key 时 level 就是那几列，
+没有 key 时 level 是临时生成的 0 基行号。所有取值都延迟到 `to-list`/`rows`/
+`contains`/`is-unique` 等方法被调用时才执行 SQL，底层仍是普通 DuckDB 列，
+不改变 v0.21 以来「不藏隐藏索引列」的边界。
+
+| API | 语义 |
+|---|---|
+| `Frame.index()` / `Series.index()` | 无参返回 `IndexLabels`；`:name`/`:offset` 仍返回旧的行号 Series |
+| `IndexLabels.names/name/nlevels` | level 名 / 单 level 名 / 层数 |
+| `IndexLabels.to-list/rows/elems` | 单 level 给标量列表，多 level 给标签元组列表 |
+| `IndexLabels.is-unique/contains` | 用 `SELECT DISTINCT` 与 `EXISTS` 下推，标签走 `sql-literal` |
+| `IndexLabels.get-level-values` | 取某一层，返回 raw Series |
+| `Frame.loc(标签)` | 单 level 传标量、多 level 传完整元组，编译成 `Expr` 合取 |
+| `Frame.xs(value, :level)` | 按层横切并摘掉该层 |
+| `Frame.sort-index(:$desc)` | 所有 level 进 `ORDER BY` |
+| `Frame.swaplevel` / `droplevel` | 纯元数据重排/删层，SQL 不动 |
+| `set-index(:append)` / `reset-index(:level)` | 增删 level，列本身保留（`:drop` 才删列） |
+
+`LazyFrame` 镜像同一套 API：`index()` 返回持有 lazy source 的 `IndexLabels`，
+`loc/xs/sort-index/swaplevel/droplevel/reset-index` 只改 Plan 包装层与元数据，
+`collect()` 再把 key 声明贴回 Frame。`loc` 的值经 `Expr` 的 `sql-literal`
+写入，所以 `O'Brien` 这类标签与注入形状的字符串都只是值。
+
+回归 `t/32-index-labels.rakutest`（84 项）。Windows 与 WSL MoarVM 均为
+1357 项全绿；rakupp 新增 84 项全过。
 
 ---
 

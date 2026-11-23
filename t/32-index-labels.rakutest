@@ -1,0 +1,152 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+plan 84;
+
+sub rows($x) { $x.rows.Array }
+sub lrows($x) { $x.collect.rows.Array }
+
+my $d = duckula;
+my $raw = q[select * from (values (2,'b',20),(1,'a',10),(3,'c',30)) t(id,city,amount)];
+my $f = $d.sql($raw);
+
+# ---------------------------------------------------------------- 无 key：行号 level
+my $ri = $f.index;
+ok $ri.is-row-based, 'unkeyed index is row-number based';
+is $ri.nlevels, 1, 'row index has one level';
+is-deeply $ri.names.Array, ['index'], 'row index level name';
+is $ri.name, 'index', 'row index .name';
+is-deeply $ri.to-list.Array, [0, 1, 2], 'row index values are 0-based';
+is-deeply $ri.rows.Array, [[0], [1], [2]], 'row index rows normalize to lists';
+is $ri.elems, 3, 'row index elems';
+is $ri.sum, 3, 'row index still aggregates like the old Series';
+is $ri.min, 0, 'row index min';
+is $ri.max, 2, 'row index max';
+ok $ri.is-unique, 'generated row index is unique';
+ok $ri.contains(1), 'row index contains a label';
+nok $ri.contains(9), 'row index rejects an absent label';
+dies-ok { $ri.get-level-values(0) }, 'row index has no real level values';
+is-deeply $f.index(:name<rn>, :offset(100)).to-list.Array, [100, 101, 102],
+    'legacy row-number Series form still works';
+
+# ---------------------------------------------------------------- 单列 key
+my $k = $f.set-index('id');
+is-deeply $k.index-cols.Array, ['id'], 'set-index records the key';
+ok $k.index ~~ Duckula::IndexLabels, 'Frame.index returns an IndexLabels object';
+nok $k.index.is-row-based, 'keyed index is not row-number based';
+is-deeply $k.index.names.Array, ['id'], 'single level name';
+is $k.index.name, 'id', 'single level .name';
+is $k.index.nlevels, 1, 'single level count';
+is-deeply $k.index.to-list.Array, [2, 1, 3], 'labels follow current scan order';
+is-deeply $k.index.rows.Array, [[2], [1], [3]], 'keyed rows normalize to lists';
+ok $k.index.is-unique, 'unique key is detected';
+ok $k.index.contains(2), 'contains an existing label';
+nok $k.index.contains(99), 'contains rejects an absent label';
+is-deeply $k.loc(2).rows.Array, [[2, 'b', 20],], 'loc selects by label';
+is-deeply $k.loc(99).rows.Array, [], 'loc with absent label is empty';
+dies-ok { $k.loc((1, 2)) }, 'loc rejects wrong label arity';
+is-deeply $k.sort-index.rows.Array,
+    [[1, 'a', 10], [2, 'b', 20], [3, 'c', 30]], 'sort-index orders by key';
+is-deeply $k.sort-index(:desc).index.to-list.Array, [3, 2, 1],
+    'sort-index desc keeps the key declaration';
+dies-ok { $k.swaplevel(0, 1) }, 'swaplevel needs two levels';
+is-deeply $k.droplevel(0).index-cols.Array, [], 'droplevel clears the only level';
+is-deeply $k.droplevel(0).index.names.Array, ['index'],
+    'dropping the only level falls back to row numbers';
+is-deeply $k.set-index('city', :append).index.names.Array, ['id', 'city'],
+    'set-index(:append) adds a level';
+dies-ok { $k.set-index('id', :append) }, 'appending a duplicate level is rejected';
+is-deeply $k.reset-index('id').index-cols.Array, [],
+    'reset-index(level) removes one level';
+is-deeply $k.reset-index(:drop).names.Array, <city amount>.Array,
+    'reset-index(:drop) still drops key columns';
+
+# ---------------------------------------------------------------- MultiIndex
+my $m = $f.set-index(<city id>);
+is $m.index.nlevels, 2, 'MultiIndex level count';
+is-deeply $m.index.names.Array, ['city', 'id'], 'MultiIndex level names';
+is-deeply $m.index.to-list.Array, [('b', 2), ('a', 1), ('c', 3)],
+    'MultiIndex to-list yields label tuples';
+is-deeply $m.index.rows.Array, [['b', 2], ['a', 1], ['c', 3]],
+    'MultiIndex rows are lists';
+dies-ok { $m.index.name }, '.name needs exactly one level';
+ok $m.index.is-unique, 'composite key is unique';
+ok $m.index.contains(('b', 2)), 'contains a composite label';
+nok $m.index.contains(('b', 9)), 'contains rejects a wrong composite label';
+is-deeply $m.get-level-values('id').to-list.Array, [2, 1, 3],
+    'get-level-values by name';
+is-deeply $m.get-level-values(0).to-list.Array, <b a c>.Array,
+    'get-level-values by position';
+is-deeply $m.loc(('b', 2)).rows.Array, [[2, 'b', 20],], 'loc with a tuple label';
+dies-ok { $m.loc(('b',)) }, 'loc rejects a partial tuple';
+is-deeply $m.xs('b', :level<city>).rows.Array, [[2, 'b', 20],],
+    'xs by level name filters rows';
+is-deeply $m.xs('b', :level<city>).index.names.Array, ['id'],
+    'xs drops the level used for the cross-section';
+is-deeply $m.xs(1, :level(1)).rows.Array, [[1, 'a', 10],],
+    'xs by level position';
+my $sw = $m.swaplevel(0, 1);
+is-deeply $sw.index.names.Array, ['id', 'city'], 'swaplevel reorders levels';
+is-deeply $sw.index.to-list.Array, [(2, 'b'), (1, 'a'), (3, 'c')],
+    'swaplevel changes label tuple order';
+is-deeply $sw.rows.Array, rows($m), 'swaplevel leaves the SQL rows untouched';
+is-deeply $m.droplevel('city').index.names.Array, ['id'],
+    'droplevel by name keeps remaining levels';
+is-deeply $m.reset-index('city', :drop).names.Array, <id amount>.Array,
+    'reset-index(level, :drop) removes that column';
+is-deeply $m.sort-index.rows.Array,
+    [[1, 'a', 10], [2, 'b', 20], [3, 'c', 30]],
+    'sort-index orders by multiple levels';
+
+# ---------------------------------------------------------------- 重复标签
+my $dup = $d.sql(q[select * from (values (1,'a'),(1,'b')) t(id,city)]);
+nok $dup.set-index('id').index.is-unique, 'duplicate labels are reported';
+ok $dup.set-index(<id city>).index.is-unique,
+    'composite key can still be unique';
+
+# ---------------------------------------------------------------- Series
+my $s = $k.column('amount');
+is-deeply $s.index-cols.Array, ['id'], 'Series exposes key columns';
+ok $s.index ~~ Duckula::IndexLabels, 'Series.index returns IndexLabels';
+is-deeply $s.index.names.Array, ['id'], 'Series index level names';
+is-deeply $s.index.to-list.Array, [2, 1, 3], 'Series index labels';
+is-deeply $s.loc(2).to-list.Array, [20], 'Series.loc selects by label';
+is-deeply $f{'amount'}.index.to-list.Array, [0, 1, 2],
+    'unkeyed Series.index keeps the row-number behavior';
+is $f{'amount'}.index.sum, 3, 'unkeyed Series.index still sums';
+is-deeply $f{'amount'}.index(:name<rn>, :offset(10)).to-list.Array, [10, 11, 12],
+    'legacy Series.index form still works';
+is-deeply $f{'amount'}.index-cols.Array, [], 'unkeyed Series has no key columns';
+
+# ---------------------------------------------------------------- LazyFrame
+my $lf = $f.lazy.set-index(<city id>);
+is-deeply $lf.index.names.Array, ['city', 'id'], 'LazyFrame index level names';
+is-deeply $lf.index.to-list.Array, $m.index.to-list.Array,
+    'LazyFrame index matches eager without collect being called by the user';
+is-deeply lrows($lf.loc(('b', 2))), rows($m.loc(('b', 2))),
+    'lazy/eager loc agree';
+is-deeply lrows($lf.xs('b', :level<city>)), rows($m.xs('b', :level<city>)),
+    'lazy/eager xs agree';
+is-deeply $lf.xs('b', :level<city>).collect.index.names.Array, ['id'],
+    'lazy xs drops the level';
+is-deeply lrows($lf.swaplevel(0, 1)), rows($m),
+    'lazy swaplevel leaves rows unchanged';
+is-deeply $lf.swaplevel(0, 1).collect.index.names.Array, ['id', 'city'],
+    'lazy swaplevel reorders collected metadata';
+is-deeply lrows($lf.sort-index(:desc)),
+    [[3, 'c', 30], [2, 'b', 20], [1, 'a', 10]], 'lazy sort-index desc';
+is-deeply $lf.droplevel('city').collect.index.names.Array, ['id'],
+    'lazy droplevel';
+is-deeply $lf.reset-index('city').collect.index-cols.Array, ['id'],
+    'lazy reset-index(level)';
+is-deeply $lf.collect.index-cols.Array, ['city', 'id'],
+    'collect restores the key declaration';
+
+# ---------------------------------------------------------------- 转义
+my $q = $d.sql(q[select * from (values (1,'O''Brien',10)) t(id,city,amount)]).set-index('city');
+ok $q.index.contains("O'Brien"), 'label with a quote is escaped, not injected';
+is-deeply $q.loc("O'Brien").rows.Array, [[1, "O'Brien", 10],],
+    'loc with a quoted label';
+nok $q.index.contains("x' or 1=1 --"), 'injection-shaped label is just a value';

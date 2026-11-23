@@ -3,6 +3,7 @@ use Duckula::SQL;
 use Duckula::Guard;
 use Duckula::Clean;
 use Duckula::Index;
+use Duckula::IndexLabels;
 use Duckula::Reshape;
 use Duckula::GroupOps;
 use Duckula::Stats;
@@ -386,8 +387,18 @@ class Duckula::Frame {
         ));
     }
 
-    #| 行号列。当前没有该列时临时生成一列（不改动原 Frame）。
-    method index(Str:D :$name = 'index', Int:D :$offset = 0 --> Duckula::Series) {
+    #| 索引值对象（v0.28.0）。无参时返回 IndexLabels：有 key 就是 key 列，
+    #| 没有 key 就用 0 基行号充当单 level。旧的 :name/:offset 形态仍返回
+    #| raw Series，保持 v0.21.0 以来的用法不变。
+    multi method index(--> Duckula::IndexLabels) {
+        Duckula::IndexLabels.new(
+            frame     => self,
+            levels    => $!index-cols.List,
+            row-based => $!index-cols.elems == 0,
+        );
+    }
+
+    multi method index(Str:D :$name!, Int:D :$offset = 0) {
         my $src = $name ∈ self.names.Set
             ?? self
             !! self.with-row-index(:$name, :$offset);
@@ -405,12 +416,69 @@ class Duckula::Frame {
 
     #| 按列值定位（pandas `.loc` 的单列形态）。多条件可链式。
     #| 值走 Expr 的参数绑定，列名过白名单。
-    method loc(Str:D $col, $value --> Duckula::Frame) {
+    multi method loc(Str:D $col, $value --> Duckula::Frame) {
         die Duckula::X::Frame.new(
             reason => "loc: no column named '$col'; available: {self.names.join(', ')}"
         ) unless $col ∈ self.names.Set;
         self.filter(col($col) == $value);
     }
+
+    #| pandas 风格的标签定位：单 level 传标量，MultiIndex 传完整标签元组。
+    multi method loc($label --> Duckula::Frame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(
+            reason => 'loc(label) needs a key; call set-index first'
+        ) unless @keys.elems;
+        self.filter(index-loc-expr(@keys, $label));
+    }
+
+    #| MultiIndex 横切：按某一层取值过滤，并把该层从索引里摘掉。
+    method xs($value, :$level = 0 --> Duckula::Frame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(reason => 'xs needs a key; call set-index first')
+            unless @keys.elems;
+        my Int $i = level-index(@keys, $level);
+        my @rest = remove-level(@keys, $i);
+        my $f = self.filter(col(@keys[$i]) == $value);
+        @rest.elems ?? $f.set-index(@rest) !! $f.reset-index;
+    }
+
+    #| 按索引 level 排序；多列用 ORDER BY 多键，纯 SQL 不搬数据。
+    method sort-index(Bool :$desc = False --> Duckula::Frame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(reason => 'sort-index needs a key; call set-index first')
+            unless @keys.elems;
+        my Str $order = @keys.map({
+            quote-ident($_) ~ ($desc ?? ' DESC' !! ' ASC')
+        }).join(', ');
+        self.derived('SELECT * FROM (' ~ $!relation-sql
+                     ~ ') AS __duckula_sort_index ORDER BY ' ~ $order);
+    }
+
+    #| 交换两层的位置，只改元数据，SQL 一行不动。
+    method swaplevel($a = 0, $b = 1 --> Duckula::Frame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(reason => 'swaplevel needs at least two levels')
+            unless @keys.elems >= 2;
+        Duckula::Frame.new(
+            session    => $!session,
+            relation-sql => $!relation-sql,
+            index-cols => swap-levels(@keys, $a, $b),
+        );
+    }
+
+    method droplevel($level = -1 --> Duckula::Frame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(reason => 'droplevel needs a key; call set-index first')
+            unless @keys.elems;
+        Duckula::Frame.new(
+            session    => $!session,
+            relation-sql => $!relation-sql,
+            index-cols => remove-level(@keys, $level),
+        );
+    }
+
+    method get-level-values($level) { self.index.get-level-values($level) }
 
     # ---------------------------------------------------------------- 声明式 key 索引
     #
@@ -419,18 +487,19 @@ class Duckula::Frame {
 
     #| 把若干列声明为逻辑 key（pandas 的 `set_index`）。
     #| 与 pandas 不同：key 列**不从数据里消失**，所以不需要 reset_index 才能取回。
-    method set-index(*@cols --> Duckula::Frame) {
+    method set-index(*@cols, Bool :$append = False --> Duckula::Frame) {
         my @flat = flatten-args(@cols);
-        check-index-cols(@flat, self.names, 'set-index');
+        my @keys = $append ?? (|$!index-cols.List, |@flat) !! @flat;
+        check-index-cols(@keys, self.names, 'set-index');
         Duckula::Frame.new(
             session    => $!session,
             relation-sql => $!relation-sql,
-            index-cols => @flat.List,
+            index-cols => @keys.List,
         );
     }
 
     #| 清掉 key 声明。`:drop` 会顺手把 key 列也删掉（key 列本来就是普通列）。
-    method reset-index(Bool :$drop = False --> Duckula::Frame) {
+    multi method reset-index(Bool :$drop = False --> Duckula::Frame) {
         my @keys = self.index-cols.List;
         return self unless @keys.elems;
         my $f = Duckula::Frame.new(
@@ -438,6 +507,20 @@ class Duckula::Frame {
             relation-sql => $!relation-sql,
         );
         $drop ?? $f.drop(@keys) !! $f;
+    }
+
+    #| 只摘掉一个 level（MultiIndex），列本身保留。
+    multi method reset-index($level, Bool :$drop = False --> Duckula::Frame) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(reason => 'reset-index needs a key; call set-index first')
+            unless @keys.elems;
+        my @rest = remove-level(@keys, $level);
+        my $f = Duckula::Frame.new(
+            session    => $!session,
+            relation-sql => $!relation-sql,
+            index-cols => @rest.List,
+        );
+        $drop ?? $f.drop((@keys[level-index(@keys, $level)],).List) !! $f;
     }
 
     #| 按 key 值重排/过滤，对应 pandas 的 `reindex`。

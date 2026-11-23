@@ -41,9 +41,11 @@ use Duckula::Session;
 #|   $s.pct-change / .ewm(:span(3))  百分比变化与指数加权（v0.27.0）
 #|   $df.resample('15min', :on<ts>)  时间重采样（v0.27.0）
 #|   $df.to-json / .to-excel         JSON / XLSX 导出（v0.27.0）
+#|   $df.index / .loc / .xs          Index 对象与 MultiIndex 算子（v0.28.0）
+#|   $df.sort-index / .swaplevel    索引排序与层交换（v0.28.0）
 unit module Duckula;
 
-our $VERSION = '0.27.0';
+our $VERSION = '0.28.0';
 
 my Duckula::Session $default;
 

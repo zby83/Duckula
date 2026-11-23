@@ -199,6 +199,18 @@ say $a.reindex(2, 1).rows;                # 按给定 key 顺序重排
 say $a{'v'}.add($b{'v'}).frame.rows;      # 按 key 对齐：id=1 与 3 为 NULL
 say $a.reset-index.index-cols;            # 清空 key 声明
 
+# 21b. 真正的 Index / MultiIndex（v0.28.0）
+my $ix = $f.set-index(<city id>);
+say $ix.index.names;                      # (city id)
+say $ix.index.nlevels;                    # 2
+say $ix.index.to-list;                    # (('b',2), ('a',1), ('c',3))
+say $ix.loc(('b', 2)).rows;               # 按完整标签定位
+say $ix.xs('b', :level<city>).rows;       # 按层横切，该层从索引摘掉
+say $ix.sort-index.rows;                  # 按所有 level 排序
+say $ix.swaplevel(0,1).index.names;       # (id city)
+say $ix.index.is-unique;                  # 标签是否唯一
+say $ix.column('amount').index.to-list;   # Series 也拿到同一套 Index
+
 # 22. 二级访问器（v0.23.0）
 my $s = $df{'name'};
 say $s.str.strip.upper.to-list;           # 字符串：大小写/去空白/切分/正则/切片...
@@ -330,6 +342,12 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.28.0**：真正的 Index / MultiIndex。`Frame.index()` / `Series.index()`
+  返回 `Duckula::IndexLabels`：`names` / `name` / `nlevels` / `to-list` /
+  `rows` / `is-unique` / `contains` / `get-level-values`。新增 `loc(标签)`、
+  `xs`、`sort-index`、`swaplevel`、`droplevel`，`set-index(:append)` 与
+  `reset-index(:level)`；旧的行号 Series 形态（`:name` / `:offset`）保持不变。
+  level 仍是普通 DuckDB 列，lazy/eager 同语义，共 1357 项回归测试。
 - **v0.27.0**：按 pandas 差距清单补齐三块。① `Frame` 常用属性与函数式 API：
   `dtypes` / `info` / `size` / `empty`、`where` / `mask` / `query`、
   `map` / `apply` 以及 Series 同名方法；Raku 闭包算出的值经 VALUES 写回
