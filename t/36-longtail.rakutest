@@ -1,0 +1,129 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::AsOf;
+use Duckula::Dtype;
+use Duckula::Expr;
+use Duckula::X::Frame;
+use Duckula::X::Series;
+
+# v0.31.0：函数式与对齐长尾
+#   merge_asof（原生 ASOF / nearest）、pipe、combine_first、applymap
+#   verify_integrity、reindex(:fill)；eager/lazy 同语义
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+sub rows($x) { $x.rows.Array }
+
+my $d = duckula;
+my $left = $d.sql(q[
+  select * from (values (1,10),(2,20),(4,40)) t(ts,v)
+]);
+my $right = $d.sql(q[
+  select * from (values (1,100),(3,300),(4,400)) t(ts,p)
+]);
+
+# ---------------------------------------------------------------- merge_asof
+is-deeply rows($left.merge-asof($right, on => 'ts')),
+          [[1,10,100], [2,20,100], [4,40,400]],
+          'backward asof picks the last right row not after the left key';
+is-deeply rows($left.merge-asof($right, on => 'ts', :direction<forward>)),
+          [[1,10,100], [2,20,300], [4,40,400]],
+          'forward asof picks the first right row not before the left key';
+is-deeply rows($left.merge-asof($right, on => 'ts', :how<inner>)),
+          [[1,10,100], [2,20,100], [4,40,400]],
+          'inner asof drops left rows with no preceding right row';
+is-deeply $left.merge-asof($right, on => 'ts', :direction<nearest>)
+          .column('p').to-list.Array,
+          [100, 100, 400], 'nearest asof picks the closest right row';
+is-deeply $left.merge-asof($right, on => 'ts', :direction<nearest>, :tolerance(1))
+          .column('p').to-list.Array,
+          [100, 100, 400], 'nearest respects tolerance';
+ok dies({ $left.merge-asof($right, on => 'ts', :tolerance(-1)) }),
+    'negative tolerance rejected';
+ok dies({ $left.merge-asof($right, on => 'ts', :direction<sideways>) }),
+    'bad direction rejected';
+ok dies({ $left.merge-asof($right, on => 'nope') }),
+    'on key checked against left columns';
+ok dies({ $left.merge-asof($right, on => 'ts; DROP TABLE x') }),
+    'injection-shaped key rejected';
+
+my $bl = $d.sql(q[
+  select * from (values (1,'a',10),(2,'a',20),(1,'b',30)) t(ts,sym,v)
+]);
+my $br = $d.sql(q[
+  select * from (values (1,'a',100),(3,'a',300),(1,'b',500)) t(ts,sym,p)
+]);
+is-deeply rows($bl.merge-asof($br, on => 'ts', by => 'sym')),
+          [[1,'a',10,100], [1,'b',30,500], [2,'a',20,100]],
+          'asof with by groups matches inside each group';
+
+my $renamed = $d.sql(q[select * from (values (1,7)) t(t2,q)]);
+is-deeply rows($left.merge-asof($renamed, on => ('ts' => 't2')).head(1)),
+          [[1,10,7],], 'renamed on key via Pair';
+
+is-deeply rows($left.lazy.merge-asof($right.lazy, on => 'ts').collect),
+          rows($left.merge-asof($right, on => 'ts')),
+          'lazy merge_asof matches eager';
+is-deeply rows($left.lazy.merge-asof($right, on => 'ts', :direction<nearest>)
+               .collect),
+          rows($left.merge-asof($right, on => 'ts', :direction<nearest>)),
+          'lazy nearest matches eager';
+
+# ---------------------------------------------------------------- pipe
+is-deeply rows($left.pipe(-> $f, $n { $f.head($n) }, 2)),
+          [[1,10], [2,20]], 'Frame.pipe forwards extra args';
+is-deeply rows($left.lazy.pipe(-> $f { $f.filter('v > ?', 10) }).collect),
+          [[2,20], [4,40]], 'LazyFrame.pipe works';
+is $left{'v'}.pipe(-> $s { $s.sum }), 70, 'Series.pipe works';
+is $left.group-by(col('v').alias('v')).pipe(-> $g { $g.count }).rows.elems,
+   3, 'GroupBy.pipe works';
+
+# ---------------------------------------------------------------- combine_first
+my $a = $d.sql(q[select * from (values (1,10),(2,NULL)) t(id,v)]).set-index('id');
+my $b = $d.sql(q[select * from (values (1,NULL),(2,20)) t(id,v)]).set-index('id');
+is-deeply $a{'v'}.combine-first($b{'v'}).to-list.Array, [10, 20],
+          'Series.combine_first fills NULLs by key';
+is-deeply $a.combine-first($b).rows.Array, [[1,10], [2,20]],
+          'Frame.combine_first fills NULLs column-wise';
+is-deeply $a.lazy.combine-first($b.lazy).collect.rows.Array,
+          $a.combine-first($b).rows.Array, 'lazy combine_first matches eager';
+my $same = $d.sql(q[select * from (values (1,10,NULL),(2,NULL,20)) t(id,v,w)]);
+is-deeply $same{'v'}.combine-first($same{'w'}).to-list.Array, [10, 20],
+          'same-origin combine_first coalesces two columns';
+ok dies({ $left{'v'}.combine-first($right{'p'}) }),
+    'combine_first without matching keys rejected';
+
+# ---------------------------------------------------------------- applymap
+is-deeply rows($left.applymap(-> $v { $v * 2 })),
+          [[2,20], [4,40], [8,80]], 'applymap maps every cell';
+is-deeply $left{'v'}.map(-> $v { $v + 1 }).to-list.Array, [11,21,41],
+          'Series.map unchanged';
+
+# ---------------------------------------------------------------- verify_integrity
+ok $a.verify_integrity, 'verify_integrity passes on unique labels';
+ok $a.lazy.verify_integrity, 'lazy verify_integrity passes';
+my $dup = $d.sql(q[select * from (values (1,10),(1,20)) t(id,v)]).set-index('id');
+ok dies({ $dup.verify_integrity }), 'duplicate labels raise';
+ok dies({ $dup.lazy.verify_integrity }), 'lazy duplicate labels raise';
+ok dies({ $left.verify_integrity }), 'verify_integrity needs a key';
+
+# ---------------------------------------------------------------- reindex(:fill)
+is-deeply rows($a.reindex(1, 9, :fill(-1))), [[1,10], [Any,-1]],
+          'reindex(:fill) fills missing rows, key keeps old semantics';
+is-deeply rows($a.lazy.reindex(1, 9, :fill(-1)).collect),
+          rows($a.reindex(1, 9, :fill(-1))), 'lazy reindex(:fill) matches eager';
+is-deeply rows($a.reindex(1, 9)), [[1,10], [Any,Any]],
+          'default reindex without fill unchanged';
+
+# dtype 元数据在纯元数据算子后仍保留（v0.30 修复）
+my $typed = $d.sql(q[select 1 as id, 2 as v]).cast('v' => dtype('Int64'));
+is $typed.set-index('id').schema<v>.name, 'Int64',
+   'set-index keeps declared dtype metadata';
+is $typed.set-index(<id v>).swaplevel('id', 'v').schema<v>.name, 'Int64',
+   'swaplevel keeps declared dtype metadata';
+
+done-testing;

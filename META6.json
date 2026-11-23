@@ -1,6 +1,6 @@
 {
   "name": "Duckula",
-  "version": "0.30.0",
+  "version": "0.31.0",
   "auth": "zef:skyter10086",
   "authors": [
     "skyter10086"
@@ -44,6 +44,7 @@
     "Duckula::IndexLabels": "lib/Duckula/IndexLabels.rakumod",
     "Duckula::SqlDb": "lib/Duckula/SqlDb.rakumod",
     "Duckula::Dtype": "lib/Duckula/Dtype.rakumod",
+    "Duckula::AsOf": "lib/Duckula/AsOf.rakumod",
     "Duckula::Session": "lib/Duckula/Session.rakumod",
     "Duckula::Write": "lib/Duckula/Write.rakumod",
     "Duckula::IO": "lib/Duckula/IO.rakumod",

@@ -142,8 +142,9 @@ our sub check-index-cols(@cols, @names, Str:D $op --> Nil) is export {
 #| 用一张 `VALUES` 临时键表带 `__duckula_ord` 列来保序，而不是
 #| `ORDER BY CASE`：多列 key 时 CASE 写起来很丑，而且值要绑两次。
 #| `@rows` 是 List of List，每个内层 List 与 `@keys` 一一对应。
-our sub reindex-sql(Str:D $sql, @keys, @rows --> Str) is export {
+our sub reindex-sql(Str:D $sql, @keys, @rows, @names = (), :$fill --> Str) is export {
     my @qk = @keys.map({ quote-ident($_) });
+    my Set $key-set = @keys.Set;
     my $ord = '__duckula_ord';
     my @tuples;
     for @rows.kv -> $pos, $vals {
@@ -158,7 +159,20 @@ our sub reindex-sql(Str:D $sql, @keys, @rows --> Str) is export {
         'f.' ~ quote-ident($_) ~ ' = k.' ~ quote-ident($_)
     }).join(' AND ');
 
-    'SELECT f.* FROM (VALUES ' ~ @tuples.join(', ') ~ ') AS k('
+    # :fill 给缺失行的**非 key 列**补值；key 列仍沿用原有的 LEFT JOIN
+    # 语义（缺失时为 NULL），这样不会动到 t/24 里已固化的默认行为。
+    my Str $projection = 'f.*';
+    if $fill.defined && @names.elems {
+        my @items = @names.map(-> $n {
+            $key-set{$n}
+                ?? 'f.' ~ quote-ident($n) ~ ' AS ' ~ quote-ident($n)
+                !! 'coalesce(f.' ~ quote-ident($n) ~ ', ' ~ sql-literal($fill)
+                   ~ ') AS ' ~ quote-ident($n)
+        });
+        $projection = @items.join(', ');
+    }
+
+    'SELECT ' ~ $projection ~ ' FROM (VALUES ' ~ @tuples.join(', ') ~ ') AS k('
       ~ @qk.join(', ') ~ ', ' ~ quote-ident($ord) ~ ')'
       ~ ' LEFT JOIN (' ~ $sql ~ ') AS f ON ' ~ $on
       ~ ' ORDER BY k.' ~ quote-ident($ord);
@@ -187,5 +201,59 @@ our sub align-binop-sql(
       ~ ', (l.' ~ quote-ident($lcol) ~ ' ' ~ $op
       ~ ' r.' ~ quote-ident($rcol) ~ ') AS ' ~ quote-ident($out)
       ~ ' FROM (' ~ $lsql ~ ') AS l'
+      ~ ' FULL OUTER JOIN (' ~ $rsql ~ ') AS r ON ' ~ $on;
+}
+
+#| 按 key 对齐后取 coalesce（v0.31.0）：pandas `Series.combine_first`。
+our sub align-coalesce-sql(
+    Str:D $lsql, Str:D $rsql,
+    @keys, Str:D $lcol, Str:D $rcol, Str:D $out,
+    --> Str
+) is export {
+    my @sel = @keys.map({
+        'coalesce(l.' ~ quote-ident($_) ~ ', r.' ~ quote-ident($_) ~ ') AS '
+          ~ quote-ident($_)
+    });
+    my Str $on = @keys.map({
+        'l.' ~ quote-ident($_) ~ ' = r.' ~ quote-ident($_)
+    }).join(' AND ');
+
+    'SELECT ' ~ @sel.join(', ')
+      ~ ', coalesce(l.' ~ quote-ident($lcol) ~ ', r.' ~ quote-ident($rcol)
+      ~ ') AS ' ~ quote-ident($out)
+      ~ ' FROM (' ~ $lsql ~ ') AS l'
+      ~ ' FULL OUTER JOIN (' ~ $rsql ~ ') AS r ON ' ~ $on;
+}
+
+#| 整张 Frame 的 combine_first：按声明的 key 做 FULL OUTER JOIN，
+#| 每列取左值优先、右值兜底；右边独有的列也一并带进来。
+our sub combine-first-sql(
+    Str:D $lsql, Str:D $rsql, @keys, @lnames, @rnames,
+    --> Str
+) is export {
+    my @sel = @keys.map({
+        'coalesce(l.' ~ quote-ident($_) ~ ', r.' ~ quote-ident($_) ~ ') AS '
+          ~ quote-ident($_)
+    });
+    my Set $keys = @keys.Set;
+    my Set $left-names = @lnames.Set;
+    my Set $right-names = @rnames.Set;
+    for @lnames -> $n {
+        next if $keys{$n};
+        # 两边都有的列取 coalesce；右边没有的保持左值。
+        @sel.push: $right-names{$n}
+            ?? 'coalesce(l.' ~ quote-ident($n) ~ ', r.' ~ quote-ident($n)
+               ~ ') AS ' ~ quote-ident($n)
+            !! 'l.' ~ quote-ident($n) ~ ' AS ' ~ quote-ident($n);
+    }
+    for @rnames -> $n {
+        next if $keys{$n} || $left-names{$n};
+        @sel.push: 'r.' ~ quote-ident($n) ~ ' AS ' ~ quote-ident($n);
+    }
+    my Str $on = @keys.map({
+        'l.' ~ quote-ident($_) ~ ' = r.' ~ quote-ident($_)
+    }).join(' AND ');
+
+    'SELECT ' ~ @sel.join(', ') ~ ' FROM (' ~ $lsql ~ ') AS l'
       ~ ' FULL OUTER JOIN (' ~ $rsql ~ ') AS r ON ' ~ $on;
 }

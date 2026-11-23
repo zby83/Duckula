@@ -10,6 +10,7 @@ use Duckula::Stats;
 use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
+use Duckula::AsOf;
 use Duckula::Series;
 use Duckula::LazyFrame;
 use Duckula::Plan;
@@ -369,11 +370,11 @@ class Duckula::Frame {
     #| 需要造下游 Frame，但不能 `use Duckula::Frame`（会与 Frame 的
     #| `use Duckula::GroupBy` 形成预编译循环）。有了这个方法，它们只要
     #| `$frame.derived($sql)`，一个类型名都不用写。
-    method derived(Str:D $sql, Hash :$dtype-meta --> Duckula::Frame) {
+    method derived(Str:D $sql, List :$index-cols, Hash :$dtype-meta --> Duckula::Frame) {
         Duckula::Frame.new(
             session    => $!session,
             relation-sql => $sql,
-            index-cols => $!index-cols,
+            index-cols => $index-cols.defined ?? $index-cols !! $!index-cols,
             dtype-meta => $dtype-meta.defined ?? $dtype-meta !! $!dtype-meta,
         );
     }
@@ -492,22 +493,16 @@ class Duckula::Frame {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'swaplevel needs at least two levels')
             unless @keys.elems >= 2;
-        Duckula::Frame.new(
-            session    => $!session,
-            relation-sql => $!relation-sql,
-            index-cols => swap-levels(@keys, $a, $b),
-        );
+        self.derived($!relation-sql,
+                     index-cols => swap-levels(@keys, $a, $b));
     }
 
     method droplevel($level = -1 --> Duckula::Frame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'droplevel needs a key; call set-index first')
             unless @keys.elems;
-        Duckula::Frame.new(
-            session    => $!session,
-            relation-sql => $!relation-sql,
-            index-cols => remove-level(@keys, $level),
-        );
+        self.derived($!relation-sql,
+                     index-cols => remove-level(@keys, $level));
     }
 
     method get-level-values($level) { self.index.get-level-values($level) }
@@ -523,21 +518,14 @@ class Duckula::Frame {
         my @flat = flatten-args(@cols);
         my @keys = $append ?? (|$!index-cols.List, |@flat) !! @flat;
         check-index-cols(@keys, self.names, 'set-index');
-        Duckula::Frame.new(
-            session    => $!session,
-            relation-sql => $!relation-sql,
-            index-cols => @keys.List,
-        );
+        self.derived($!relation-sql, index-cols => @keys.List);
     }
 
     #| 清掉 key 声明。`:drop` 会顺手把 key 列也删掉（key 列本来就是普通列）。
     multi method reset-index(Bool :$drop = False --> Duckula::Frame) {
         my @keys = self.index-cols.List;
         return self unless @keys.elems;
-        my $f = Duckula::Frame.new(
-            session    => $!session,
-            relation-sql => $!relation-sql,
-        );
+        my $f = self.derived($!relation-sql, index-cols => ());
         $drop ?? $f.drop(@keys) !! $f;
     }
 
@@ -547,11 +535,7 @@ class Duckula::Frame {
         die Duckula::X::Frame.new(reason => 'reset-index needs a key; call set-index first')
             unless @keys.elems;
         my @rest = remove-level(@keys, $level);
-        my $f = Duckula::Frame.new(
-            session    => $!session,
-            relation-sql => $!relation-sql,
-            index-cols => @rest.List,
-        );
+        my $f = self.derived($!relation-sql, index-cols => @rest.List);
         $drop ?? $f.drop((@keys[level-index(@keys, $level)],).List) !! $f;
     }
 
@@ -561,9 +545,9 @@ class Duckula::Frame {
     #|   $df.set-index(<id g>).reindex((1,'a'), (2,'b'));  # 多列 key
     #|
     #| 给定顺序原样输出；没有对应行的 key 留一行全 NULL（LEFT JOIN）。
-    multi method reindex(--> Duckula::Frame) { self.head(0) }
+    multi method reindex(:$fill --> Duckula::Frame) { self.head(0) }
 
-    multi method reindex(+@rows --> Duckula::Frame) {
+    multi method reindex(+@rows, :$fill --> Duckula::Frame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(
             reason => 'reindex needs a key; call set-index first'
@@ -574,7 +558,9 @@ class Duckula::Frame {
         my @norm = @raw.map({ ($_ ~~ Positional ?? $_.List !! ($_,).List).item }).List;
         return self.head(0) unless @norm.elems;
 
-        self.derived(reindex-sql($!relation-sql, @keys, @norm));
+        self.derived(reindex-sql(
+            $!relation-sql, @keys, @norm, self.names, :$fill,
+        ));
     }
 
     #| 选若干列，返回新的 Frame（SQL 层面只投影这些列）。
@@ -788,6 +774,64 @@ class Duckula::Frame {
         --> Duckula::Frame
     ) {
         join-frames(self, $right, :$on, :$how, :$suffix);
+    }
+
+    #| pandas 风格的近似连接（merge_asof）：按有序键找最近的前/后一行。
+    #|
+    #|   $left.merge-asof($right, :on<ts>);                    # backward（默认）
+    #|   $left.merge-asof($right, :on<ts>, :by<symbol>);       # 分组内匹配
+    #|   $left.merge-asof($right, :on<ts>, :direction<nearest>, :tolerance(3));
+    #|
+    #| backward/forward 下推 DuckDB 原生 ASOF JOIN；nearest 用距离排序取
+    #| 第一行（无原生 ASOF 模式，代价更高）。`:how` 取 left（默认）/ inner。
+    method merge-asof(
+        Duckula::Frame:D $right,
+        :$on!, :$by, Str :$direction = 'backward', Str :$how = 'left',
+        :$tolerance, Str :$suffix = '_right',
+        --> Duckula::Frame
+    ) {
+        my Str $lk = $on ~~ Pair ?? $on.key.Str
+                   !! ($on ~~ Positional ?? $on[0].Str !! $on.Str);
+        my $dtype = $!dtype-meta{$lk}.defined
+            ?? $!dtype-meta{$lk} !! self.dtype-of($lk);
+        my %spec = asof-layout(
+            self.names, $right.names,
+            :$on, :$by, :$direction, :$how, :$tolerance, :$suffix,
+            :key-dtype($dtype),
+        );
+        self.derived(asof-sql($!relation-sql, $right.relation-sql, %spec));
+    }
+
+    #| pandas 的 `pipe`：把当前 Frame 作为第一个参数交给闭包，便于链式复用。
+    method pipe(&fn, *@args, *%kw) { &fn(self, |@args, |%kw) }
+
+    #| 按声明的 key 做 FULL OUTER JOIN，每列左值优先、右值兜底。
+    method combine-first(Duckula::Frame:D $other --> Duckula::Frame) {
+        my @ka = self.index-cols.List;
+        my @kb = $other.index-cols.List;
+        die Duckula::X::Frame.new(
+            reason => 'combine-first needs matching index keys on both frames'
+        ) unless @ka.elems && @ka eqv @kb && $other.session === $!session;
+        self.derived(combine-first-sql(
+            $!relation-sql, $other.relation-sql, @ka,
+            self.names, $other.names,
+        ));
+    }
+
+    #| 检查声明的 index 是否有重复标签：有就报错，否则 True。
+    method verify_integrity(--> Bool) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(
+            reason => 'verify_integrity needs a key; call set-index first'
+        ) unless @keys.elems;
+        my Str $q = 'SELECT ' ~ @keys.map({ quote-ident($_) }).join(', ')
+                  ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_vi '
+                  ~ 'GROUP BY ' ~ @keys.map({ quote-ident($_) }).join(', ')
+                  ~ ' HAVING count(*) > 1 LIMIT 1';
+        die Duckula::X::Frame.new(
+            reason => 'index labels are not unique'
+        ) if $!session.conn.query($q).arrays.List.elems;
+        True;
     }
 
     #| 按某列排序。列名过 quote-ident + 白名单。
@@ -1443,6 +1487,9 @@ class Duckula::Frame {
         self.derived(add-column-sql(
             $!relation-sql, $col, @vals, self.names));
     }
+
+    #| pandas 的 `DataFrame.applymap`：逐元素映射，等价于 apply(:axis(0))。
+    method applymap(&fn --> Duckula::Frame) { self.apply(&fn, :axis(0)) }
 
     #| 时间重采样。`$df.resample('15min', :on<ts>).agg(col('v').sum.alias('s'))`。
     #| 先按规则把时间列换成桶起点，再走 group-by，所以聚合语义、列名

@@ -1739,6 +1739,35 @@ DuckDB 把 count 标成 nullable BIGINT，rakupp 上 DB::DuckDB 的 bitmap 解�
 `Frame` 与 `LazyFrame` 都有了 `astype` 别名；`Series.cast` / `.astype` 既接受
 字符串也接受 Dtype 对象。回归 `t/35-dtype.rakutest`（58 项），全量 1473 项。
 
+### 8.31 函数式与对齐长尾（v0.31.0）
+
+**merge_asof。** 新模块 `Duckula::AsOf` 只生成 SQL 构件，不引用 Frame，
+eager / lazy 共用同一套列名校验。backward / forward 直接下推 DuckDB 原生
+`ASOF [LEFT] JOIN`（`:how<inner>` 换成不带 LEFT 的形式）；DuckDB 没有 nearest
+模式，所以 nearest 走普通 LEFT JOIN + `QUALIFY row_number() OVER (PARTITION BY
+左表行号 ORDER BY abs(左键 − 右键)) = 1`，代价更高但语义正确。`:by` 是等值
+分组键，`:tolerance` 在时间类型上变成 `INTERVAL 'n seconds'`、其它类型走
+数值字面量（DATE − DATE 在 DuckDB 里是天数，不能跟 INTERVAL 比）。
+ASOF JOIN 不保证左表行序，SQL 末尾按 `on` 键（再按 `by` 键）排序，对齐 pandas。
+惰性路径把右侧占位符用 `render-bindings` 固化、左侧参数留到 collect 再绑定。
+
+**函数式。** `pipe` 加在 Frame / LazyFrame / Series / GroupBy 上：
+`&fn(self, |@args, |%kw)`，链式复用不引入新语义。`applymap` 是
+`apply(:axis(0))` 的 pandas 别名（逐元素走 Raku 闭包，再按扫描序写回）。
+
+**对齐。** `combine-first` 按声明的 key 做 FULL OUTER JOIN，每列取
+`coalesce(l.col, r.col)`；Series 同一来源时直接 coalesce 两列，不同来源
+要求相同 key。Frame 版本会带上右侧独有列，右侧重复列不再多输出一遍。
+`verify_integrity` 用 `GROUP BY key HAVING count(*) > 1 LIMIT 1` 检查重复标签，
+有重复就报错（不解码 count 值，rakupp 上也稳）。`reindex(:fill)` 用
+`coalesce(f.col, 字面量)` 给缺失行补值，但 key 列维持原有 LEFT JOIN 语义
+（缺失仍是 NULL），所以 t/24 里固化的默认行为没变。
+
+顺带修了 v0.30 留下的一个元数据漏洞：`set-index` / `reset-index` /
+`swaplevel` / `droplevel` 以前直接 `Frame.new`，绕过了 `derived` 的 dtype
+传播；现在统一走 `derived(:$index-cols)`。`derived` 因此新增 `:index-cols`
+具名参数。回归 `t/36-longtail.rakutest`（34 项），全量 1507 项。
+
 ---
 
 ## 9. SQL 入口与混合查询

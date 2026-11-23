@@ -10,6 +10,7 @@ use Duckula::Stats;
 use Duckula::Expr;
 use Duckula::GroupBy;
 use Duckula::Join;
+use Duckula::AsOf;
 use Duckula::Plan;
 use Duckula::Dtype;
 use Duckula::Write;
@@ -357,9 +358,9 @@ class Duckula::LazyFrame {
         $drop ?? $f.drop((@keys[level-index(@keys, $level)],).List) !! $f;
     }
 
-    multi method reindex(--> Duckula::LazyFrame) { self.head(0) }
+    multi method reindex(:$fill --> Duckula::LazyFrame) { self.head(0) }
 
-    multi method reindex(+@rows --> Duckula::LazyFrame) {
+    multi method reindex(+@rows, :$fill --> Duckula::LazyFrame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(
             reason => 'reindex needs a key; call set-index first'
@@ -372,7 +373,7 @@ class Duckula::LazyFrame {
 
         my ($sql, $params) = self!compiled;
         self!derive(plan-source(
-            reindex-sql($sql, @keys, @norm), |$params,
+            reindex-sql($sql, @keys, @norm, self.names, :$fill), |$params,
         ));
     }
 
@@ -987,6 +988,78 @@ class Duckula::LazyFrame {
             on-sql     => %spec<on-sql>,
             items      => %spec<items>.List,
         ));
+    }
+
+    #| 近似连接，语义见 Frame.merge-asof。右侧的占位符先固化为字面量，
+    #| 左侧参数留到 collect 再绑定；所以这一步仍算半个计划边界。
+    method merge-asof(
+        $right,
+        :$on!, :$by, Str :$direction = 'backward', Str :$how = 'left',
+        :$tolerance, Str :$suffix = '_right',
+        --> Duckula::LazyFrame
+    ) {
+        my ($lsql, $lparams) = self!compiled;
+        my Str $rsql;
+        if $right ~~ Duckula::LazyFrame {
+            my ($s, $p) = $right!compiled;
+            $rsql = $p.elems ?? render-bindings($s, $p.List) !! $s;
+        } else {
+            $rsql = $right.relation-sql;
+        }
+        my Str $lk = $on ~~ Pair ?? $on.key.Str
+                   !! ($on ~~ Positional ?? $on[0].Str !! $on.Str);
+        my %spec = asof-layout(
+            self.names, $right.names,
+            :$on, :$by, :$direction, :$how, :$tolerance, :$suffix,
+            :key-dtype(self.schema{$lk}),
+        );
+        self!derive(plan-source(
+            asof-sql($lsql, $rsql, %spec), |$lparams.List,
+        ));
+    }
+
+    #| pandas 的 `pipe`：闭包拿当前 LazyFrame 作第一个参数。
+    method pipe(&fn, *@args, *%kw) { &fn(self, |@args, |%kw) }
+
+    #| 语义见 Frame.combine-first；右侧参数同样固化。
+    method combine-first($right --> Duckula::LazyFrame) {
+        my @ka = self.index-cols.List;
+        my @kb = $right.index-cols.List;
+        die Duckula::X::Frame.new(
+            reason => 'combine-first needs matching index keys on both frames'
+        ) unless @ka.elems && @ka eqv @kb;
+        my ($lsql, $lparams) = self!compiled;
+        my Str $rsql;
+        if $right ~~ Duckula::LazyFrame {
+            my ($s, $p) = $right!compiled;
+            $rsql = $p.elems ?? render-bindings($s, $p.List) !! $s;
+        } else {
+            $rsql = $right.relation-sql;
+        }
+        self!derive(plan-source(
+            combine-first-sql($lsql, $rsql, @ka, self.names, $right.names),
+            |$lparams.List,
+        ));
+    }
+
+    #| 检查 key 是否唯一；惰性路径要渲染 SQL 才能查，但不搬数据。
+    method verify_integrity(--> Bool) {
+        my @keys = self.index-cols.List;
+        die Duckula::X::Frame.new(
+            reason => 'verify_integrity needs a key; call set-index first'
+        ) unless @keys.elems;
+        my ($sql, $params) = self!compiled;
+        my Str $q = 'SELECT ' ~ @keys.map({ quote-ident($_) }).join(', ')
+                  ~ ' FROM (' ~ $sql ~ ') AS __duckula_vi '
+                  ~ 'GROUP BY ' ~ @keys.map({ quote-ident($_) }).join(', ')
+                  ~ ' HAVING count(*) > 1 LIMIT 1';
+        my $res = $params.elems
+            ?? $!session.conn.query($q, |$params.List)
+            !! $!session.conn.query($q);
+        die Duckula::X::Frame.new(
+            reason => 'index labels are not unique'
+        ) if $res.arrays.List.elems;
+        True;
     }
 
     #| 在计划中插一段 SQL，`self` 指代当前计划的结果。

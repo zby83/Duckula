@@ -366,6 +366,37 @@ class Duckula::Series does Iterable {
         self.cast($type, :$strict);
     }
 
+    #| pandas 的 `pipe`：闭包拿当前 Series 作第一个参数。
+    method pipe(&fn, *@args, *%kw) { &fn(self, |@args, |%kw) }
+
+    #| pandas 的 `combine_first`：自己的 NULL 用另一个 Series 同 key 的值补。
+    #| 同一来源直接 coalesce；不同来源要求声明过相同的 key（对齐语义）。
+    method combine-first(Duckula::Series:D $other --> Duckula::Series) {
+        if self.same-origin($other) {
+            my $e = Duckula::Expr.new(
+                sql     => 'coalesce(' ~ col($!name).render ~ ', '
+                         ~ col($other.name).render ~ ')',
+                columns => Set.new($!name, $other.name),
+            );
+            return self.apply-expr($e);
+        }
+        my $fa = $!frame;
+        my $fb = $other.frame;
+        die Duckula::X::Series.new(
+            reason => 'combine-first needs matching key columns on both Series'
+        ) unless $fa.defined && $fb.defined
+               && $fa.index-cols.List eqv $fb.index-cols.List
+               && $fa.index-cols.List.elems
+               && $fa.session === $fb.session;
+
+        my Str $out = $!name;
+        my $sql = align-coalesce-sql(
+            $fa.relation-sql, $fb.relation-sql,
+            $fa.index-cols.List, $!name, $other.name, $out,
+        );
+        $fa.derived($sql).column($out);
+    }
+
     # ============================================================
     # 元素级运算（v0.20.0）
     # ============================================================

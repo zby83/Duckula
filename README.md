@@ -306,6 +306,18 @@ say $cat{'label'}.cat.categories;           # [a b]
 say $cat{'label'}.cat.codes.to-list;        # 按 categories 顺序编码，未知值 → NULL
 say $cat{'label'}.cat.ordered;              # True
 say $df.lazy.cast('label' => dtype('category')).collect{'label'}.cat.codes.to-list;
+
+# 31. 函数式与对齐长尾（v0.31.0）
+say $left.merge-asof($right, on => 'ts').rows;         # 最近的前一行（backward）
+say $left.merge-asof($right, on => 'ts', :by<symbol>).rows;  # 分组内匹配
+say $left.merge-asof($right, on => 'ts', :direction<forward>).rows;
+say $left.merge-asof($right, on => 'ts', :direction<nearest>, :tolerance(2)).rows;
+say $left.pipe(-> $f, $n { $f.head($n) }, 5).rows;     # Frame/LazyFrame/Series/GroupBy
+say $a.combine-first($b).rows;                         # NULL 用另一 Frame 的同 key 值补
+say $s.combine-first($t).to-list;                      # Series 按 key 补齐
+say $df.applymap(-> $v { $v * 2 }).rows;               # 逐元素映射
+say $df.set-index('id').verify_integrity;              # 重复标签报错，唯一返回 True
+say $df.set-index('id').reindex(1, 9, :fill(-1)).rows; # 缺失行补值
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -377,6 +389,12 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.31.0**：函数式与对齐长尾。新增 `merge_asof`（DuckDB 原生 ASOF JOIN 的
+  backward/forward + `by` + tolerance，nearest 用距离排序兜底，eager/lazy
+  同语义），`pipe`（Frame/LazyFrame/Series/GroupBy）、`combine-first`（按 key
+  FULL OUTER JOIN 后 coalesce）、`applymap`、`verify_integrity` 与
+  `reindex(:fill)`。同时修正纯元数据算子（set-index/swaplevel 等）丢失 dtype
+  元数据的问题。共 1507 项回归测试。
 - **v0.30.0**：dtype 系统。新增 `Duckula::Dtype`：`dtype()` 接受 pandas/numpy
   别名、带时区的 `datetime64[ns, Zone]` 与原始 DuckDB 类型名；`.schema` /
   `.dtype-of` / `Series.dtype` 返回带 `nullable` / `categories` / `ordered`

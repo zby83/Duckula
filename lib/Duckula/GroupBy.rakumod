@@ -51,6 +51,9 @@ class Duckula::GroupBy {
     }
 
     #| 分组键（Expr 列表）。
+    #| pandas 的 `GroupBy.pipe`。
+    method pipe(&fn, *@args, *%kw) { &fn(self, |@args, |%kw) }
+
     method keys(--> List) { @!keys.List }
 
     #| 校验聚合并生成输出投影，返回 `%( names => …, items => … )`。
