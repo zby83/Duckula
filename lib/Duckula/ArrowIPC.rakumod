@@ -1,6 +1,6 @@
 use v6.d;
-use Arrow::IPC::Write;
-use Arrow::IPC::Format;
+need Arrow::IPC::Write;
+need Arrow::IPC::Format;
 
 #| Arrow IPC 写侧的兼容适配。真正的 FlatBuffers 编解码在 Arrow::IPC 包里，
 #| 这里只保留 Duckula 原有的调用签名，避免破坏已有代码。

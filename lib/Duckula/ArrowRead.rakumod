@@ -1,6 +1,6 @@
 use v6.d;
-use Arrow::IPC::Read;
-use Arrow::IPC::Format;
+need Arrow::IPC::Read;
+need Arrow::IPC::Format;
 use Duckula::SQL;
 use Duckula::X::Frame;
 use Duckula::Frame;
