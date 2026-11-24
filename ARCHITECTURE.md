@@ -984,6 +984,7 @@ $s.create-table('x', $df);                           # 也接 LazyFrame / SQL �
 my $df = $s.read-arrow('out.arrow');                     # file 格式
 my $df = $s.read-arrow('out.arrows');                    # stream 格式，自动识别
 my $df = $s.read-arrow('out.arrow', :name<imported>);
+my $df = $s.read-arrow('out.arrow', :native(False));     # 强制纯 Raku 解码
 say $s.describe-arrow('out.arrow').gist;                 # 不读数据，只看骨架
 ```
 
@@ -1105,8 +1106,9 @@ Raku 的任意精度 `Int` 拼出十进制文本（4 个 u32 → 128 位有符�
 
 #### 临时表与命名
 
-`read-arrow` 是**急切**的：字节必须现在解码，表必须现在建。表名默认
-`__duckula_arrow_N`，进程内单调递增，所以两次导入不会互相覆盖；`:$name` 可指定。
+`read-arrow` 是**急切**的：必须现在就把内容落成表（v0.36 起默认由 DuckDB 的
+`read_arrow` 做这件事，见 §8.41），表名默认 `__duckula_arrow_N`，进程内单调递增，
+所以两次导入不会互相覆盖；`:$name` 可指定。
 连接一关表就没了 —— 这是与 `read-parquet`（惰性、SQL 谓词、无中间表）最本质的
 区别，也意味着 Frame 不能跨连接使用。
 
@@ -2081,6 +2083,41 @@ filter 派生 Frame。
 
 至此 `Frame` 里会真正把行搬进 Raku 的入口只剩「本来就要数据」的
 `rows` / `to-list` / `arrow`。
+
+### 8.41 read-arrow 的解码该由 DuckDB 做（v0.36.0）
+
+§8.18 的缓存解决的是「同一文件别解两遍」，但没解决「一遍都不该由 Raku 解」。
+`read-arrow` 的产物本来就要灌进 DuckDB，而 DuckDB 自己就会读 Arrow IPC ——
+我们等于先把字节解成 Raku 值、再让 DuckDB 反向装回去。5 万行 × 3 列实测：
+纯 Raku 解码 2.75 s，DuckDB 一条 CTAS **8 ms**，差 340 倍。
+
+改法（`Duckula::ArrowRead::read-arrow`）：
+
+```raku
+if $native && !raku-engine-forced() && native-available($session) {
+    $session.conn.execute(
+        'CREATE OR REPLACE TEMP TABLE ' ~ quote-ident($table)
+        ~ ' AS SELECT * FROM read_arrow(?)', $path);
+    return Duckula::Frame.new(:$session, relation-sql => 'SELECT * FROM ' ~ quote-ident($table));
+}
+# 落不到这里：纯 Raku 解码 + Appender（§8.18）
+```
+
+三个要点：
+
+1. **`arrow-available` 就是开关**。它顺手 `LOAD nanoarrow`（不联网），返回
+   False 说明扩展没有 —— 这时走 §8.18 的兜底，离线机器照常工作。
+2. **失败也落回兜底，不直接抛**。已知一种：零 record batch 的合法空文件，
+   DuckDB 报 `Expected continuation token (0xFFFFFFFF) but got 16`，而 pyarrow
+   认为文件没问题。这类输入按空表读出来才对。
+3. **缓存统计只反映兜底路径**。native 路没有 Raku 解码可缓存，`arrow-cache-stats`
+   不动；`DUCKULA_ARROW_RAKU=1` / `:native(False)` 可以强制走兜底来观测它。
+
+顺带的两个变化：嵌套列从「文本再 cast」变成 DuckDB 直接落 `STRUCT` / `MAP` /
+`T[]`；`FixedSizeList` 从「明确报错」变成能读（落成 `ARRAY`，`INTEGER[2]`）。
+
+回归：`t/17-arrow-read.rakutest` 42 项（两条路都跑）、`t/20-arrow-cache.rakutest`
+30 项（强制兜底，专测缓存）；全套 43 文件 / 1616 项（prove6）。
 
 ---
 

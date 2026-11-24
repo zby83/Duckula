@@ -304,23 +304,27 @@ class Duckula::Session {
     #|   my $df = $s.read-arrow('out.arrow');
     #|   my $df = $s.read-arrow('out.arrows');            # stream 格式
     #|   my $df = $s.read-arrow('out.arrow', :name<raw>); # 指定临时表名
+    #|   my $df = $s.read-arrow('out.arrow', :native(False)); # 强制纯 Raku 解码
     #|
-    #| 与上面两个读入口不同，这条**不是 SQL 谓词**：DuckDB 没有内置的
-    #| `read_arrow`（Arrow 读取要靠没有 mingw 构建的 `arrow` 扩展），所以
-    #| 字节由 `Duckula::ArrowRead` 自己解，解出的行再灌进一张临时表。因此
-    #| 它是急切的 —— Arrow 必须现在就解码，表也就必须现在就建。连接一关，
-    #| 表跟着消失，Frame 不能跨连接使用。
-    method read-arrow(Str:D $path, Str :$name --> Duckula::Frame) {
-        $name.defined
-            ?? Duckula::ArrowRead::read-arrow(self, $path, :$name)
-            !! Duckula::ArrowRead::read-arrow(self, $path);
+    #| 0.36 起默认交给 DuckDB 的 `nanoarrow` 扩展读（`read_arrow` 表函数 +
+    #| 一条 CTAS），原因很直接：5 万行 × 3 列从 2.75 s 降到 8 ms，而且嵌套
+    #| 列落成真正的 `STRUCT` / `MAP` / `T[]`，不再先渲染成文本再 cast。
+    #|
+    #| 兜底仍是纯 Raku 解码（`Arrow::IPC`）：扩展没装、或者设了
+    #| `DUCKULA_ARROW_RAKU=1` 时走它，离线环境照常用。
+    #|
+    #| 两条路都是急切的 —— 表现在就建。连接一关，表跟着消失，Frame 不能
+    #| 跨连接使用。
+    method read-arrow(Str:D $path, Str :$name,
+                      Bool :$native = True --> Duckula::Frame) {
+        Duckula::ArrowRead::read-arrow(self, $path, :$name, :$native);
     }
 
-    #| 解码缓存的命中/未命中/条目数。
+    #| 纯 Raku 兜底解码器的命中/未命中/条目数。
     #|
-    #| 同一文件重复 `read-arrow` 时，字节解码只做一次 —— 这里能看到效果：
-    #| 第一次 misses+1，之后同一份文件（指纹不变）hits 递增。
-    #| 缓存是**进程级**的（解码结果是纯值，与连接无关），跨 session 也共享。
+    #| 只统计**兜底路径**：默认的 native 路径把字节交给 DuckDB，Raku 侧
+    #| 没有解码可缓存，计数不会动。想观察缓存效果，用
+    #| `DUCKULA_ARROW_RAKU=1`（或 `:native(False)`）读同一个文件两次。
     method arrow-cache-stats(--> Hash) {
         Duckula::ArrowRead::arrow-cache-stats();
     }

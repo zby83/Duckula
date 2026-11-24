@@ -5,12 +5,37 @@ use Duckula::SQL;
 use Duckula::X::Frame;
 use Duckula::Frame;
 
-#| Arrow IPC 读侧适配：字节解码由 Arrow::IPC 完成，这里只负责 DuckDB 类型
-#| 映射、临时表创建与 Appender 灌入，以及进程内解码缓存。
+#| Arrow IPC 读侧入口。
+#|
+#| 0.36 起有两条路：
+#|
+#| * **native**（默认）：交给 DuckDB 的 `nanoarrow` 扩展读 ——
+#|   `CREATE TEMP TABLE ... AS SELECT * FROM read_arrow(?)`。字节在 C++ 里
+#|   走，Raku 侧一个值都不碰；5 万行 × 3 列实测 2.75 s → 8 ms。嵌套列还
+#|   原样落成 `STRUCT` / `MAP` / `T[]`，而不是文本。
+#| * **raku**（兜底）：`Arrow::IPC::Read` 解码 + 逐值 Appender 灌入。没装
+#|   扩展、或者设了 `DUCKULA_ARROW_RAKU=1` 时走这条，保持离线可用。
+#|
+#| 两条路都产出一张临时表，所以 `Frame` 的连接生命周期语义不变。
 unit module Duckula::ArrowRead;
+
+#| 环境开关：`DUCKULA_ARROW_RAKU=1` 强制走纯 Raku 解码（离线兜底 / 回归用）。
+sub raku-engine-forced(--> Bool) is export {
+    (%*ENV<DUCKULA_ARROW_RAKU> // '') eq '1';
+}
 
 our sub describe-ipc(Str:D $path --> Hash) is export {
     Arrow::IPC::Read::describe-ipc($path)
+}
+
+#| 这条连接能不能让 DuckDB 自己读 Arrow。
+#|
+#| `arrow-available` 会顺手 `LOAD` 扩展（不联网），所以先问它一次就等于
+#| 把 native 路打通了；DB::DuckDB 太老、没有这个方法时按「不能用」处理。
+my sub native-available($session --> Bool) {
+    my $conn = $session.conn;
+    return False unless $conn.defined && $conn.can('arrow-available');
+    (try { $conn.arrow-available } // False) ?? True !! False;
 }
 
 #| 一个 Arrow 字段在 DuckDB 里应该是什么类型。
@@ -226,11 +251,46 @@ my sub decode-arrow(Str:D $path --> Hash) {
     %( names => %raw<names>, types => @types.List, cols => %raw<cols> );
 }
 
-#| Arrow format 串 -> DuckDB 类型串；用 AField 的拍平形式处理嵌套。
-our sub read-arrow($session, Str:D $path, Str :$name --> Duckula::Frame) is export {
+#| 把 Arrow 文件读成 Frame（一张临时表）。
+#|
+#| 默认交给 DuckDB 读；`DUCKULA_ARROW_RAKU=1` 或扩展不可用时退回纯 Raku
+#| 解码。两条路给出的 Frame 语义一致：都指向本连接里的一张临时表。
+#|
+#| `:native(False)` 是单次调用级别的同一开关，调试用。
+our sub read-arrow($session, Str:D $path, Str :$name,
+                   Bool :$native = True --> Duckula::Frame) is export {
     die Duckula::X::Frame.new(reason => "read-arrow: no such file '$path'")
         unless $path.IO.f;
 
+    my Str $table = $name // ('__duckula_arrow_' ~ (++$arrow-seq));
+
+    # ---- native：DuckDB 自己读 ----
+    # 一条 CTAS 就完事，Raku 侧不碰任何单元格；类型也由 DuckDB 从 Arrow
+    # schema 直接落成（嵌套列是真正的 STRUCT / MAP / T[]，不是文本）。
+    #
+    # 失败就退回纯 Raku，而不是直接抛：nanoarrow 对「零 record batch 的
+    # 合法空文件」会报 `Expected continuation token (0xFFFFFFFF) but got
+    # 16`（pyarrow 认为文件没问题），这类输入本来就该按空表读出来。
+    if $native && !raku-engine-forced() && native-available($session) {
+        my Str $sql = 'CREATE OR REPLACE TEMP TABLE ' ~ quote-ident($table)
+                    ~ ' AS SELECT * FROM read_arrow(?)';
+        my Bool $ok = False;
+        {
+            CATCH { default { } }
+            $session.conn.execute($sql, $path);
+            $ok = True;
+        }
+
+        if $ok {
+            return Duckula::Frame.new(
+                session      => $session,
+                relation-sql => 'SELECT * FROM ' ~ quote-ident($table),
+            );
+        }
+    }
+
+    # ---- 兜底：纯 Raku 解码 ----
+    # 缓存的是纯解码产物（列名 / 类型 / 列值），不含 Buf、连接或临时表。
     my Str $key = file-fingerprint($path);
     my $decoded = cache-get($key);
     unless $decoded.defined {
@@ -238,15 +298,9 @@ our sub read-arrow($session, Str:D $path, Str :$name --> Duckula::Frame) is expo
         cache-put($key, $decoded);
     }
 
-    # ---- 建表并灌数据 ----
-    # 这一步**不缓存**：TEMP 表属于当前连接，连接一关就没了；换个 session
-    # 就是另一张表。缓存的是上面的纯解码结果，所以跨 session 命中时只需
-    # 重新建表 + Appender，不必再解一遍字节。
     my @names = $decoded<names>.List;
     my @types = $decoded<types>.List;
     my @cols  = $decoded<cols>.List;
-
-    my Str $table = $name // ('__duckula_arrow_' ~ (++$arrow-seq));
 
     my Str $cols-sql = @names.kv.map(-> $i, $n {
         quote-ident($n) ~ ' ' ~ @types[$i]

@@ -125,6 +125,7 @@ $s.sql('INSTALL arrow');                              # 拒：DuckDB parsed it a
 my $raw = $s.read-arrow('out.arrow');                    # file 格式
 my $raw2 = $s.read-arrow('out.arrows');                  # stream 格式，自动识别
 my $raw3 = $s.read-arrow('out.arrow', :name<imported>);  # 指定临时表名
+my $raw4 = $s.read-arrow('out.arrow', :native(False));   # 强制纯 Raku 解码
 
 #     数据落进一张 TEMP 表：连接一关就没了，Frame 不能跨连接用
 say $raw.rows;                                           # 已经解好的行
@@ -350,22 +351,36 @@ DuckDB 或 Duckula；Duckula 只保留 DuckDB 类型映射、临时表创建与 
 灌入这一层薄适配。Rakuish / DB::DuckDB 要用 Arrow IPC，直接依赖 `Arrow::IPC`
 即可。
 
-读侧是同一套词汇表反着用：FlatBuffers 的 `Type` union 先
-翻译成 Arrow format 字符串，再交给 `parse-format` 归一，所以解码分支与编码
-分支一一对称。DuckDB 没有内置的 `read_arrow`（`arrow` 扩展没有 mingw 构建），因此
-这里走「解码成 Raku 值 → `CREATE TEMP TABLE` → Appender 灌入」：没有裸指针、没有
-废弃的 `duckdb_arrow_array_scan`，每个不支持的类型都能报出**列名 + Arrow 类型**。
-标量、`List`、`Struct`、`Map` 及其任意互相嵌套全部支持（`Map` 就按
-`List<Struct>` 解）；`FixedSizeList` / `Union` / `RunEndEncoded` 明确报错。
-两处有意的降级：Arrow 的 `Interval` 落成文本（Appender 的 cast 不支持 VARCHAR→INTERVAL），
-`Duration` 落成 `BIGINT`（保留原始计数）。
+读侧有两条路，默认走快的那条：
+
+| 路径 | 谁在解码 | 5 万行 × 3 列 | 嵌套列 |
+|---|---|---:|---|
+| **native**（默认） | DuckDB 的 `nanoarrow` 扩展 + 一条 CTAS | **8 ms** | 真正的 `STRUCT` / `MAP` / `T[]` |
+| **raku**（兜底） | `Arrow::IPC` 解字节 + Appender 灌行 | 2.75 s | 先渲染成文本再 cast |
+
+native 就是 `CREATE TEMP TABLE ... AS SELECT * FROM read_arrow(?)`：字节在 C++
+里走，Raku 侧一个格都不碰，类型也由 DuckDB 从 Arrow schema 直接落成。扩展没装、
+或者设了 `DUCKULA_ARROW_RAKU=1`（也能用 `read-arrow(:native(False))` 单次指定）
+时退回纯 Raku 解码，离线环境照常工作。
+
+兜底路径的词汇表是编码那套反着用：FlatBuffers 的 `Type` union 先翻译成 Arrow
+format 字符串，再交给 `parse-format` 归一。它仍然支持标量、`List`、`Struct`、
+`Map` 的任意互相嵌套；两处有意的降级是 `Interval` 落成文本（Appender 的 cast
+不支持 VARCHAR→INTERVAL）、`Duration` 落成 `BIGINT`（保留原始计数）。
+`Union` / `RunEndEncoded` 仍明确报错；`FixedSizeList` 在 native 路径下已能读
+（落成 DuckDB 的 `ARRAY`），兜底路径仍会报出不支持的列名。
+
+native 读不了的文件会自动落到兜底 —— 已知一种：**零 record batch 的合法空文件**
+（DuckDB 报 `Expected continuation token (0xFFFFFFFF) but got 16`，pyarrow 认为
+文件没问题），这类文件按空表读出来才是对的。
 
 `ipc-buf` 是 C data interface 裸指针的**跨进程替代品**：指针只在导出它的进程里有
 效，而 IPC 字节可以塞进管道、交给 `Inline::Python` 里的 `pa.ipc.open_stream(...)`。
 
-同一份 Arrow 文件反复 `read-arrow` 时，FlatBuffers 解析与逐 cell 解码只做一次：
+兜底路径下，同一份文件反复 `read-arrow` 时 FlatBuffers 解析与逐 cell 解码只做一次：
 缓存的是纯解码产物（列名 / 类型 / 列值），按「路径 + 字节数 + mtime」判失效，
-进程内跨 session 共享；建表与 Appender 仍按各自连接重做。可观测与手动清理：
+进程内跨 session 共享；建表与 Appender 仍按各自连接重做。native 路径没有 Raku
+解码可缓存，计数不会动。可观测与手动清理：
 
 ```
 say $s.arrow-cache-stats;   # {hits => 3, misses => 1, entries => 1}
@@ -409,6 +424,13 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.36.0**：`read-arrow` 默认把字节交给 DuckDB（`nanoarrow` 扩展 +
+  `CREATE TEMP TABLE ... AS SELECT * FROM read_arrow(?)`）。5 万行 × 3 列从
+  2.75 s 降到 8 ms，嵌套列落成真正的 `STRUCT` / `MAP` / `T[]` 而不是文本，
+  `FixedSizeList` 也从「报错」变成能读（DuckDB 的 `ARRAY`）。纯 Raku 解码
+  保留为兜底（`DUCKULA_ARROW_RAKU=1` / `:native(False)`），离线可用；
+  native 读不了的文件（例如零 record batch 的空文件）自动落回它。
+  缓存统计因此只反映兜底路径。
 - **v0.35.5**：`gist`（REPL 里 `say $df`）按 pandas 那套截断。此前它是
   `self!materialize` + 全量排版 —— 86 万行的表一 `say` 就是十几 GB 解码再刷屏。
   现在 `LIMIT` 下推到 SQL：行数 ≤ 60（pandas 的 `display.max_rows`）全显示，

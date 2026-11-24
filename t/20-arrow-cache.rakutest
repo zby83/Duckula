@@ -12,12 +12,18 @@ use Duckula::ArrowRead;
 #   - 隔离：不同指纹、不同 :name 互不串味。
 #
 # 用 stats 的 hits/misses 直接观测「有没有真重解」，而不是靠计时。
+#
+# 0.36 起 `read-arrow` 默认把字节交给 DuckDB（native），那条路没有 Raku
+# 解码、也就没有缓存可观测。本文件因此显式关掉 native，专测兜底解码器 ——
+# 它仍然要在离线 / 没有 nanoarrow 扩展的机器上工作。
 
 sub dies(&code --> Bool) {
     code();
     return False;
     CATCH { default { return True } }
 }
+
+%*ENV<DUCKULA_ARROW_RAKU> = '1';   # 强制纯 Raku 解码，本文件只测它
 
 my $d = duckula;
 my $dir = $*TMPDIR.add("duckula-cache-{$*PID}");

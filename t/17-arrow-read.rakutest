@@ -25,7 +25,7 @@ $dir.mkdir;
 
 END { $dir.dir>>.unlink; $dir.rmdir }
 
-plan 40;
+plan 42;
 
 # ---------- 自往返：13 种类型 ----------
 # 两行的类型都写全：`union all` 会把「TINYINT ∪ 9」提升成 INTEGER、
@@ -156,6 +156,20 @@ is $empty-back.names.elems, 2, 'an empty file still declares its columns';
 is type-list($empty-back.relation-sql), 'a=BIGINT,b=VARCHAR',
    'an empty file still declares its types';
 
+# ---------- 兜底引擎（:native(False)）读同一份文件 ----------
+# 默认走 DuckDB 之后，纯 Raku 解码器只剩「扩展不可用」这一条触发路径。
+# 这里显式跑一遍 18 类型的往返文件，保证兜底不是死角。
+{
+    my $n = read-arrow($s, $file-path);
+    my $r = read-arrow($s, $file-path, :native(False));
+    is $s.sql("(select * from ({$n.relation-sql})) except all "
+            ~ "(select * from ({$r.relation-sql}))").rows.elems,
+       0, 'fallback engine is missing no row the native one has';
+    is $s.sql("(select * from ({$r.relation-sql})) except all "
+            ~ "(select * from ({$n.relation-sql}))").rows.elems,
+       0, 'and invents no row the native one does not have';
+}
+
 # ---------- 临时表命名 ----------
 my $first  = read-arrow($s, $file-path);
 my $second = read-arrow($s, $file-path);
@@ -270,9 +284,12 @@ with ipc.new_file(out, schema) as w:
     w.write_table(t)
 FSL
         run('python', $fsl-py, $fsl-path, :out, :err);
-        my Str $msg = '';
-        try { read-arrow($s, $fsl-path); CATCH { default { $msg = .message } } }
-        ok $msg.contains("column 'f'"), 'an unsupported FixedSizeList still names the column';
+        # 0.36 起这条路走 DuckDB 的 Arrow 读取器，fixed_size_list 直接支持，
+        # 落成 DuckDB 的 ARRAY 类型；纯 Raku 兜底仍不支持，但默认路径已经
+        # 不需要为此报错。
+        my $fsl-back = read-arrow($s, $fsl-path);
+        is $s.sql("select f[1], f[2] from ({$fsl-back.relation-sql})").rows.raku,
+           '([1, 2],)', 'FixedSizeList reads as a DuckDB ARRAY';
     }
     else {
         skip 'python/pyarrow not available', 9;
