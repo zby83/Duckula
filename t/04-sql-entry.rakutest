@@ -67,10 +67,10 @@ my $views = $d.conn.query(
 ).value.Int;
 ok $views > 0, "会话攒了 $views 个临时视图";
 
-$d.drop-views;
+$d.drop-views(:force);
 is $d.conn.query(
     q{select count(*) as n from duckdb_views() where view_name like '__duckula_view_%'}
-).value.Int, 0, 'drop-views 清空临时视图';
+).value.Int, 0, 'drop-views(:force) 清空全部临时视图';
 
 lives-ok { $f.gist }, 'gist 不崩';
 

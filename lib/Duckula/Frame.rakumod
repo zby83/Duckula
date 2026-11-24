@@ -78,12 +78,27 @@ class Duckula::Frame {
     #| 后续 rows / !materialize 都从这里拿，不能再对 Result 调 column-views。
     has @!views;
 
+    #| 本 Frame 的 relation-sql 里引用的临时视图名（`__duckula_view_N`）。
+    #| LazyFrame.sql 会把 self 替换成临时视图名 —— 这个视图必须在
+    #| Frame 活着时存在。Session.drop-views 靠这份清单跳过被活 Frame
+    #| 引用的视图，避免 Frame 悬空。
+    has @!view-refs = ();
+    method view-refs(--> List) { @!view-refs }
+
     #| 内部构造：允许把已执行好的 Result 一并交进来，避免二次执行。
     submethod BUILD(:$!session, Str :$relation-sql!, :$result, :$index-cols, :$dtype-meta) {
         $!relation-sql = $relation-sql.trim.subst(/ ';' $ /, '').trim;
         $!result = $result;
         $!index-cols = $index-cols.defined ?? $index-cols.List !! ();
         $!dtype-meta = $dtype-meta.defined ?? $dtype-meta.Hash !! {};
+        # 自动从 relation-sql 提取对临时视图的引用（LazyFrame.sql 会把
+        # self 替换成 __duckula_view_N）。这些视图在 Frame 活着时不能 DROP。
+        @!view-refs = $!relation-sql.match(/"__duckula_view_" \d+/, :global).map({ .Str }).unique.List;
+        $!session.register-frame(self);
+    }
+
+    submethod DESTROY {
+        $!session.unregister-frame(self) if $!session.defined;
     }
 
     method !materialize(--> Nil) {

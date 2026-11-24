@@ -29,6 +29,10 @@ class Duckula::Session {
     has Int $!view-seq = 0;
     has @!views;
 
+    #| 活 Frame 列表 —— 用来判断临时视图能不能 DROP。
+    #| Frame BUILD 时注册，DESTROY 时取消。
+    has @!frames;
+
     #| :$conn    复用已有连接（DB::DuckDB 实例）；不传则自己开一个
     #| :$sandbox 立刻切断外部文件/网络访问（见 §9.5.5）
     #| :$strict  False 表示默认放行写操作（等于每条 SQL 都 :unsafe）
@@ -317,6 +321,9 @@ class Duckula::Session {
     #| 跨连接使用。
     method read-arrow(Str:D $path, Str :$name,
                       Bool :$native = True --> Duckula::Frame) {
+        die Duckula::X::Frame.new(
+            reason => 'read-arrow needs file-system access, but this session is sandboxed'
+        ) if $!sandboxed;
         Duckula::ArrowRead::read-arrow(self, $path, :$name, :$native);
     }
 
@@ -342,6 +349,9 @@ class Duckula::Session {
     #|   $s.describe-arrow('out.arrow');
     #|   # {format => file, batches => 2, rows => 4096, fields => [...]}
     method describe-arrow(Str:D $path --> Hash) {
+        die Duckula::X::Frame.new(
+            reason => 'describe-arrow needs file-system access, but this session is sandboxed'
+        ) if $!sandboxed;
         Duckula::ArrowRead::describe-ipc($path);
     }
 
@@ -382,7 +392,15 @@ class Duckula::Session {
         --> Int
     ) {
         my Str $sql = do {
-            if $source ~~ Str:D { $source }
+            if $source ~~ Str:D {
+                my Str $clean = self!clean($source);
+                # Str source 要过 Guard 单语句校验 —— callers 把外部字符串
+                # （比如用户上传的 SQL 文件）传进来时不能绕过安全网关。
+                # check-sql 的 strict 给 False：create-table 语义就是写，
+                # 但单语句 + 参数绑定校验仍然有效。
+                check-sql($clean, :params(0), :strict(False), :conn($!conn));
+                $clean;
+            }
             elsif $source.can('collect') { $source.collect.relation-sql }
             elsif $source.can('relation-sql') { $source.relation-sql }
             else {
@@ -413,7 +431,11 @@ class Duckula::Session {
         --> Int
     ) {
         my Str $sql = do {
-            if $source ~~ Str:D { $source }
+            if $source ~~ Str:D {
+                my Str $clean = self!clean($source);
+                check-sql($clean, :params(0), :strict(False), :conn($!conn));
+                $clean;
+            }
             elsif $source.can('collect') { $source.collect.relation-sql }
             elsif $source.can('relation-sql') { $source.relation-sql }
             else {
@@ -483,11 +505,26 @@ class Duckula::Session {
 
     #| 丢掉本会话建过的全部临时视图。临时视图本是连接级的，连接一关就消失；
     #| 这个方法给长期存活的会话用，避免一连串 `Frame.sql` 攒出上百个视图。
-    method drop-views(--> Nil) {
+    #|
+    #| 默认安全：被活 Frame 的 relation-sql 引用的视图会被跳过 —— 强行 DROP
+    #| 会让 Frame 悬空（后续 rows()/column() 都报 Table does not exist）。
+    #| 传 `:force` 无条件清空（**危险**，会让活 Frame 悬空）。
+    method drop-views(Bool :$force = False --> Nil) {
+        my Set $protected = $force ?? Set.new() !! @!frames.map({ | .view-refs }).Set;
         for @!views -> $v {
+            next if $v ∈ $protected;
             $!conn.execute("DROP VIEW IF EXISTS $v");
         }
-        @!views = ();
+        @!views = @!views.grep({ $_ ∈ $protected });
+    }
+
+    #| Frame 注册/注销 —— drop-views 靠 @!frames 判断哪些临时视图还在用。
+    #| Frame BUILD 时注册，DESTROY 时注销。这两个方法跨类调用，所以公开。
+    method register-frame($f --> Nil) {
+        @!frames.push($f) unless @!frames.grep({ $_ === $f });
+    }
+    method unregister-frame($f --> Nil) {
+        @!frames = @!frames.grep({ $_ !=== $f });
     }
 
     #| 关闭会话。只关自己开的连接；外部传入的连接仍归调用方所有。
