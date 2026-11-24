@@ -69,9 +69,9 @@ is-deeply $derived.column('s').to-list, ('b', 'c'), 'filter 之后取列正确';
 # ---- 9. 已知差异：DECIMAL 列走 ColumnView 时是十进制字符串 ----
 # DB::DuckDB 的 ColumnView 把 DECIMAL 解码成字符串，而 rows 路径会用 Rat
 # 还原（Frame 的 !decode-column）。两条路径在这里不一致 —— 是既有行为，
-# 不是投影下推带来的。锁住现状，等 Series 统一类型还原时改这一条。
+# DECIMAL 类型的 Series.to-list 也还原成 Rat 了（v0.37.0 统一了类型还原）。
 my $dec = $d.sql('select CAST(1.5 AS DECIMAL(2,1)) as d');
-is-deeply $dec.column('d').to-list, ('1.5',),
-    'DECIMAL 走 ColumnView 仍是字符串（已知差异）';
+is-deeply $dec.column('d').to-list, (Rat('1.5'),),
+    'DECIMAL Series.to-list 统一还原成 Rat';
 
 done-testing;

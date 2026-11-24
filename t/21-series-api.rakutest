@@ -50,8 +50,8 @@ is $vc.rows.elems, 3, 'value-counts 行数（NULL 默认不算）';
 
 # ============ 数值函数与窗口 ============
 my $neg = $d.sql(q{select * from (values (1,-1.26),(2,2.55),(3,NULL)) as t(id,v)}){'v'};
-is-deeply $neg.round(1).to-list.Array, ['-1.3', '2.6', Any], 'round(1)（DuckDB 结果解码成十进制文本）';
-is-deeply $neg.abs.to-list.Array, ['1.26', '2.55', Any], 'abs 保留 NULL（结果解码成十进制文本）';
+is-deeply $neg.round(1).to-list.Array, [Rat('-1.3'), Rat('2.6'), Any], 'round(1)（Series.to-list 已统一成 Rat）';
+is-deeply $neg.abs.to-list.Array, [Rat('1.26'), Rat('2.55'), Any], 'abs 保留 NULL（Series.to-list 已统一成 Rat）';
 is-deeply $s.clip(15, 25).to-list.Array, [15, 20, 25, Any, 15], 'clip 保留 NULL';
 
 my $w = $d.sql(q{select * from (values (1,10),(2,10),(3,20),(4,30)) as t(id,v)}){'v'};

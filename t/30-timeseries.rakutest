@@ -26,9 +26,9 @@ my $s = $f{'v'};
 # ---------------------------------------------------------------- rolling
 is-deeply $s.rolling(2).mean.to-list, (10e0, 15e0, 25e0, 35e0),
     'rolling(2).mean';
-# sum(INTEGER) 在 DuckDB 里是 HUGEINT，驱动解码成十进制字符串（Frame 会
-# 还原成 Int，ColumnView 直读的 Series 保留字符串），所以这里按字符串断言。
-is-deeply $s.rolling(2).sum.to-list, ('10', '30', '50', '70'),
+# sum(INTEGER) 在 DuckDB 里是 HUGEINT（窗口函数提升），
+# Series.to-list 统一解码成 Int（v0.37.0）。
+is-deeply $s.rolling(2).sum.to-list, (10, 30, 50, 70),
     'rolling(2).sum';
 is-deeply $s.rolling(3).min.to-list, (10, 10, 10, 20),
     'rolling(3).min';
@@ -49,11 +49,11 @@ ok dies({ $f.with-column(col('v').rolling(2).alias('x')) }),
 # 旧的便捷方法仍然可用
 is-deeply $s.rolling-mean(2).to-list, (10e0, 15e0, 25e0, 35e0),
     'legacy rolling-mean still works';
-is-deeply $s.rolling-sum(2).to-list, ('10', '30', '50', '70'),
+is-deeply $s.rolling-sum(2).to-list, (10, 30, 50, 70),
     'legacy rolling-sum still works';
 
 # ---------------------------------------------------------------- expanding
-is-deeply $s.expanding.sum.to-list, ('10', '30', '60', '100'),
+is-deeply $s.expanding.sum.to-list, (10, 30, 60, 100),
     'expanding.sum';
 is-deeply $s.expanding.mean.to-list, (10e0, 15e0, 20e0, 25e0),
     'expanding.mean';

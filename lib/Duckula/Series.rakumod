@@ -1,5 +1,6 @@
 use v6.d;
 use Duckula::SQL;
+use Duckula::Decode;
 use Duckula::Clean;
 use Duckula::Index;
 use Duckula::IndexLabels;
@@ -170,9 +171,17 @@ class Duckula::Series does Iterable {
     #| 非 NULL 的个数。
     method count(--> Int) { $!view.count }
 
-    #| 整列取成 List。`:typed` 会把日期类还原成 Date / DateTime。
-    #| 注意这是分配路径，批量计算请用聚合方法。
-    method to-list(Bool :$typed = False --> List) { $!view.to-list(:$typed) }
+    #| 整列取成 List。内部走 Duckula::Decode.column-decode：
+    #|   - HUGEINT / DECIMAL / NUMERIC 列的 ColumnView.to-list() 对负值
+    #|     仍返回字符串（DB::DuckDB 1.3.1 补码扩展只修了内部表示），
+    #|     column-decode 把合法数字字符串还原成 Raku 原生类型（Int / Rat）。
+    #|   - 嵌套类型（LIST / STRUCT / MAP / ...）自动调 ColumnView.to-list(:typed)
+    #|     拿真值（List / Hash）。
+    #|   - 其他类型（VARCHAR / TIMESTAMP / BOOLEAN / DOUBLE / BIGINT / ...）
+    #|     直接透传 ColumnView 的返回值。
+    #|
+    #| 所以 Series.to-list() 现在和 Frame.rows 走同一份解码逻辑，类型一致。
+    method to-list(Bool :$typed = False --> List) { column-decode($!view) }
 
     #| SUM，跳过 NULL。整数列返回 Int，浮点列返回 Num。
     method sum(--> Mu) { $!view.sum }

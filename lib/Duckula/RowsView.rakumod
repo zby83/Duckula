@@ -1,5 +1,6 @@
 use v6.d;
 use DB::DuckDB;
+use Duckula::Decode;
 
 #| RowsView 的 pull iterator —— 逐行调 row-at()，一次只解一行。
 class Duckula::RowsView::Iterator does Iterator {
@@ -51,26 +52,8 @@ class Duckula::RowsView does Positional does Iterable {
     has Bool $!typed-cached = False;
 
     submethod BUILD(:$!result, :@!views, Int :$!n) {
-        # 预先扫描每列的 type，决定解码目标
-        @!col-decode = @!views.map(-> $v {
-            my Str $t = ($v.type // '').Str.uc;
-
-            if $t.starts-with('LIST') || $t.starts-with('ARRAY')
-               || $t.starts-with('STRUCT') || $t.starts-with('MAP')
-               || $t.starts-with('UNION') || $t.starts-with('ENUM') {
-                3   # 嵌套：DB::DuckDB 1.4.0 ColumnView.to-list(:typed) 给真值
-            } elsif $t.starts-with('DECIMAL') || $t.starts-with('NUMERIC') {
-                2   # Rat
-            } elsif $t.starts-with('UHUGEINT') || $t.starts-with('UBIGINT')
-                   || $t.starts-with('UINTEGER') || $t.starts-with('USMALLINT')
-                   || $t.starts-with('UTINYINT')
-                   || $t eq 'HUGEINT' || $t eq 'BIGINT' || $t eq 'INTEGER'
-                   || $t eq 'INT4' || $t eq 'SMALLINT' || $t eq 'TINYINT' {
-                1   # Int（整数族）
-            } else {
-                0   # 原样（VARCHAR / TIMESTAMP / BOOLEAN / DOUBLE / ...）
-            }
-        });
+        # 预先扫描每列的 type，决定解码目标（委托 Duckula::Decode）
+        @!col-decode = @!views.map(-> $v { type-decode-kind(($v.type // '').Str) });
     }
 
     #| 行数 —— 直接从 ColumnView 的元数据拿，不碰数据。
@@ -164,19 +147,6 @@ class Duckula::RowsView does Positional does Iterable {
         @r.Array;
     }
 
-    #| 单元素解码：0=原样，1=Int，2=Rat
-    method !decode-val($raw, $kind) {
-        return $raw unless $raw.defined;
-        return $raw unless $kind.defined && $kind ~~ Int;
-        return $raw if $kind == 0;
-        return $raw if $raw !~~ Str;  # 已经是 Raku 原生类型（BIGINT at() 返回 Int）
-
-        if $kind == 2 {
-            # Rat：DECIMAL 字符串
-            $raw ~~ /^ '-'? \d+ ['.' \d+]? $/ ?? $raw.Rat !! $raw
-        } else {
-            # Int：HUGEINT 等整数类字符串
-            $raw ~~ /^ '-'? \d+ $/ ?? $raw.Int !! $raw
-        }
-    }
+    #| 单元素解码：委托 Duckula::Decode.val-decode
+    method !decode-val($raw, $kind) { val-decode($raw, $kind) }
 }

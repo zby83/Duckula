@@ -58,8 +58,9 @@ is-deeply vals($s.str.replace-regex('[A-Za-z]+', 'X', :!global)),
 is-deeply vals($s.str.extract('([A-Za-z]+)')), ['Ab', 'xy', Any],
     'str.extract 取正则捕获组';
 
-is-deeply vals($s.str.split(',')), ['[  Ab, Cd  ]', '[xy]', Any],
-    'str.split 返回 LIST 列';
+is-deeply vals($s.str.split(',')),
+    [('  Ab', 'Cd  '), ('xy',), Any],
+    'str.split 返回 LIST 真值（to-list(:typed)）';
 is-deeply vals($s.str.split-part(',', 1)), ['  Ab', 'xy', Any],
     'str.split-part 是 1 基';
 is-deeply vals($s.str.slice(2, 5)), ['Ab,', '', Any],
