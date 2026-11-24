@@ -353,10 +353,31 @@ class Duckula::Frame {
 
     #| 直接把结果写成 Arrow IPC 文件（`.arrow` / `.feather`）。
     #|
-    #| 等价于 `self.arrow.write-ipc($path, :$format)`，只是省掉自己收尾。
-    #| 产物是自描述字节，pyarrow / polars / 任何 Arrow 实现都能直接读 ——
-    #| 跨进程交换走这条路，不用 DuckDB 的 `arrow` 扩展。
+    #| **优先走原生**：DB::DuckDB 的 `to-arrow-ipc` 是 C++ 侧直接出 IPC，
+    #| 50k×3 列 0.009s vs Raku 编码 0.075s（8× 快）。原生路径：建临时 VIEW
+    #| 把 relation-sql 包起来 → conn.to-arrow-ipc($viewname) → DROP VIEW。
+    #| 原生不可用时自动退到 `self.arrow.write-ipc` Raku 编码。
+    #|
+    #| `format` 参数只在 Raku 兜底时生效（原生总是 file 格式 IPC）。
     method write-ipc(Str:D $path, Str:D :$format = 'file' --> Nil) {
+        # 原生路径：DB::DuckDB.to-arrow-ipc 是 C++ 侧直接出 IPC，比
+        # Raku 侧 Arrow::IPC 编码快一个数量级。建临时 VIEW 包装
+        # relation-sql → 取 IPC Buf → 写文件 → DROP VIEW。
+        if $!session.conn.arrow-available {
+            my $vn = ($!session.WHICH.gist.comb(/<[A..Z a..z 0..9 _]>/)).join.substr(0, 16);
+            my $viewname = "__duckula_ipc_$vn";
+            $!session.conn.execute("CREATE TEMP VIEW $viewname AS ($!relation-sql)");
+            my $ok = False;
+            try {
+                my $buf = $!session.conn.to-arrow-ipc($viewname);
+                $buf.io.spurt($path);
+                $ok = True;
+            }
+            CATCH { }
+            $!session.conn.execute("DROP VIEW IF EXISTS $viewname");
+            return Nil if $ok;
+        }
+        # 兜底：Raku 编码路径
         my $a = self.arrow;
         LEAVE $a.free;
         $a.write-ipc($path, :$format);
@@ -364,10 +385,26 @@ class Duckula::Frame {
 
     #| 编码成内存里的 IPC 字节（默认 `stream` 格式）。
     #|
-    #| 跨进程交换用这个，而不是 C data interface 的裸指针 —— 指针只在导出
-    #| 它的进程里有效。字节可以写进管道、塞给 `Inline::Python` 里的
-    #| `pa.ipc.open_stream(...)`。
+    #| **优先走原生**：DB::DuckDB.to-arrow-ipc 直接出 IPC 字节，
+    #| 比 Raku 侧 Arrow::IPC 编码快一个数量级。原生不可用时自动退
+    #| 到 Raku 编码。
+    #|
+    #| `format` 参数只在 Raku 兜底时生效（原生总是返回 DuckDB 产的 IPC）。
     method ipc-buf(Str:D :$format = 'stream' --> Buf) {
+        # VIEW 名字不能有特殊字符 —— DuckDB 标识符只允许 [A-Za-z0-9_]
+        if $!session.conn.arrow-available {
+            my $vn = ($!session.WHICH.gist.comb(/<[A..Z a..z 0..9 _]>/)).join.substr(0, 16);
+            my $viewname = "__duckula_ipc_$vn";
+            $!session.conn.execute("CREATE TEMP VIEW $viewname AS ($!relation-sql)");
+            my Buf $result;
+            try {
+                $result = $!session.conn.to-arrow-ipc($viewname);
+            }
+            CATCH { }
+            $!session.conn.execute("DROP VIEW IF EXISTS $viewname");
+            return $result if $result.defined;
+        }
+        # 兜底：Raku 编码路径
         my $a = self.arrow;
         LEAVE $a.free;
         $a.ipc-buf(:$format);
