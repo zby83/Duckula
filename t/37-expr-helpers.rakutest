@@ -1,0 +1,96 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::X::Frame;
+
+# v0.33.0：表达式 helpers
+#   sql-expr / case-when / least / greatest / coalesce / isin-subquery / lag-default
+#   全部仍只拼 SQL；列名白名单与窗口锚定信息随 Expr 一起走。
+
+plan 21;
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+sub col-vals($f, $col) { $f.column($col).to-list.Array }
+
+my $d = duckula;
+my $df = $d.sql(q[
+  select * from (values ('a',1),('a',2),('a',3),('b',5)) t(g,v)
+]);
+
+# ---------------------------------------------------------------- case-when
+is-deeply col-vals(
+    $df.with-column(case-when(col('v') > 2, 1, :else(0)).alias('big')), 'big'
+), [0,0,1,1], 'case-when flat condition/value pairs';
+
+is-deeply col-vals(
+    $df.with-column(case-when(
+        [(col('v') > 4, 2), (col('v') > 2, 1)], :else(0)
+    ).alias('tier')), 'tier'
+), [0,0,1,2], 'case-when with an array of arms keeps branch order';
+
+is-deeply col-vals(
+    $df.with-column(case-when('"v" > 2', 1, :else(0)).alias('big')), 'big'
+), [0,0,1,1], 'case-when accepts a trusted SQL fragment as condition';
+
+like case-when(col('v') > 2, 1).render,
+     /^ 'CASE WHEN' /, 'case-when without :else leaves ELSE out';
+
+ok dies({ case-when() }), 'case-when needs at least one arm';
+ok dies({ case-when(col('v') > 1) }), 'odd flat arguments rejected';
+ok dies({ case-when([(1,2,3)]) }), 'arm with three elements rejected';
+
+# ---------------------------------------------------------------- least / greatest / coalesce
+is-deeply col-vals($df.with-column(least(col('v'), 2).alias('lo')), 'lo'),
+          [1,2,2,2], 'least renders DuckDB least()';
+is-deeply col-vals($df.with-column(greatest(col('v'), 2).alias('hi')), 'hi'),
+          [2,2,3,5], 'greatest renders DuckDB greatest()';
+
+my $nulls = $d.sql(q[
+  select * from (values ('a',CAST(NULL AS INTEGER)),('a',2)) t(g,v)
+]);
+is-deeply col-vals($nulls.with-column(coalesce(col('v'), 0).alias('filled')), 'filled'),
+          [0,2], 'coalesce replaces NULL inline';
+
+ok dies({ least(col('v')) }), 'least needs at least two arguments';
+ok dies({ coalesce() }), 'coalesce needs at least one argument';
+
+# ---------------------------------------------------------------- isin-subquery
+is-deeply $df.filter(isin-subquery(col('v'), q{SELECT col0 FROM (VALUES (2),(3))}))
+            .column('v').to-list.Array,
+          [2,3], 'isin-subquery filters by a SELECT list';
+ok dies({ isin-subquery(col('v'), 'SELECT 1; DROP TABLE x') }),
+    'isin-subquery rejects multi-statement fragments';
+ok dies({ $df.filter(isin-subquery(col('nope'), 'SELECT 1')).rows }),
+    'isin-subquery keeps the left-hand column whitelist';
+
+# ---------------------------------------------------------------- lag-default
+my $lagged = $df.with-column(
+    lag-default(col('v'), 1, 'g', :order-by<v>, :default(-1)).alias('prev')
+);
+is-deeply col-vals($lagged, 'prev'), [-1,1,2,-1],
+    'lag-default = lag with a default value, grouped by g';
+like $lagged.relation-sql,
+     /'coalesce(lag("v", 1) OVER (PARTITION BY "g" ORDER BY "v"), -1)'/,
+    'lag-default keeps both OVER and the default literal';
+
+# ---------------------------------------------------------------- sql-expr + window anchor
+my $rn = $df.with-column(sql-expr(
+    'row_number() OVER (PARTITION BY "g" ORDER BY "v")',
+    'g', 'v', :window('OVER (PARTITION BY "g" ORDER BY "v")')
+).alias('rn'));
+is-deeply col-vals($rn, 'rn'), [1,2,3,1],
+    'sql-expr with :window goes through the window anchor';
+is-deeply col-vals($df.with-column(
+    sql-expr('"v" * 10', 'v').alias('x')), 'x'),
+    [10,20,30,50], 'plain sql-expr stays a normal projection';
+
+ok dies({ sql-expr('   ') }), 'sql-expr rejects an empty fragment';
+ok dies({ $df.with-column(sql-expr('"nope" * 2', 'nope').alias('x')).rows }),
+    'sql-expr columns are checked against the frame';
+
+done-testing;

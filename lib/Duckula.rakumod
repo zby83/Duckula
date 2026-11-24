@@ -49,9 +49,11 @@ use Duckula::Session;
 #|   $df.merge-asof / .combine-first / .pipe   近似连接与函数式长尾（v0.31.0）
 #|   Arrow IPC 写/读在 rakupp 下的指针归一化（v0.31.1）
 #|   Arrow IPC 编解码拆到独立 Arrow::IPC 包，Duckula 只留类型映射与灌表（v0.32.0）
+#|   Expr helpers：sql-expr / case-when / least / greatest / coalesce /
+#|                isin-subquery / lag-default（v0.33.0）
 unit module Duckula;
 
-our $VERSION = '0.32.0';
+our $VERSION = '0.33.1';
 
 my Duckula::Session $default;
 

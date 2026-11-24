@@ -322,6 +322,17 @@ say $df.set-index('id').reindex(1, 9, :fill(-1)).rows; # 缺失行补值
 # 32. Arrow IPC 在 rakupp 上也可用（v0.31.1）
 $df.arrow.write-ipc('out.arrow');        # C Data Interface → IPC 字节
 say $d.read-arrow('out.arrow').rows;     # 自往返； rakupp 下同样成立
+
+# 33. Expr helpers（v0.33.0）：片段仍带列名白名单 / 窗口锚定
+use Duckula::Expr;
+$df.with-column(case-when(col('v') > 2, 1, :else(0)).alias('big'));
+$df.with-column(least(col('v'), 2).alias('lo'));          # DuckDB least()
+$df.with-column(greatest(col('v'), 2).alias('hi'));
+$df.with-column(coalesce(col('v'), 0).alias('filled'));
+$df.filter(isin-subquery(col('v'), 'SELECT col0 FROM (VALUES (2),(3))'));
+$df.with-column(lag-default(col('v'), 1, 'g', :order-by<v>, :default(-1)).alias('prev'));
+$df.with-column(sql-expr('row_number() OVER (PARTITION BY "g" ORDER BY "v")',
+                         'g', 'v', :window('OVER (PARTITION BY "g" ORDER BY "v")')).alias('rn'));
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -398,6 +409,12 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.33.1**：`to-excel` 性能。ZIP stored 模式的 CRC32 从纯 Raku 逐字节循环
+  换成 zlib 原生调用（有 fallback），9MB sheet 的写出从 ~21 秒降到 ~2 秒；
+  列字母改为预计算。85k→836k 行的 Excel→SQL→Excel 全流程实测 31 秒。
+- **v0.33.0**：Expr helpers。新增 `sql-expr`（带列名白名单 / 窗口标记的原生片段）、
+  `case-when`、`least`、`greatest`、`coalesce`、`isin-subquery`、`lag-default`
+  （ibis `lag(n, default)` 的直接对应）。新增 `t/37-expr-helpers.rakutest` 21 项。
 - **v0.32.0**：Arrow IPC 拆成独立 `Arrow::IPC` 包；Duckula 变为类型映射 + 灌表薄适配，行为不变。
 - **v0.31.1**：Arrow IPC  rakupp 兼容。写出侧 `ArrayView.buffer/children` 与
   读侧 `Bytes` 的指针统一归一化（`CArray[Pointer]` 在 rakupp 下返回

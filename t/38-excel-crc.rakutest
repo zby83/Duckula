@@ -1,0 +1,35 @@
+use v6.d;
+use Test;
+use lib $?FILE.IO.parent(2).add('lib').Str;
+use Duckula;
+
+plan 5;
+
+# v0.33.1: to-excel 的 CRC32 从纯 Raku 换成 zlib 原生调用。
+# 验证：较大数据量写出后能被读回（CRC 错则 ZIP 损坏）、XML 特殊字符正确。
+
+my $dir = $?FILE.IO.parent.add('fixtures').add('crc');
+$dir.mkdir;
+my $d = duckula;
+
+# 2000 行的 VALUES：字符串统一单引号，& 和 < > 直接进 SQL 字面量。
+my @vals;
+for ^2000 -> $i {
+    my Str $name = "name-$i";
+    my Str $special = $i %% 2 ?? 'A&B' !! 'x<y>';
+    @vals.push("($i, '$name', '$special')");
+}
+my $df = $d.sql("SELECT * FROM (VALUES {@vals.join(', ')}) AS t(n, name, special)");
+
+my Str $path = $dir.add('big.xlsx').Str;
+is $df.to-excel($path), 2000, 'to-excel writes 2000 rows';
+
+my $back = $d.read-excel($path, :all-varchar);
+is $back.elems, 2000, 'XLSX with 2000 rows reads back';
+is $back.names.elems, 3, 'column count preserved';
+
+my @head = $back.rows[0].List;
+is @head[1], 'name-0', 'string cell correct';
+is @head[2], 'A&B', 'XML-special char survived escape';
+
+done-testing;

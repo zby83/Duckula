@@ -1,5 +1,26 @@
 use v6.d;
+use NativeCall;
 use Duckula::X::Frame;
+
+# zlib 的 crc32：CArray[int8] 指针 + 长度，返回 uLong。
+# `is native` 需要编译期常量，用 BEGIN 在编译期挑一个可用的库名：
+# Windows 优先找 zef 装的 Compress::Zlib::Raw 自带的 zlib1.dll，其次交给
+# 动态链接器；Linux/macOS 用系统库名。找不到时给空串，运行时探测会退回纯 Raku。
+my constant $ZLIB = BEGIN {
+    if $*VM.config<dll> ~~ /dll/ {
+        my @roots = ($*HOME.add('.zef/store'), $*HOME.add('.rakubrew'));
+        my $found;
+        for @roots -> $root {
+            next unless $root.IO.e;
+            my @dlls = $root.IO.dir(:recurse).grep({ .basename eq 'zlib1.dll' && $_.Str.contains('Compress-Zlib-Raw') });
+            if @dlls { $found = @dlls[0].Str; last }
+        }
+        $found // 'zlib1';   # 让系统 PATH 再碰碰运气
+    }
+    elsif $*VM.config<dll> ~~ /dylib$/ { 'libz.dylib' }
+    else { 'libz.so.1' }
+};
+sub zlib-crc32(int32, CArray[int8], int32 --> int32) is native($ZLIB) is symbol<crc32> { * }
 
 #| 纯 Raku 的 XLSX 写出兜底（v0.27.0）。
 #|
@@ -20,13 +41,28 @@ my @CRC-TABLE = (^256).map(-> $i {
     $c +& 0xFFFFFFFF;
 }).Array;
 
-sub crc32($buf --> Int) {
+sub crc32-pure($buf --> Int) {
     my Int $c = 0xFFFFFFFF;
     for $buf.list -> $b {
         $c = @CRC-TABLE[($c +^ $b) +& 0xFF] +^ ($c +> 8);
         $c +&= 0xFFFFFFFF;
     }
     ($c +^ 0xFFFFFFFF) +& 0xFFFFFFFF;
+}
+
+# 纯 Raku 逐字节 CRC32 在 9MB 的 sheet XML 上要 35 秒——ZIP stored 模式下
+# 这是导出的绝对瓶颈。zlib 的原生 crc32 只要 0.04 秒。用 nativecast 把
+# Buf 直接当 CArray[int8] 指针传进去（零拷贝）；加载失败则退回纯 Raku。
+my Bool $NATIVE-CRC = so try {
+    my $probe = Buf.new(1, 2, 3);
+    zlib-crc32(0, nativecast(CArray[int8], $probe), $probe.elems);
+    True;
+};
+
+sub crc32($buf --> Int) {
+    return crc32-pure($buf) unless $NATIVE-CRC;
+    my Int $r = zlib-crc32(0, nativecast(CArray[int8], $buf), $buf.elems);
+    $r +& 0xFFFFFFFF;
 }
 
 sub u16(Int:D $n --> Buf) {

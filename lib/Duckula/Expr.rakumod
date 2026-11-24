@@ -1,5 +1,6 @@
 use v6.d;
 use Duckula::SQL;
+use Duckula::Guard;
 use Duckula::Clean;
 use Duckula::TimeSeries;
 use Duckula::X::Frame;
@@ -627,3 +628,118 @@ multi sub infix:<|>(Duckula::Expr:D $a, Duckula::Expr:D $b --> Duckula::Expr) is
 
 # `prefix:<!>` 不能重载（Raku 报 "Too many symbols provided for categorical of
 # type prefix; needs only 1"），所以取反走方法：`col('flag').not`。
+
+# ============================================================
+# 表达式 helpers（v0.33.0）
+# ============================================================
+# 目标：让 SQL 片段进入 Expr 时仍带上列白名单与窗口锚定信息，
+# 不再让调用方手写 `Duckula::Expr.new(...)` 然后忘记 `columns` / `window`。
+# 仍然保持"翻译层"定位：这些 helper 只拼 SQL 文本，不执行任何计算。
+
+#| 把一段受信任的 SQL 片段包成 Expr。列名要显式给出，供 Frame 做白名单校验；
+#| 片段里若含窗口函数，除了把 `OVER (...)` 写进 $sql，还要传 :window，
+#| 这样 with-column 才会走窗口锚定（否则 DuckDB 报 window functions not supported here）。
+sub sql-expr(
+    Str:D $sql,
+    *@cols,
+    Str :$window,
+    Str :$label,
+    --> Duckula::Expr
+) is export {
+    die Duckula::X::Frame.new(reason => 'sql-expr needs a non-empty SQL fragment')
+        unless so $sql.trim.chars;
+    Duckula::Expr.new(
+        sql     => $sql,
+        columns => Set.new(@cols.map(*.Str)),
+        |(($window.defined ?? (window => $window) !! ())),
+        |(($label.defined  ?? (label  => $label)  !! ())),
+    );
+}
+
+my sub func-list(Str:D $fn, *@vals, Int:D :$min! --> Duckula::Expr) {
+    die Duckula::X::Frame.new(reason => "$fn() needs at least $min argument(s)")
+        if @vals.elems < $min;
+    my @e = @vals.map({ coerce($_) });
+    my Set $cols = Set.new;
+    for @e -> $e { $cols = $cols ∪ $e.columns }
+    Duckula::Expr.new(sql => $fn ~ '(' ~ @e.map(*.render).join(', ') ~ ')', columns => $cols);
+}
+
+#| SQL CASE 表达式。两种写法都支持：
+#|   case-when($cond1, $val1, $cond2, $val2, :else($v))
+#|   case-when([($cond1, $val1), ($cond2, $val2)], :else($v))
+#| cond 可以是 Expr 或受信任的 SQL 片段字符串。
+sub case-when(*@raw, :$else --> Duckula::Expr) is export {
+    my Bool $wrapped = @raw.elems > 0
+        && so [&&] @raw.map({ $_ ~~ Positional && $_.elems == 2 });
+    die Duckula::X::Frame.new(
+        reason => 'case-when needs condition/value pairs (got an odd number of arguments)'
+    ) if !$wrapped && @raw.elems % 2;
+
+    my @arms = $wrapped ?? @raw.List !! @raw.rotor(2);
+
+    die Duckula::X::Frame.new(reason => 'case-when needs at least one WHEN arm')
+        unless @arms.elems;
+
+    my @parts;
+    my Set $cols = Set.new;
+    for @arms -> $arm {
+        die Duckula::X::Frame.new(
+            reason => 'each case-when arm must be a two-element list: (condition, value)'
+        ) unless $arm ~~ Positional && $arm.elems == 2;
+
+        my ($c, $v) = $arm.List;
+        my Duckula::Expr $cond = $c ~~ Duckula::Expr ?? $c !! sql-expr($c.Str);
+        my Duckula::Expr $val  = coerce($v);
+        @parts.push: 'WHEN ' ~ $cond.render ~ ' THEN ' ~ $val.render;
+        $cols = $cols ∪ $cond.columns ∪ $val.columns;
+    }
+    if $else.defined {
+        my $e = coerce($else);
+        @parts.push: 'ELSE ' ~ $e.render;
+        $cols = $cols ∪ $e.columns;
+    }
+    Duckula::Expr.new(sql => 'CASE ' ~ @parts.join(' ') ~ ' END', columns => $cols);
+}
+
+#| `ibis.least` / `ibis.greatest` 的直接对应；参数可以是 Expr 或字面量。
+sub least(*@vals --> Duckula::Expr) is export   { func-list('least', |@vals, :min(2)) }
+sub greatest(*@vals --> Duckula::Expr) is export { func-list('greatest', |@vals, :min(2)) }
+
+#| `coalesce(a, b, ...)`；比起 Frame.fill-nulls 更适合嵌在别的表达式里。
+sub coalesce(*@vals --> Duckula::Expr) is export { func-list('coalesce', |@vals, :min(1)) }
+
+#| `expr IN (SELECT ...)`。子查询作为受信任片段传入（走 Guard 的单语句 / 占位符检查），
+#| 左侧列的白名单照常保留。
+sub isin-subquery($value, Str:D $subquery --> Duckula::Expr) is export {
+    check-fragment($subquery);
+    my Duckula::Expr $v = coerce($value);
+    Duckula::Expr.new(
+        sql     => $v.render ~ ' IN (' ~ $subquery ~ ')',
+        columns => $v.columns,
+    );
+}
+
+#| ibis 的 `lag(n, default)`：Duckula 的 `.shift` 没有 default 参数，
+#| 这里直接生成 coalesce(lag(...) OVER (...), default)，并保留窗口锚定属性。
+sub lag-default(
+    $value,
+    Int:D $offset = 1,
+    *@by,
+    Str :$order-by,
+    Bool :$desc = False,
+    :$default = 0,
+    --> Duckula::Expr
+) is export {
+    my Duckula::Expr $base = $value ~~ Duckula::Expr ?? $value !! col($value.Str);
+    my Duckula::Expr $shifted = $order-by.defined
+        ?? $base.shift($offset, |@by, :$order-by, :$desc)
+        !! $base.shift($offset, |@by, :$desc);
+    my Duckula::Expr $def = coerce($default);
+    Duckula::Expr.new(
+        sql     => 'coalesce(' ~ $shifted.render ~ ', ' ~ $def.render ~ ')',
+        columns => $shifted.columns ∪ $def.columns,
+        window  => $shifted.window,
+        label   => $shifted.label,
+    );
+}

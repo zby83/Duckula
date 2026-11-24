@@ -1823,6 +1823,59 @@ Duckula 侧只剩两层薄适配（合计 337 行，原 2178 行）：
 `t/02-write.rakutest`（12 项，用真实 C-data 视图），
 Duckula 全量 1507 项保持全绿——包括 pyarrow 互操作。
 
+### 8.33 Expr helpers：让 SQL 片段也带白名单与窗口锚定（v0.33.0）
+
+从 ibis 迁移到 Duckula 时发现一类反复出现的样板：`CASE WHEN` / `least` /
+`greatest` / `IN (SELECT ...)` 这些 DuckDB 原生写法，调用方只能自己
+`Duckula::Expr.new(sql => ...)`，然后很容易漏掉两件事：
+
+1. **列名白名单**（`$.columns`）——漏了以后 `with-column` 的 `check-columns`
+   形同虚设，拼错列名要到 DuckDB 运行时才报；
+2. **窗口锚定**（`$.window`）——手写 `lag(...) OVER (...)` 只放进 `sql` 而不
+   设置 `window`，`with-column` 会当普通投影处理，DuckDB 报
+   `Window functions are not supported here`。
+
+v0.33.0 在 `Duckula::Expr` 增加 7 个导出 helper，把这两项信息随 Expr 一起构造出来：
+
+| helper | 对应 ibis / SQL | 关键点 |
+|---|---|---|
+| `sql-expr($sql, *@cols, :$window, :$label)` | 任意受信任片段 | 列名进白名单；含窗口函数时必须传 `:window`，且 `OVER (...)` 仍要写进 `$sql` |
+| `case-when($cond, $val, ..., :$else)` | `ibis.cases(...)` | 支持扁平 cond/value 对或单个分支数组；分支顺序保留 |
+| `least(*@v)` / `greatest(*@v)` | `ibis.least` / `ibis.greatest` | 参数可为 Expr 或字面量，列集合取并集 |
+| `coalesce(*@v)` | SQL `COALESCE` | 适合嵌在别的表达式里，比 `Frame.fill-nulls` 少一层投影 |
+| `isin-subquery($v, $sql)` | `series.isin(另一表列)` | 子查询过 `check-fragment`（单语句 / 占位符），左侧列仍进白名单 |
+| `lag-default($v, $n, *@by, :$order-by, :$default)` | `col.lag(n, default)` | 直接生成 `coalesce(lag(...) OVER (...), default)`，并保留 `window` 属性 |
+
+设计上仍坚持「Duckula 是翻译层」：这些 helper 只拼字符串，不取数、不执行。
+与已内置的 `.cum-sum` 配合，可以把 ibis 的 `w(key, order)` 窗口完整搬过来——
+`cum-sum` 用 `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`（与 ibis
+`preceding=None, following=0` 一致），而 `.sum.over(:order-by)` 用的是 SQL 默认
+`RANGE` 帧，遇到重复排序键会并组，**不能**代替累计和。
+
+回归：`t/37-expr-helpers.rakutest` 21 项（渲染、真实执行、白名单与窗口锚定、
+参数校验），eager/lazy 同语义。
+
+### 8.34 to-excel 的 CRC32 瓶颈（v0.33.1）
+
+`Duckula::ExcelWrite` 用 ZIP stored（method 0）生成最小 OOXML 包，每个条目都要算
+CRC32。原先是纯 Raku 逐字节循环：9.5MB 的 sheet XML 实测 **34.6 秒**，占
+`to-excel` 总时间的绝大部分。换成 zlib 的原生 `crc32`（`nativecast` 把 `Buf`
+当 `CArray[int8]` 指针传入，零拷贝）后降到 **0.036 秒**，快 1000 倍。
+
+要点：
+- `is native` 必须是编译期常量，不能用运行时函数返回值；按 `$*VM.config<dll>`
+  在编译期选库名（Windows 用 zef 模块自带的 `zlib1.dll`，Linux/macOS 用系统库）。
+- **不要 `use Compress::Zlib::Raw`**：它的 `Distribution::Resource.Str` 在 precomp
+  序列化时会报 `Missing serialize REPR function for REPR VMException`，连带整个
+  Duckula 加载失败。直接 NativeCall 声明 `crc32` 即可。
+- 原生返回 signed int，`+& 0xFFFFFFFF` 归一化后与纯 Raku 版一致；初始化时探测
+  一次，失败则退回纯 Raku 实现。
+- 列字母 `col-letter($i)` 改为每行只算一次（原先是 rows×cols 次）。
+
+效果：836k 行 Excel → SQL → 18.5k 行 Excel 全流程从 56.5 秒降到 31.4 秒
+（参考表也预转成 CSV 走 DuckDB 原生读取），与 ibis 版 44.5 秒相比更快，且
+结果逐字段零差异。
+
 ---
 
 ## 9. SQL 入口与混合查询
