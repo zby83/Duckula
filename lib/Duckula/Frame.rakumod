@@ -40,6 +40,16 @@ my sub looks-typed-numeric(Str:D $t --> Bool) {
 #| 注意：本类的物化结果会消耗 DB::DuckDB::Result 的游标，所以一次性取全
 #| 并存进 @!rows。ColumnView 的零拷贝路径留给 Series（阶段 1）。
 class Duckula::Frame {
+    #| 诊断计数：本进程里 Frame **真把行搬进 Raku** 的次数（`!materialize` 的调用数）。
+    #|
+    #| 存在的理由：这类「为了一个数字/一个列名把整张表解码进来」的坑，
+    #| 从外面看不出来 —— 查询照常返回、结果也对，只是内存和耗时炸了。
+    #| 测试拿它做断言（`$df.elems` 不该让它 +1），排查隐藏物化时也能一眼定位：
+    #|
+    #|   use Duckula::Frame;
+    #|   say $Duckula::Frame::MATERIALIZATIONS;
+    our $MATERIALIZATIONS = 0;
+
     has $.session is required;
     has Str $.relation-sql is required;
 
@@ -69,6 +79,7 @@ class Duckula::Frame {
 
     method !materialize(--> Nil) {
         return if $!materialized;
+        $MATERIALIZATIONS++;
 
         my $res = $!result // $!session.conn.query($!relation-sql);
         @!names = $res.names.List;      # names 要在结果 alive 时读
@@ -158,9 +169,25 @@ class Duckula::Frame {
         @!rows.List;
     }
 
+    #| 行数。**不搬数据**：让 DuckDB 自己 `count(*)`，Raku 只收一个数字。
+    #|
+    #| 这里曾经是 `self!materialize; @!rows.elems` —— 为了一个行数把整张表
+    #| 解码进 Raku（86 万行 × 36 列就是十几 GB，见 ARCHITECTURE §8.38）。
+    #| 现在只多一条 `SELECT count(*) FROM (<relation>)`：
+    #|   - 聚合在 C++ 侧做，结果只有一行一列，内存与列数无关；
+    #|   - DuckDB 对 storage 表能直接用元数据回答，对 Parquet 能只看 footer；
+    #|     CSV 仍要扫一遍，但那是 DuckDB 的扫描，不进 Raku 堆。
+    #|
+    #| 已经物化过的 Frame 直接数内存里的行，不再多查一次。
     method elems(--> Int) {
-        self!materialize;
-        @!rows.elems;
+        return @!rows.elems if $!materialized;
+
+        # count() 是 nullable BIGINT，rakupp 上 DB::DuckDB 的 bitmap 解码有
+        # 既有缺陷（§8.29，同 `info`）：转成 VARCHAR 再 .Int 两端都稳。
+        my Str $q = 'SELECT CAST(count(*) AS VARCHAR) AS '
+                  ~ quote-ident('__duckula_n')
+                  ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_count';
+        $!session.conn.query($q).value.Int;
     }
 
     #| (rows, cols)，对位 pandas 的 df.shape。

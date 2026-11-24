@@ -409,6 +409,18 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.35.3**：`$df.elems` 不再物化整张表。此前 `elems`（以及 `shape` /
+  `empty` / `size`）走的是 `self!materialize; @!rows.elems`——为了数一个行数，
+  先把全部行经 ColumnView 解码成 Raku Array-of-Array，86 万行 × 36 列就是
+  十几 GB。现在只发一条 `SELECT count(*) FROM (<relation>)`，数字由 DuckDB
+  数，Raku 只收一行一列；已物化的 Frame 直接数内存里的行。新增诊断计数器
+  `$Duckula::Frame::MATERIALIZATIONS`（物化次数），`t/41-elems-count.rakutest`
+  用它在 values / range(20 万) / filter / group-by / join / 空表 / 全 NULL
+  七种形状上断言「取行数不搬数据」（24 项）。实测 100 万行 × 4 列：
+  `rows.elems` 12.29 s → `elems` 0.055 s。顺带修掉 `Write::count-rows`
+  （`to-parquet` / `to-csv` / `to-table` 的返回值）的 rakupp 旧账：裸
+  `count(*)` 的 `.value` 在 nullable BIGINT 上会偶发读成 0，改用
+  `CAST(... AS VARCHAR)` 中转。
 - **v0.35.2**：读侧补齐坏文件防护（Gitee issue `IKXKJU`）。`read-arrow` /
   `describe-arrow` 之前遇到损坏的 `.arrow` 会**段错误退出整个宿主进程**
   （rc=139），Raku 的 `try` / `CATCH` 接不住——REPL 用户只要给一个坏文件

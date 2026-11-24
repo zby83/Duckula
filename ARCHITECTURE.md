@@ -260,7 +260,7 @@ say $lf.collect.rows.elems;                 # 这才扫文件
 | 真相 | 已经拼好的 SQL 字符串 | 计划树 |
 | 每次算子 | 立刻在外面套一层 `SELECT` | 只加一个计划节点 |
 | SQL 形状 | 十步十层子查询 | 融合后通常只有一层 |
-| 执行时机 | 取数据时（`rows` / `elems`） | 取数据时（`collect`） |
+| 执行时机 | 取数据时（`rows`；`elems` 只跑 `count(*)`，不搬行） | 取数据时（`collect`） |
 | 参数绑定 | 拼 SQL 时固化 | 一直留 `?`，`collect` 才绑 |
 
 **两者语义完全一致**：列名白名单、表达式、聚合规则、join 后缀规则、窗口锚定
@@ -1961,6 +1961,57 @@ Duckula 侧把依赖提到 `Arrow::IPC:ver<0.1.1+>`，新增
 `open_stream`，验证行数、时区名保留。Arrow::IPC 侧新增
 `t/03-timestamp-tz.rakutest` 验证包自身写出→解码不崩。两包 Windows / WSL
 MoarVM / rakupp 三端全绿。
+
+### 8.38 `$df.elems` 为了一个行数把整张表搬进 Raku（v0.35.3）
+
+现象：`$df.elems` / `$df.shape` / `$df.empty` / `$df.size` 这些「只要一个数字」
+的入口，内部都是 `self!materialize; @!rows.elems` —— 为了数行数先把**全部行**
+经 ColumnView 解码成 Raku Array-of-Array。86 万行 × 36 列的表就是十几 GB，
+而这条路径只该回答一个整数。
+
+这是 §8.35 / §8.36 同一类坑的第三个入口：`rows` 要数据（该物化）、`gist` 要
+数据来排版（该物化），但 `elems` 只要计数 —— **计数是聚合，不是取数**。
+
+修复（`Frame.elems`）：
+
+```raku
+method elems(--> Int) {
+    return @!rows.elems if $!materialized;          # 已物化：数内存里的行
+    my Str $q = 'SELECT CAST(count(*) AS VARCHAR) AS "__duckula_n"'
+              ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_count';
+    $!session.conn.query($q).arrays.List[0][0].Int;
+}
+```
+
+几点设计取舍：
+
+- **不缓存**。Frame 是「一条 SELECT」，重复 `elems` 就重复数一次；缓存行数会
+  和 `names` 缓存语义不一致（`names` 是 schema，数据变了也不变；行数会变）。
+  实测 100 万行 `count(*)` 在 DuckDB 里 2~55 ms，不值得为它引入陈旧状态。
+- **`CAST(... AS VARCHAR)`**：`count()` 是 nullable BIGINT，rakupp 上
+  DB::DuckDB 的 bitmap 解码对 nullable BIGINT 有既有缺陷（§8.29），转字符串
+  再 `.Int` 两端都稳 —— 与 `info` 里同一套写法。
+- **已物化走内存**：`rows` 之后 `elems` 不该再多查一次。
+
+代价：`elems` 之后调 `rows` 会重新执行一次 SELECT（此前 `elems` 顺手把行缓存
+下来了）。这是正确的方向 —— 惰性入口不该有「顺手物化」这种副作用。
+
+顺带加了个诊断计数器 `$Duckula::Frame::MATERIALIZATIONS`（`!materialize` 的
+调用数）。这类坑从外面看不出来：结果对、异常无、只是内存和耗时炸了；有了它
+测试可以直接断言「`elems` 不物化」，排查时也能定位是哪一步偷偷搬了整张表。
+
+实测（100 万行 × 4 列）：旧路径 `rows.elems` 12.29 s / 物化计数 +1，
+新路径 `elems` 0.055 s / 物化计数 +0。
+
+顺带掀出一笔旧账：`Write::count-rows`（`to-parquet` / `to-csv` / `to-table`
+的返回值）用的是裸 `count(*)` + `.value`。rakupp 上 nullable BIGINT 的 bitmap
+解码本来就不可靠（§8.29），只是查询序列恰好没踩中 —— `elems` 少了一次物化查询、
+会话里的语句序列一变，`t/15` 的「第二次写 parquet 还是 4 行」当场变成 0。
+改成与 `elems` / `info` 同一套 `CAST(count(*) AS VARCHAR)` + `.value.Int` 后
+两端稳定。教训：**内部计数一律走 VARCHAR 中转**，别赌 nullable BIGINT 的位图。
+
+回归：`t/41-elems-count.rakutest`（24 项）覆盖 values / range(20 万) /
+filter / group-by / join / 空表 / 全 NULL 列，逐个断言物化计数不增。
 
 ---
 

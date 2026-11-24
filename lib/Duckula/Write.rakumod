@@ -59,9 +59,15 @@ sub check-char(Str:D $name, Str:D $value --> Nil) {
 }
 
 #| 一行都不搬地数一遍，给写入口当返回值。
+#|
+#| `count()` 是 nullable BIGINT，rakupp 上 DB::DuckDB 的 bitmap 解码对
+#| nullable BIGINT 有既有缺陷（§8.29）：同一句 SQL 反复执行时 `.value`
+#| 会偶尔读成 0 / 未定义 —— `to-parquet` 于是报出"写了 0 行"。
+#| 转成 VARCHAR 再 `.Int`，与 `Frame.elems` / `Frame.info` 同一套写法。
 sub count-rows($session, Str:D $sql --> Int) {
     $session.conn.query(
-        "SELECT count(*) FROM ({clean-sql($sql)}) AS __duckula_count"
+        'SELECT CAST(count(*) AS VARCHAR) AS __duckula_n'
+        ~ " FROM ({clean-sql($sql)}) AS __duckula_count"
     ).value.Int;
 }
 
