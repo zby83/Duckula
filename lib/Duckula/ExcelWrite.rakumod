@@ -3,24 +3,26 @@ use NativeCall;
 use Duckula::X::Frame;
 
 # zlib 的 crc32：CArray[int8] 指针 + 长度，返回 uLong。
-# `is native` 需要编译期常量，用 BEGIN 在编译期挑一个可用的库名：
-# Windows 优先找 zef 装的 Compress::Zlib::Raw 自带的 zlib1.dll，其次交给
-# 动态链接器；Linux/macOS 用系统库名。找不到时给空串，运行时探测会退回纯 Raku。
-my constant $ZLIB = BEGIN {
-    if $*VM.config<dll> ~~ /dll/ {
-        my @roots = ($*HOME.add('.zef/store'), $*HOME.add('.rakubrew'));
-        my $found;
-        for @roots -> $root {
-            next unless $root.IO.e;
-            my @dlls = $root.IO.dir(:recurse).grep({ .basename eq 'zlib1.dll' && $_.Str.contains('Compress-Zlib-Raw') });
-            if @dlls { $found = @dlls[0].Str; last }
-        }
-        $found // 'zlib1';   # 让系统 PATH 再碰碰运气
-    }
-    elsif $*VM.config<dll> ~~ /dylib$/ { 'libz.dylib' }
-    else { 'libz.so.1' }
-};
-sub zlib-crc32(int32, CArray[int8], int32 --> int32) is native($ZLIB) is symbol<crc32> { * }
+#
+# WHY 必须用 `Compress::Zlib::Raw` **自带**的那份 zlib，而不是系统库：
+# 那个模块把 zlib 打包进了自己的 resources（`lib/<os>-<arch>/libz.so.1`），
+# `inflateInit2_` / `inflate` 全部 `is native(&find-lib)` 指向它。如果这里
+# 另外 dlopen 系统 libz，进程里就同时存在**两个独立的 zlib 实例**（实测
+# `zlibVersion()` 一个回 1.4、一个回 1.3.1），`z_stream` 的 state 由其中一个
+# 创建、被另一个解释 —— 小到 700 字节的 XML 也会 `Z_DATA_ERROR(-3)`。
+#
+# 这就是那条 `zef install .` 失败的根因：`use Duckula` 会把本模块带进来，
+# 于是 `read-excel` 的解压立刻坏掉；单独 `use Duckula::ExcelRead` 却是好的
+# （那时进程里只有 bundled 那份）。crc32 本身是无状态纯函数，用哪份都算得
+# 对，问题只出在两份共存。
+#
+# 所以既不猜库文件路径、也不锁版本号：`Compress::Zlib::Raw` 自己就导出
+# `crc32`，而且它的 native 绑定和 `inflate`/`inflateInit2` 指向同一份库
+# （1.x 用系统 zlib、2.0 用 dist 里 bundled 的那份，各自天然同源）。
+# 直接调它，进程里永远不会出现第二份 zlib，也就不用关心装的是哪个版本、
+# 资源目录叫什么名字。空括号 = 只加载模块、不把一堆 deflate/inflate 符号
+# 导进本文件（避免和我们自己的 `crc32` 撞名）。
+use Compress::Zlib::Raw ();
 
 #| 纯 Raku 的 XLSX 写出兜底（v0.27.0）。
 #|
@@ -55,14 +57,13 @@ sub crc32-pure($buf --> Int) {
 # Buf 直接当 CArray[int8] 指针传进去（零拷贝）；加载失败则退回纯 Raku。
 my Bool $NATIVE-CRC = so try {
     my $probe = Buf.new(1, 2, 3);
-    zlib-crc32(0, nativecast(CArray[int8], $probe), $probe.elems);
+    Compress::Zlib::Raw::crc32(0, nativecast(CArray[int8], $probe), $probe.elems);
     True;
 };
 
 sub crc32($buf --> Int) {
     return crc32-pure($buf) unless $NATIVE-CRC;
-    my Int $r = zlib-crc32(0, nativecast(CArray[int8], $buf), $buf.elems);
-    $r +& 0xFFFFFFFF;
+    Compress::Zlib::Raw::crc32(0, nativecast(CArray[int8], $buf), $buf.elems) +& 0xFFFFFFFF;
 }
 
 sub u16(Int:D $n --> Buf) {

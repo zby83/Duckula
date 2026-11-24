@@ -1,0 +1,51 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::ExcelRead;
+
+# 守护「进程里只能有一份 zlib」。
+#
+# `Compress::Zlib::Raw` 把 zlib 打包进自己的 resources，inflate 全指向它；
+# `Duckula::ExcelWrite` 的 crc32 曾经另外 dlopen 系统 libz，于是进程里有两个
+# 独立的 zlib 实例，`z_stream` 的 state 由 A 创建、被 B 解释 —— 700 字节的
+# XML 也会 `Z_DATA_ERROR(-3)`。表现是：单独 `use Duckula::ExcelRead` 正常，
+# 一旦 `use Duckula`（会带进 ExcelWrite）`read-excel` 立刻挂，而
+# `zef install .` 的测试阶段正是后者。
+#
+# 所以这里第一件事就是先 `use Duckula`（文件顶部），再走纯 Raku 解压路径。
+
+plan 8;
+
+my $d = duckula;
+my Str $fixture = $*PROGRAM.parent.add('fixtures/simple.xlsx').Str;
+
+# ---- 1. 加载 Duckula 之后，bundled zlib 的 inflate 仍然可用 ----
+my $f = Duckula::ExcelRead::read-excel($d, $fixture);
+ok $f.defined, '加载 Duckula 后 read-excel 不报 Z_DATA_ERROR';
+is-deeply $f.names, ('city', 'amount'), '表头正确';
+is-deeply $f.rows.map(*[0]).List, ('bj', 'sh'), '数据正确（sharedStrings 解压成功）';
+is-deeply $f.rows.map(*[1]).List, (100e0, 200e0), '数字列正确';
+
+# ---- 2. 写出的 xlsx 能被读回：CRC32 与 inflate 来自同一份 zlib ----
+my $tmp = $*TMPDIR.add("duckula-zlib-{$*PID}.xlsx");
+LEAVE { $tmp.unlink if $tmp.e }
+
+my Int $written = $f.to-excel($tmp.Str);
+ok $tmp.e, 'to-excel 写出了文件';
+is $written, 2, 'to-excel 返回行数';
+
+my $back = Duckula::ExcelRead::read-excel($d, $tmp.Str);
+is-deeply $back.rows, $f.rows, '写→读往返值一致（CRC32 校验通过）';
+
+# ---- 3. 连续往返：条目多了也不许偶发失败 ----
+my Bool $all-ok = True;
+for 1..3 -> $i {
+    my $p = $*TMPDIR.add("duckula-zlib-{$*PID}-{$i}.xlsx");
+    LEAVE { $p.unlink if $p.e }
+    $f.to-excel($p.Str);
+    my $r = Duckula::ExcelRead::read-excel($d, $p.Str);
+    $all-ok = False unless $r.rows.elems == $f.rows.elems;
+}
+ok $all-ok, '连续 3 次往返都成功';
+
+done-testing;

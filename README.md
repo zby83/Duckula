@@ -424,6 +424,17 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.36.1**：修 `zef install .` 在测试阶段挂掉（`read-excel` 报
+  `xlsx: cannot inflate a ZIP entry (zlib rc=-3)`）。根因是进程里同时存在
+  **两份 zlib**：`Compress::Zlib::Raw` 用它打包在 resources 里的那份
+  （`zlibVersion()` 回 `1.4`），而 `Duckula::ExcelWrite` 的 native `crc32`
+  另外 dlopen 了系统 `libz.so.1`（`1.3.1`）。`z_stream` 的 state 由其中一份
+  创建、被另一份解释，700 字节的 XML 也会 `Z_DATA_ERROR(-3)`。所以
+  `use Duckula::ExcelRead` 单独跑是好的，`use Duckula`（带进 ExcelWrite）
+  就必挂 —— 而 zef 测试正是后者。现在 crc32 按 `Compress::Zlib::Raw` 的
+  资源布局（`lib/<platform>-<arch>/`）定位同一份库，找不到才回退系统库名；
+  新增 `t/43-excel-zlib.rakutest`（8 项）守着「加载 Duckula 后仍能解压」和
+  「写→读往返 CRC 自洽」。顺带补上 0.36.0 漏改的 `$VERSION` 常量。
 - **v0.36.0**：`read-arrow` 默认把字节交给 DuckDB（`nanoarrow` 扩展 +
   `CREATE TEMP TABLE ... AS SELECT * FROM read_arrow(?)`）。5 万行 × 3 列从
   2.75 s 降到 8 ms，嵌套列落成真正的 `STRUCT` / `MAP` / `T[]` 而不是文本，

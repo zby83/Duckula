@@ -2119,6 +2119,79 @@ if $native && !raku-engine-forced() && native-available($session) {
 回归：`t/17-arrow-read.rakutest` 42 项（两条路都跑）、`t/20-arrow-cache.rakutest`
 30 项（强制兜底，专测缓存）；全套 43 文件 / 1616 项（prove6）。
 
+### 8.42 一个进程里只能有一份 zlib（v0.36.1）
+
+`zef install .` 在测试阶段挂在 `t/28-io.rakutest` 第 81 行：
+
+```
+xlsx: cannot inflate a ZIP entry (zlib rc=-3)
+```
+
+同一份 `t/fixtures/simple.xlsx`（1918 字节，`zipfile.testzip()` 返回 None），
+同一段解压代码，`use Duckula::ExcelRead` 单独跑没问题，`use Duckula` 就必挂
+—— 100% 复现，不是偶发。
+
+定位过程按「拿到手的字节对不对」逐层排除：
+
+| 怀疑点 | 实测 |
+|---|---|
+| 夹具被 CRLF / 传输破坏 | md5 与 Windows 一致，EOCD 位置正确，`slurp(:bin)` 与 `open(:bin)` 逐字节相同 |
+| EOCD / 中央目录解析错位 | 6 个条目 csize/usize 全对，第一个条目 `ad 52 …` 是合法 deflate |
+| `Buf[uint8]` vs `Buf` | 两种类型的 `subbuf` 都 inflate 成功 |
+| 裸指针被 GC 回收 | 输入输出都在作用域内 |
+
+真正的分界点是**加载了哪个模块**：
+
+```
+use Compress::Zlib::Raw          → rc=1  成功
+use DB::DuckDB / Alien::Libduckdb → rc=1  成功
+use Duckula                      → rc=-3 失败
+```
+
+二分到 `Duckula::ExcelWrite`。它在原生 `crc32` 上做了这件事：
+
+```raku
+sub zlib-crc32(...) is native($ZLIB) is symbol<crc32> { * }
+# Linux 分支曾经是：$ZLIB = 'libz.so.1'
+```
+
+`Compress::Zlib::Raw` 2.0 把 zlib **打包进了自己的 resources**，
+`inflateInit2_` / `inflate` 全部 `is native(&find-lib)` 指向那份。于是进程里
+同时有了两个 zlib 实例：
+
+```
+Compress::Zlib::Raw::zlibVersion() → 1.4     (bundled)
+系统 /usr/lib/x86_64-linux-gnu/libz.so.1 → 1.3.1
+```
+
+`z_stream` 的 state 由其中一份创建、被另一份解释，`inflate` 一个字节都写不出来
+（`out=0`）就直接 `Z_DATA_ERROR`。**crc32 本身是无状态纯函数，用哪份都算得对；
+问题只出在两份共存。**
+
+修法：**不要自己声明 native，直接用 `Compress::Zlib::Raw` 导出的 `crc32`**。
+它和 `inflate` 共享同一个 `find-lib`，天然同源，也不用关心装的是哪个版本、
+资源目录叫什么名字：
+
+```raku
+use Compress::Zlib::Raw ();   # 空括号＝只加载模块，不把 deflate/inflate 导进来
+Compress::Zlib::Raw::crc32(0, nativecast(CArray[int8], $buf), $buf.elems)
+```
+
+早先试过「自己拼路径去找 bundled 那份库」：按 `$*KERNEL.name` /
+`$*KERNEL.hardware` 拼 `lib/<platform>-<arch>/libz.so.1`，再在 `zef store` 与
+`rakubrew/versions/*/share/perl6/site/resources` 两处扫，还得绕开
+`IO.dir(:recurse)`（实测不真递归：`~/.zef/store` 只回 113 项）。其实全是多余的
+—— 版本号锁不住路径（`<dist>/<sha1>` 那段是哈希），而 1.x 用系统 zlib、
+2.0 用 bundled，直接调模块自己的 `crc32` 两种情况都天然正确。
+
+为什么以前没炸：旧版 `Compress::Zlib::Raw` 用系统 zlib，两边**本来就是同一份**；
+升级到打包版之后才变成两份。这也解释了为什么 Windows 一直正常 —— 它原本就是
+在 `Compress-Zlib-Raw` 目录里找 `zlib1.dll`，两边同源。
+
+回归：`t/43-excel-zlib.rakutest`（8 项）—— 第一行就 `use Duckula`（把
+ExcelWrite 带进来），再走纯 Raku 解压，最后做写→读往返（ZIP 的 CRC32 不对
+也一样会失败，一条测试同时盯住两件事）。
+
 ---
 
 ## 9. SQL 入口与混合查询
