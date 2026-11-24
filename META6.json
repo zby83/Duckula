@@ -1,6 +1,6 @@
 {
   "name": "Duckula",
-  "version": "0.36.2",
+  "version": "0.37.0",
   "auth": "zef:skyter10086",
   "authors": [
     "skyter10086"
@@ -24,7 +24,7 @@
   ],
   "depends": [
     "Arrow::IPC:ver<0.1.2+>",
-    "DB::DuckDB:ver<1.2.2+>",
+    "DB::DuckDB:ver<1.3.1+>",
     "DB:ver<0.5+>",
     "Alien::Libduckdb:ver<1.2.1+>",
     "Compress::Zlib::Raw:ver<1.0.1+>"
@@ -55,6 +55,7 @@
     "Duckula::TimeSeries": "lib/Duckula/TimeSeries.rakumod",
     "Duckula::Frame": "lib/Duckula/Frame.rakumod",
     "Duckula::Series": "lib/Duckula/Series.rakumod",
+    "Duckula::RowsView": "lib/Duckula/RowsView.rakumod",
     "Duckula::Expr": "lib/Duckula/Expr.rakumod",
     "Duckula::GroupBy": "lib/Duckula/GroupBy.rakumod",
     "Duckula::Join": "lib/Duckula/Join.rakumod",

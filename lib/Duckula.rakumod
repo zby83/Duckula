@@ -57,7 +57,7 @@ use Duckula::Session;
 #|   Arrow::IPC 0.1.1+：修 timestamptz 的 ipc-buf 非法 FlatBuffers（v0.35.1，issue IKXKJW）
 unit module Duckula;
 
-our $VERSION = '0.36.2';
+our $VERSION = '0.37.0';
 
 my Duckula::Session $default;
 

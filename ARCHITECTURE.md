@@ -2242,6 +2242,75 @@ my Str $sql = 'SELECT ' ~ quote-ident($name)
 
 ---
 
+### 8.44 128 位负数补码扩展 + Series 类型还原（v0.36.3）
+
+#### 问题来源：DB::DuckDB 的 ColumnView.int64 拼 128 位时高字没做符号扩展
+
+DECIMAL / HUGEINT 在 DuckDB 内部由两个 64 位字拼成，低字权重两者相同（2⁰–2⁶³），
+**高字不同**：UHUGEINT 是无符号 2⁶⁴–2¹²⁷，HUGEINT / DECIMAL 是**有符号**
+（高字 bit 63 是符号位，负数要先做补码扩展才能正确还原）。
+
+旧实现把高字直接当 `uint64` 读，于是负数全变成天文数字：
+
+```raku
+(-0.0001)::DECIMAL(20,4)  →  34028236692093846346337460743176821.1455   （应为 -0.0001）
+(-1)::HUGEINT             →  340282366920938463463374607431768211455    （应为 -1）
+```
+
+只有 ColumnView 物化路径踩这个坑 —— DuckDB 自己的文本转换（`Result.row` /
+`Result.hashes`）一直是对的。而 Duckula 的 `Frame.rows` 正是走 ColumnView
+物化（`!rows-from-views`），所以**只有 Duckula 会把负数搞错**。
+
+#### 修法在上游，Duckula 侧只需提依赖
+
+DB::DuckDB 1.3.1 的 commit `a5939ab`（2026-11-24）做了两件事：
+
+1. 高字先 `if ($high >= 2**63) { $high -= 2**64 }` 做补码扩展；
+2. `UHUGEINT` 保留无符号读法（不走补码）。
+
+Duckula 自身不需要改一行代码 —— 但 `META6.json` 的依赖版本必须升到
+`DB::DuckDB:ver<1.3.1+>`，否则装了 1.3.0 或更早版本的用户仍会静默拿到
+天文数字，而且测试也测不出来（因为我们只对比 DuckDB 文本转换对不对，
+文本转换本来就是对的）。
+
+#### 顺带解决：Series.to-list 的 DECIMAL / HUGEINT 类型还原
+
+ARCHITECTURE §8.43 末尾写着"DECIMAL 列走 ColumnView 时是十进制字符串，等
+Series 统一类型还原时再改" —— 这个差异**在 DB::DuckDB 1.3.1 里一起被修了**。
+
+DB::DuckDB 的 `ColumnView.to-list` 现在对 DECIMAL / HUGEINT 直接返回 Rat / Int，
+不再返回十进制字符串。所以 Duckula 的 Series.to-list 也自动跟着正确了。
+`Frame.rakumod` 里的 `!decode-column` 方法现在有两个调用者（Frame 和 Series），
+但它其实对 Series 路径已经变成了"多余的安全网"（值已经是 Rat/Int，
+`$x ~~ Str` 分支不会命中）。保留无妨 —— 万一以后有别的驱动把 DECIMAL
+编码回字符串，这层兜底还能救。
+
+#### 测试锁定
+
+`t/45-decimal-128.rakutest`（10 项）覆盖：
+
+| # | 场景 | 验证 |
+|---|---|---|
+| 1-2 | Frame.rows 基本 | DECIMAL(20,4) / HUGEINT / UHUGEINT / DECIMAL(38,2) 一行 |
+| 3-5 | 文本真值（CAST AS VARCHAR） | DuckDB 权威值，绕过任何编码歧义 |
+| 6-7 | Series.to-list 两条路径 | DECIMAL→Rat / HUGEINT→Int，**与 rows 同值** |
+| 8-10 | 大负数 + 大正数 + NULL | -999999999999999999999999999 / +999999999999999999999999999 / NULL 混合 |
+
+#### 经验教训
+
+1. **DuckDB 本身的 SQL 文本转换一直正确** —— 只有 ColumnView 这条裸内存路径
+   才会踩 128 位拼接的坑。Duckula 直接调 ColumnView，所以**上游改 ColumnView
+   时 Duckula 必须跟进版本**，不能指望"我只是透传"。
+2. **Series 的类型还原原来在 DB::DuckDB 里** —— 之前以为是 Duckula 的事
+   （`!decode-column`），实际上 ColumnView 已经在把类型还原成正确的 Raku 对象。
+   `!decode-column` 现在是冗余但安全的兜底，等确认 DB::DuckDB 这个行为稳定了
+   再考虑要不要去掉。
+3. **依赖版本号不是摆设** —— 不加 `1.3.1+`，zef 会装到旧版本，旧版本的
+   ColumnView 会给天文数字，而这个 bug 在文本转换路径上测不出来（所以老测试
+   全绿）。
+
+---
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /

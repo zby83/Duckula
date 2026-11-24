@@ -12,6 +12,7 @@ use Duckula::GroupBy;
 use Duckula::Join;
 use Duckula::AsOf;
 use Duckula::Series;
+use Duckula::RowsView;
 use Duckula::LazyFrame;
 use Duckula::Plan;
 use Duckula::Arrow;
@@ -69,6 +70,12 @@ class Duckula::Frame {
     has @!names;
     has @!rows;
 
+    #| column-views 缓存 —— DB::DuckDB 要求 column-views 只能是 Result
+    #| 的「第一个 reader」，调用后 Result 就被消耗（cursor > 0）。
+    #| 所以第一次 rows 调完 column-views 后必须缓存 views 对象，
+    #| 后续 rows / !materialize 都从这里拿，不能再对 Result 调 column-views。
+    has @!views;
+
     #| 内部构造：允许把已执行好的 Result 一并交进来，避免二次执行。
     submethod BUILD(:$!session, Str :$relation-sql!, :$result, :$index-cols, :$dtype-meta) {
         $!relation-sql = $relation-sql.trim.subst(/ ';' $ /, '').trim;
@@ -81,19 +88,27 @@ class Duckula::Frame {
         return if $!materialized;
         $MATERIALIZATIONS++;
 
-        my $res = $!result // $!session.conn.query($!relation-sql);
-        @!names = $res.names.List;      # names 要在结果 alive 时读
-
-        # 优先走 ColumnView：它带 .type，能把 HUGEINT / DECIMAL 这类
-        # 「驱动解码成字符串」的列还原成数值。ColumnView 被
-        # DB_DUCKDB_NO_COLUMN_VIEW=1 整体关掉时退回 arrays。
-        my @views = ();
-        @views = $res.column-views.List if $res.can('column-views');
-
-        if @views.elems && @views.elems == @!names.elems {
-            @!rows = self!rows-from-views(@views);
+        # 如果 rows 已经拿过 column-views 并缓存，直接用（column-views
+        # 只能是 Result 的第一个 reader，调过就不能再调）。
+        if @!views.elems {
+            @!names = $!result.names.List if !$!names-known && $!result;
+            @!rows = self!rows-from-views(@!views);
         } else {
-            @!rows = $res.arrays.List;  # 游标消耗，取全
+            my $res = $!result // $!session.conn.query($!relation-sql);
+            @!names = $res.names.List;      # names 要在结果 alive 时读
+
+            # 优先走 ColumnView：它带 .type，能把 HUGEINT / DECIMAL 这类
+            # 「驱动解码成字符串」的列还原成数值。ColumnView 被
+            # DB_DUCKDB_NO_COLUMN_VIEW=1 整体关掉时退回 arrays。
+            my @views = ();
+            @views = $res.column-views.List if $res.can('column-views');
+
+            if @views.elems && @views.elems == @!names.elems {
+                @!views = @views;             # 顺手缓存，避免后续再调
+                @!rows = self!rows-from-views(@views);
+            } else {
+                @!rows = $res.arrays.List;  # 游标消耗，取全
+            }
         }
 
         $!result = Nil;
@@ -164,7 +179,36 @@ class Duckula::Frame {
     }
 
     #| 全部行，每行是一个 Array（按 names 顺序）。
-    method rows(--> List) {
+    #|
+    #| **惰性化（v0.37.0）**：未物化时返回 Duckula::RowsView —— 实现 List 协议
+    #| 但不预先解码任何列，取值发生在访问时。这样：
+    #|   - $df.rows[0] / $df.rows.head(5) 只解这几行
+    #|   - $df.rows.elems 零成本（ColumnView.elems 是元数据）
+    #|   - $df.rows.Array / .List / .to-list 才强制全量物化
+    #| 已物化的 Frame 直接返回缓存 List，零变化。
+    #| 诊断计数器 MATERIALIZATIONS 仍只在 !materialize 真正触发时 +1 ——
+    #| RowsView 自己不 +1，因为它没有全量解码。
+    method rows() {
+        if $!materialized {
+            return @!rows.List;
+        }
+
+        # 第一次：query → column-views（唯一一次消耗这个 Result）→ 缓存。
+        # 后续调用直接复用 @!views，不再碰 Result。
+        if @!views.elems == 0 {
+            my $res = $!session.conn.query($!relation-sql);
+            $!result = $res;                   # 缓存 Result，RowsView 和 !materialize 都要持有
+            @!names = $res.names.List;
+            $!names-known = True;
+            @!views = $res.column-views.List;  # column-views 只能是 Result 的第一个 reader
+        }
+
+        if @!views.elems && @!views.elems == @!names.elems {
+            my Int $n = @!views[0].elems;
+            return Duckula::RowsView.new(result => $!result, views => @!views, n => $n);
+        }
+
+        # 没 views 就退回全量物化（DB_DUCKDB_NO_COLUMN_VIEW=1 这种情况）
         self!materialize;
         @!rows.List;
     }

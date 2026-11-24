@@ -32,29 +32,33 @@ is $f.empty, False, 'empty 为 False';
 is mat() - $m0, 0, 'size / empty 不物化';
 
 # 物化过的 Frame 直接数内存里的行，不再多查一次。
+# 注（v0.37.0）：rows 不再触发 !materialize —— 返回 Duckula::RowsView
+# 惰性代理，只在 rows.Array / rows.to-list / rows.raku 才会强制全量解码。
+# 所以 mat() 这里还是 0：rows.elems 走 ColumnView 元数据、rows.Array
+# 由 RowsView 自己逐行解码，Frame 侧都不算物化。
 is $f.rows.elems, 3, 'rows 照旧';
-is mat() - $m0, 1, 'rows 才物化一次';
-is $f.elems, 3, '物化后 elems 仍正确';
-is mat() - $m0, 1, '物化后 elems 走缓存，不再物化也不再查';
+is mat() - $m0, 0, 'rows.elems 不物化（RowsView 走 ColumnView 元数据）';
+is $f.elems, 3, 'elems 走 DuckDB count(*) 仍正确';
+is mat() - $m0, 0, 'elems count(*) 也不触发物化';
 
 # 派生 Frame 同样只数不搬：filter / select / group-by / join。
 my $big = $d.sql('select range::BIGINT as i from range(200000)');
 is $big.elems, 200000, 'range(200000) 行数正确';
-is mat() - $m0, 1, '20 万行的 elems 没有物化（计数器仍只 +1）';
+is mat() - $m0, 0, '20 万行的 elems 没有物化（count(*) 走 DuckDB）';
 
 my $filt = $d.sql('select * from (values (1),(2),(3),(4)) t(i)').filter('i > 2');
 is $filt.elems, 2, 'filter 后行数';
-is mat() - $m0, 1, 'filter 后 elems 不物化';
+is mat() - $m0, 0, 'filter 后 elems 不物化';
 
 my $gb = $d.sql(q{select * from (values ('a', 1), ('a', 2), ('b', 3)) t(k, v)})
              .group-by('k').agg(col('v').sum.alias('s'));
 is $gb.elems, 2, 'group-by 结果行数';
-is mat() - $m0, 1, 'group-by 结果 elems 不物化';
+is mat() - $m0, 0, 'group-by 结果 elems 不物化';
 
 my $j = $d.sql('select * from (values (1),(2),(3)) t(i)')
            .join($d.sql('select * from (values (2),(3),(4)) t(i)'), on => 'i');
 is $j.elems, 2, 'join 结果行数';
-is mat() - $m0, 1, 'join 结果 elems 不物化';
+is mat() - $m0, 0, 'join 结果 elems 不物化';
 
 # 空表与全 NULL：count(*) 走 VARCHAR 中转，别在 nullable 上翻车。
 my $empty = $d.sql('select 1 as x where false');
@@ -67,7 +71,7 @@ is $nulls.elems, 2, '全 NULL 列的行数照样数得出来';
 # empty 只要"存在性"，不要那个数字：内部是 `LIMIT 1` 探一行，不是 count(*)。
 my $wide = $d.sql('select range::BIGINT as i from range(200000)');
 is $wide.empty, False, '20 万行的 empty = False';
-is mat() - $m0, 1, 'empty 不物化';
+is mat() - $m0, 0, 'empty 不物化（LIMIT 1 探一行）';
 
 # 物化过的 Frame 直接看内存里的行（别再多查一次，也别算反）。
 my $mat1 = $d.sql('select * from (values (1), (2)) t(x)');

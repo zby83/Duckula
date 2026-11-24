@@ -1,0 +1,80 @@
+use v6.d;
+use Test;
+use Duckula;
+
+#| 锁死 DB::DuckDB 1.3.1 修复的「128 位负数补码扩展」。
+#|
+#| 128 位的 HUGEINT / DECIMAL 由两个 64 位字拼成，低字权重相同，
+#| 旧实现把高字当无符号读，负数全变成天文数字：
+#|   (-0.0001)::DECIMAL(20,4) → 34028236692093846346337460743176821.1455
+#|   (-1)::HUGEINT             → 340282366920938463463374607431768211455
+#|
+#| 这个 bug 只在 ColumnView 物化路径上出现，Duckula 的 Frame.rows 正是这条路径。
+#| 所以 Duckula 侧也必须钉一条，不能只信上游的 `t/03-types`。
+plan 10;
+
+my $d = duckula;
+
+# --- 1. Frame.rows 路径的基础 ---
+{
+    my $f = $d.sql(q{
+        SELECT
+            (-0.0001)::DECIMAL(20,4)  AS d,
+            (-1)::HUGEINT              AS h,
+            ( 1)::UHUGEINT             AS u,
+            (-12.5)::DECIMAL(38,2)    AS big
+    });
+    my @rows = $f.rows;
+    is @rows.elems, 1, '只有一行';
+    is-deeply @rows[0], [-0.0001.Rat, -1, 1, -12.5.Rat],
+        'Frame.rows: 负数 128 位按补码还原（Rat + Int）';
+}
+
+# --- 2. 字符串真值（cast as varchar 是 DuckDB 的权威值）---
+{
+    my $f = $d.sql(q{
+        SELECT
+            CAST((-0.0001)::DECIMAL(20,4) AS VARCHAR)  AS d_txt,
+            CAST((-1)::HUGEINT             AS VARCHAR)  AS h_txt,
+            CAST((-12.5)::DECIMAL(38,2)   AS VARCHAR)  AS big_txt
+    });
+    my @t = $f.rows[0];
+    is @t[0], '-0.0001',  'DECIMAL(20,4) 文本真值';
+    is @t[1], '-1',       'HUGEINT 文本真值';
+    is @t[2], '-12.50',   'DECIMAL(38,2) 文本真值（保留 scale）';
+}
+
+# --- 3. Series.to-list 也要对（t/44 最后一条写着"等 Series 统一类型还原时改"）---
+{
+    my $f = $d.sql(q{
+        SELECT
+            (-0.0001)::DECIMAL(20,4) AS d,
+            (-1)::HUGEINT             AS h
+    });
+    # 先抓 Frame.rows 的真值作对照
+    my ($d-rat, $h-int) = |$f.rows[0];
+
+    my @d-series = $f.column('d').to-list;
+    my @h-series = $f.column('h').to-list;
+
+    is @d-series[0], $d-rat, "Series.to-list DECIMAL 还原成 Rat（值 = $d-rat）";
+    is @h-series[0], $h-int, "Series.to-list HUGEINT 还原成 Int（值 = $h-int）";
+}
+
+# --- 4. 更大的负数 + NULL 混合（真实验证补码扩展）---
+{
+    my $f = $d.sql(q{
+        SELECT * FROM (VALUES
+            (-999999999999999999999999999::HUGEINT, 'big_neg'),
+            ( 999999999999999999999999999::HUGEINT, 'big_pos'),
+            (NULL::HUGEINT, 'null_row')
+        ) AS t(v, label)
+    });
+    my @rows = $f.rows;
+    is-deeply @rows[0], [-999999999999999999999999999, 'big_neg'],
+        '大负 HUGEINT（-999999999999999999999999999）正确还原';
+    is-deeply @rows[1], [ 999999999999999999999999999, 'big_pos'],
+        '大正 HUGEINT（999999999999999999999999999）不溢出';
+    is-deeply @rows[2], [Any, 'null_row'],
+        'HUGEINT 列的 NULL 正确保留';
+}

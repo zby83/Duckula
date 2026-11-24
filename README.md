@@ -424,6 +424,47 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.37.0**：`$df.rows` 惰性化 —— 未物化时返回 `Duckula::RowsView`（独立模块
+  `lib/Duckula/RowsView.rakumod`），实现 `Positional` + `Iterable` 角色。RowsView
+  内部只持有 Result + ColumnViews（不预先解码任何列），取值发生在访问时：
+
+  | 场景 | 惰性化前 | 惰性化后 |
+  |---|---|---|
+  | `rows.elems` | 触发全量物化 3.99 s | ColumnView 元数据 **13 ms** |
+  | `rows[0]` | 同上 | 逐列 `at()` 组装 **2 ms** |
+  | `rows.head(5)` | 同上 | 只解 5 行 **1 ms** |
+  | `rows.Array` | 已物化走缓存 | 逐行 `at()` 全量 2.0 s |
+
+  核心约束：DB::DuckDB 要求 `column-views` 只能是 Result 的"第一个 reader"，
+  所以 `Frame` 只在 rows 第一次被调用时 query + 拿 column-views，之后缓存到
+  `@!views`。RowsView 也必须持有 Result 引用防止 GC 掉后 ColumnView 悬垂。
+
+  类型还原：DB::DuckDB 1.3.1 的 `ColumnView.at()` / `to-list()` 对 HUGEINT
+  和 DECIMAL 仍返回字符串（补码扩展只修了内部表示，解码层没改）。RowsView
+  在构造时扫一遍 `view.type` 记住每列要转成什么（Rat / Int / 原样），
+  `!row()` 里逐元素转换 —— 和 `Frame.!decode-column` 逻辑一致。
+
+  行为变化：
+  - `$df.rows` 不再触发 `!materialize`（`$MATERIALIZATIONS` 计数器不动）
+  - `rows.Array` / `rows.List` / `rows.to-list` / `rows.raku` / `rows.gist`
+    才强制全量解码
+  - `rows.elems` 从 ColumnView 元数据拿，零成本
+  - 已物化 Frame 的 rows 直接返回 `@!rows.List`，零变化
+
+  新增 `t/45-decimal-128.rakutest`（P0，已在 v0.36.3 引入），`t/41-elems-count`
+  适配了 rows 惰性化的计数断言。
+
+- **v0.36.3**：跟进 DB::DuckDB 1.3.1 修复 —— 128 位负数（DECIMAL / HUGEINT）
+  由两个 64 位字拼成，旧实现把高字当无符号读，`(-0.0001)::DECIMAL(20,4)` 变成
+  `34028236692093846346337460743176821.1455`。Duckula 侧代码不用改（上游已修），
+  但依赖必须提到 `DB::DuckDB:ver<1.3.1+>`，否则 `Frame.rows` 走 ColumnView
+  物化路径时仍会静默给出天文数字。顺带发现 **Series.to-list 的类型还原已在
+  上游修复**：DECIMAL 列走 ColumnView 现在直接还原成 `Rat`、HUGEINT 还原成 `Int`，
+  不再是十进制字符串 —— ARCHITECTURE §8.43 末尾那条已知差异（"等 Series 统一
+  类型还原时再改"）已经不成立了。新增 `t/45-decimal-128.rakutest`（10 项），
+  锁死负 DECIMAL / HUGEINT / UHUGEINT 在 `rows` 与 `Series.to-list` 两条路径上
+  的还原正确性，以及 NULL 混合。
+
 - **v0.36.2**：`$df.column('x')` 不再为取一列把整张表算出来。以前它内部跑的是
   `relation-sql` 本身（即 `SELECT *`），宽表场景白算几十列 —— 20 万行 × 36 列
   实测 0.485 s / 592 MB；现在收窄成 `SELECT "x" FROM (rel)`，让 DuckDB 做
