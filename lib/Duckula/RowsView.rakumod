@@ -59,18 +59,18 @@ class Duckula::RowsView does Positional does Iterable {
     #| 行数 —— 直接从 ColumnView 的元数据拿，不碰数据。
     method elems(--> Int) { $!n }
 
-    #| 全量 :typed 解码 —— 标量列 at() 逐元素 + 类型还原；
-    #| 嵌套列用 to-list(:typed) 一次拿整列真值。
+    #| 全量列式解码 —— 每列一次 column-decode（内部走 view.to-list 或
+    #| view.to-list(:typed)），然后类型还原。对标量列不再逐格 at()，
+    #| 直接拿整列 List 遍历，每列只调一次 view.to-list。
     method !materialize-typed() {
         return if $!typed-cached;
         @!typed-cols = @!views.kv.map(-> Int $ci, $v {
             my $kind = @!col-decode[$ci];
-            if $kind == 3 {
-                # 嵌套：一次拿整列真值
-                $v.to-list(:typed).List;
+            my $raw = column-decode($v);  # 整列一次拿
+            if $kind == 0 {
+                $raw.List;                # 原样（已经是正确类型）
             } else {
-                # 标量：逐元素 at() + 类型还原
-                gather for ^$!n -> $i { take self!decode-val($v.at($i), $kind) }
+                $raw.map({ val-decode($_, $kind) }).List;
             }
         });
         $!typed-cached = True;
