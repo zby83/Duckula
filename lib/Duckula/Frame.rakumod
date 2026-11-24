@@ -190,23 +190,19 @@ class Duckula::Frame {
     #|   - $df.rows[0] / $df.rows.head(5) 只解这几行
     #|   - $df.rows.elems 零成本（ColumnView.elems 是元数据）
     #|   - $df.rows.Array / .List / .to-list 才强制全量物化
-    #| 已物化的 Frame 直接返回缓存 List，零变化。
-    #| 诊断计数器 MATERIALIZATIONS 仍只在 !materialize 真正触发时 +1 ——
-    #| RowsView 自己不 +1，因为它没有全量解码。
+    #| **零额外查询（v0.40.0）**：Session.sql 已经 query 过 relation-sql 了 ——
+    #| rows() 直接复用 $!result / @!views，不再重查（见 ARCHITECTURE 评审 P0）。
+    #| 已物化的 Frame 直接返回缓存 List。
     method rows() {
         if $!materialized {
             return @!rows.List;
         }
 
-        # 第一次：query → column-views（唯一一次消耗这个 Result）→ 缓存。
-        # 后续调用直接复用 @!views，不再碰 Result。
-        if @!views.elems == 0 {
-            my $res = $!session.conn.query($!relation-sql);
-            $!result = $res;                   # 缓存 Result，RowsView 和 !materialize 都要持有
-            @!names = $res.names.List;
-            $!names-known = True;
-            @!views = $res.column-views.List;  # column-views 只能是 Result 的第一个 reader
-        }
+        # 复用 Session.sql / 已有 Result，不重查 relation-sql。
+        # !ensure-names 读元数据（不消耗 Result），!ensure-views 拿 column-views
+        # （Result 的第一个 reader，但只消耗这一次，之后 @!views 缓存住）。
+        self!ensure-names;
+        self!ensure-views;
 
         if @!views.elems && @!views.elems == @!names.elems {
             my Int $n = @!views[0].elems;
@@ -465,26 +461,36 @@ class Duckula::Frame {
 
     #| 取一列，返回 Series（ColumnView 的薄包装，零拷贝）。
     #|
-    #| **只查这一列**：`SELECT "name" FROM (rel)` 让 DuckDB 做投影下推 ——
-    #| 列存下它只读这一列的 segment，其它列既不解压也不参与计算。以前这里是
-    #| `query($!relation-sql)`（即 `SELECT *`），为了拿一列把整张表算出来再丢：
-    #| 20 万行 × 36 列取一列实测 0.485s / 592MB，收窄后 0.284s / 454MB。
-    #| 表越宽差距越大（这正是宽表场景的常态）。
+    #| **优先复用全表 views**：Session.sql 已经 query 过一次 relation-sql，
+    #| rows() / !materialize 缓存了 @!views —— column() 从全量 views 里按
+    #| 列名索引挑一列，**零额外查询**。只有物化过（$!result 已 Nil）或 views
+    #| 不可用时才退回单列查询 `SELECT "name" FROM (rel)`。
     #|
-    #| 每次调用仍会重跑一次（单列）查询：ColumnView 的指针属于 result，而
-    #| 物化路径已经消耗掉上一个结果集。要一次取多列，改用 `.select` 取齐，
-    #| 或直接在 SQL 里聚合 —— 聚合结果只有一行，进 Raku 也便宜。
+    #| 要一次取多列，改用 `.select` 取齐，或直接在 SQL 里聚合 —— 聚合结果
+    #| 只有一行，进 Raku 也便宜。
     method column(Str:D $name --> Duckula::Series) {
-        # 正常路径只查一次。列名写错时 DuckDB 的 binder 只说「column not
-        # found」，不告诉用户有哪些列；那时再补查一次 schema 换成带候选
-        # 列表的提示（CATCH 只在出错时走，不占正常路径的查询预算）。
+        # 优先复用全表 @!views（rows() / !materialize 留下的）。
+        # column-views 是 Result 唯一 reader，但 @!views 一旦缓存就不碰 Result 了 ——
+        # 所以只要 views 已经在，这里零查询就能从全量 views 里按索引挑一列。
+        self!ensure-names;
+        my Int $idx = @!names.first(* eq $name, :k);
+
+        if $idx.defined && !$!materialized {
+            self!ensure-views;
+            if @!views.elems >= $idx + 1 {
+                return Duckula::Series.new(
+                    name => $name, view => @!views[$idx], result => $!result, frame => self,
+                    dtype => $!dtype-meta{$name},
+                );
+            }
+        }
+
+        # 物化过或没 views：退回单列查询。
         my Str $sql = 'SELECT ' ~ quote-ident($name)
                     ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_col';
         my $res = $!session.conn.query($sql);
         my List $views = $res.column-views.List;
 
-        # 注意 return：CATCH 块本身的值是 Nil，不显式 return 的话方法会
-        # 返回 Nil（CATCH 是块级绑定，放在后面也照常生效）。
         return Duckula::Series.new(
             name => $name, view => $views[0], result => $res, frame => self,
             dtype => $!dtype-meta{$name},
