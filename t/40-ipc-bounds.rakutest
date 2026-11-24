@@ -1,0 +1,75 @@
+use v6.d;
+use Test;
+use Duckula;
+
+# IKXKJU: 坏 `.arrow` 让宿主进程段错误退出。
+# 根因在 Arrow::IPC 读侧按文件里给的偏移/长度直接读裸指针；0.1.2 起所有
+# 取字节都过边界断言，越界只是 `die`。
+#
+# 这里在 Duckula 层再兜一道：REPL 会把用户给的路径直接喂给 read-arrow，
+# 所以"坏文件 = 一个可捕获的异常"必须在这里也成立。
+
+my $d   = duckula;
+my $dir = $*TMPDIR.add("duckula-ipc-bounds-{$*PID}");
+$dir.mkdir;
+END { $dir.dir>>.unlink; $dir.rmdir }
+
+my $f = $d.sql(q{
+  select * from (values (1, 'a'), (2, 'bb'), (3, 'ccc')) t(i, s)
+});
+my Buf $buf = $f.ipc-buf;
+
+plan 6;
+
+ok $buf.elems > 0, 'ipc-buf produced a stream to corrupt';
+
+# 合法字节先确认能读（别把校验收得过紧）
+{
+    my Str $ok = $dir.add('ok.arrows').Str;
+    $ok.IO.spurt($buf, :bin);
+    my $back = $d.read-arrow($ok, :name<t>);
+    is $d.sql("SELECT count(*) AS n FROM (" ~ $back.relation-sql ~ ")").rows[0][0],
+        3, 'the uncorrupted stream still decodes';
+}
+
+# 1) 尾巴被切掉：body 比声明的短
+{
+    my Str $p = $dir.add('cut-tail.arrows').Str;
+    my Buf $b = $buf.clone;
+    $b.splice($b.elems - 12, 12);
+    $p.IO.spurt($b, :bin);
+    dies-ok { $d.read-arrow($p, :name<t>) },
+        'truncated stream raises instead of killing the host';
+}
+
+# 2) 只剩开头一点点：metadata 都不完整
+{
+    my Str $p = $dir.add('cut-head.arrows').Str;
+    my Buf $b = $buf.clone;
+    $b.splice(20, $b.elems - 20);
+    $p.IO.spurt($b, :bin);
+    dies-ok { $d.read-arrow($p, :name<t>) },
+        'stream cut inside the metadata raises';
+}
+
+# 3) schema 里的字符串长度被改成天文数字（issue 里那份坏文件的特征）
+{
+    my Str $p = $dir.add('bogus-len.arrows').Str;
+    my Buf $b = $buf.clone;
+    # 扫描一遍：把第一个「像长度前缀、后面跟着可打印 ASCII」的位置改大。
+    # 简单粗暴的做法是直接翻转 metadata 里靠前的一个 4 字节小端值。
+    my Int $at = 0;
+    loop (my int $i = 12; $i + 8 < $b.elems; $i++) {
+        next unless $b[$i + 4] ~~ 0x20..0x7e;      # 后面是 ASCII
+        next unless $b[$i + 5] ~~ 0x20..0x7e;
+        $at = $i;
+        last;
+    }
+    ok $at > 0, 'found a plausible length prefix to corrupt';
+    $b.splice($at, 4, (0xFF, 0xFF, 0xFF, 0x7F));
+    $p.IO.spurt($b, :bin);
+    dies-ok { $d.read-arrow($p, :name<t>) },
+        'absurd string length raises instead of segfaulting';
+}
+
+done-testing;

@@ -409,6 +409,13 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.35.2**：读侧补齐坏文件防护（Gitee issue `IKXKJU`）。`read-arrow` /
+  `describe-arrow` 之前遇到损坏的 `.arrow` 会**段错误退出整个宿主进程**
+  （rc=139），Raku 的 `try` / `CATCH` 接不住——REPL 用户只要给一个坏文件
+  就能让宿主消失。根因在 `Arrow::IPC` 读侧按文件里给的偏移和长度直读原生
+  指针；依赖升到 `Arrow::IPC:ver<0.1.2+>`（每一次取字节都过边界断言，
+  file/stream 校验合并成一份），坏文件现在只会抛可捕获的异常。新增
+  `t/40-ipc-bounds.rakutest`（6 项）。
 - **v0.35.1**：修复 `ipc-buf` 对 `TIMESTAMP WITH TIME ZONE` 列产出非法
   FlatBuffers 字节流（Gitee issue `IKXKJW`，pyarrow `open_stream` 报
   `Invalid flatbuffers message`、`Arrow::IPC::decode-ipc` 段错误）。根因在
