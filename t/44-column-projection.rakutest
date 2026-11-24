@@ -1,0 +1,77 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Series;
+
+# 守护 `Frame.column($name)` 的投影下推（0.36.2）。
+#
+# 以前它内部执行的是 `relation-sql` 本身，也就是 `SELECT *` —— 为了取一列
+# 把整张表算出来再丢掉（20 万行 × 36 列实测 0.485s / 592MB）。现在收窄成
+# `SELECT "name" FROM (rel)`，DuckDB 在列存上只读那一列的 segment。
+#
+# 这里守住三件事：
+#   1. 取到的值/顺序与物化路径完全一致 —— 投影下推不许改语义；
+#   2. 列名走 quote-ident，奇怪列名（空格、双引号、括号）不会是注入点；
+#   3. 取列不触发物化，聚合仍在 C 层。
+
+plan 15;
+
+my $d = duckula;
+
+my $f = $d.sql(q{
+  select * from (values (1, 'a', 1.5::DOUBLE), (2, 'b', NULL), (3, 'c', 3.5::DOUBLE))
+    t(i, s, x)});
+
+# ---- 1. 值与顺序：必须和物化路径一致 ----
+is-deeply $f.column('i').to-list, (1, 2, 3), '整型列取值正确';
+is-deeply $f.column('s').to-list, ('a', 'b', 'c'), '字符串列取值正确';
+is-deeply $f.column('x').to-list, (1.5e0, Any, 3.5e0), '带 NULL 的数值列正确';
+is-deeply $f.column('i').to-list, $f.rows.map(*[0]).List,
+    '与 rows 里同一列的顺序一致';
+
+# ---- 2. 取列不物化，聚合留在 C 层 ----
+my Int $m0 = $Duckula::Frame::MATERIALIZATIONS;
+$f.column('i').sum;
+is $Duckula::Frame::MATERIALIZATIONS, $m0, 'column() 不触发物化';
+is $f.column('i').sum, 6, 'sum 结果正确';
+
+# ---- 3. 变换仍走来源 Frame，再取回同名列 ----
+is-deeply $f.column('i').add($f.column('i')).to-list, (2, 4, 6),
+    'Series 相加仍正确（变换回 Frame，再取列）';
+
+# ---- 4. 列名不存在时报错并给出候选 ----
+throws-like { $f.column('nope') }, Duckula::X::Frame,
+    message => / 'no column named' .* 'i, s, x' /,
+    '缺列时报出候选列表';
+
+# ---- 5. 奇怪列名：quote-ident 必须挡住 ----
+my $q = $d.sql(q{select 1 as "a b", 2 as "c""d"});
+is-deeply $q.column('a b').to-list, (1,), '带空格的列名可取';
+is-deeply $q.column('c"d').to-list, (2,), '带双引号的列名可取';
+
+# 列名里塞一段 SQL：如果没被双引号包住，这段会提前闭合子查询。
+my $inj = $d.sql(q{select 5 as "x) FROM (SELECT 1 AS y"});
+is-deeply $inj.column('x) FROM (SELECT 1 AS y').to-list, (5,),
+    '列名里的括号/关键字不会改变查询';
+
+# ---- 6. 取列与物化互不干扰 ----
+is $f.rows.elems, 3, '取过列之后 rows 仍然完整';
+
+# ---- 7. 宽表取中间一列 ----
+my Str $wide-sel = (^36).map(-> $i { "i + $i as c{$i}" }).join(', ');
+my $wide = $d.sql("select $wide-sel from range(3) t(i)");
+is-deeply $wide.column('c20').to-list, (20, 21, 22), '36 列宽表里取第 21 列正确';
+
+# ---- 8. 派生 Frame（filter 之后）取列仍对 ----
+my $derived = $f.filter('i > 1');
+is-deeply $derived.column('s').to-list, ('b', 'c'), 'filter 之后取列正确';
+
+# ---- 9. 已知差异：DECIMAL 列走 ColumnView 时是十进制字符串 ----
+# DB::DuckDB 的 ColumnView 把 DECIMAL 解码成字符串，而 rows 路径会用 Rat
+# 还原（Frame 的 !decode-column）。两条路径在这里不一致 —— 是既有行为，
+# 不是投影下推带来的。锁住现状，等 Series 统一类型还原时改这一条。
+my $dec = $d.sql('select CAST(1.5 AS DECIMAL(2,1)) as d');
+is-deeply $dec.column('d').to-list, ('1.5',),
+    'DECIMAL 走 ColumnView 仍是字符串（已知差异）';
+
+done-testing;

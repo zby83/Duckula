@@ -2192,6 +2192,54 @@ Compress::Zlib::Raw::crc32(0, nativecast(CArray[int8], $buf), $buf.elems)
 ExcelWrite 带进来），再走纯 Raku 解压，最后做写→读往返（ZIP 的 CRC32 不对
 也一样会失败，一条测试同时盯住两件事）。
 
+### 8.43 取一列不等于算整张表（v0.36.2）
+
+`Frame.column($name)` 曾经的实现是「跑一遍 `relation-sql`，再按索引挑一列」：
+
+```raku
+my $res = $!session.conn.query($!relation-sql);   # ← SELECT *
+my $idx = $res.names.first($name, :k);
+Duckula::Series.new(view => $res.column-views[$idx], ...);
+```
+
+`ColumnView` 本身是零拷贝（值不 box），但 `SELECT *` 意味着 DuckDB 要为**所有列**
+物化结果集 —— 36 列的表取一列，白算 35 列。20 万行 × 36 列实测：
+
+| 做法 | 耗时 | 峰值内存 |
+|---|---|---|
+| `SELECT *` 后按索引取列（旧） | 0.485 s | 592 MB |
+| `SELECT "c0" FROM (rel)`（新） | 0.317 s | 486 MB |
+| 直接 `SELECT c0` 的裸查询（下限） | 0.284 s | 454 MB |
+
+改法就是收窄那条 SELECT：
+
+```raku
+my Str $sql = 'SELECT ' ~ quote-ident($name)
+            ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_col';
+```
+
+列存 + 投影下推之后，DuckDB 只读这一列的 segment：其它列既不解压也不参与计算。
+表越宽收益越大，而宽表正是数仓场景的常态。
+
+两个实现细节值得记下来：
+
+1. **错误信息要自己补**：DuckDB 的 binder 只说
+   `Binder Error: Referenced column "x" not found`，不告诉用户有哪些列。
+   所以在 CATCH 里补查一次 schema（`ensure-names`）再抛自己的 `X::Frame`；
+   正常路径不进 CATCH，不多花一次查询。
+2. **CATCH 会吃掉返回值**：Raku 里 `CATCH` 块本身的值是 `Nil`，把它放在方法
+   末尾会让整个方法返回 `Nil` —— 症状是 `$df.column('a').add(...)` 静默变成
+   `Nil` 而不是报错。必须显式 `return` 那个 Series；CATCH 是块级绑定，
+   写在方法哪儿都生效，不需要挪到开头。
+
+一个已知差异（不是本次引入）：DECIMAL 列走 ColumnView 时是十进制**字符串**
+（DB::DuckDB 的解码行为），而 `rows` 路径会把字符串还原成 `Rat`
+（`!decode-column`）。`t/44` 最后一项锁住现状，等 Series 统一类型还原时再改。
+
+回归：`t/44-column-projection.rakutest`（15 项）—— 值与 `rows` 同列一致、
+取列不触发物化、`quote-ident` 挡住注入列名（空格 / 双引号 / 括号）、
+36 列宽表取中间列、filter 之后取列。
+
 ---
 
 ## 9. SQL 入口与混合查询

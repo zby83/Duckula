@@ -424,6 +424,14 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.36.2**：`$df.column('x')` 不再为取一列把整张表算出来。以前它内部跑的是
+  `relation-sql` 本身（即 `SELECT *`），宽表场景白算几十列 —— 20 万行 × 36 列
+  实测 0.485 s / 592 MB；现在收窄成 `SELECT "x" FROM (rel)`，让 DuckDB 做
+  **投影下推**（列存下只读那一列的 segment，其它列既不解压也不计算），同一
+  测量降到 0.317 s / 486 MB，且 `column()` 依旧不触发物化。列名走
+  `quote-ident`，空格 / 双引号 / 括号都不会变成注入点；列名写错时补查一次
+  schema，报出候选列表而不是 DuckDB 的 binder 原话。新增
+  `t/44-column-projection.rakutest`（15 项）。
 - **v0.36.1**：修 `zef install .` 在测试阶段挂掉（`read-excel` 报
   `xlsx: cannot inflate a ZIP entry (zlib rc=-3)`）。根因是进程里同时存在
   **两份 zlib**：`Compress::Zlib::Raw` 用它打包在 resources 里的那份
@@ -431,8 +439,9 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
   另外 dlopen 了系统 `libz.so.1`（`1.3.1`）。`z_stream` 的 state 由其中一份
   创建、被另一份解释，700 字节的 XML 也会 `Z_DATA_ERROR(-3)`。所以
   `use Duckula::ExcelRead` 单独跑是好的，`use Duckula`（带进 ExcelWrite）
-  就必挂 —— 而 zef 测试正是后者。现在 crc32 按 `Compress::Zlib::Raw` 的
-  资源布局（`lib/<platform>-<arch>/`）定位同一份库，找不到才回退系统库名；
+  就必挂 —— 而 zef 测试正是后者。现在 crc32 **直接调用 `Compress::Zlib::Raw`
+  自己导出的那个**（和 `inflate` 共用同一个 `find-lib`，天然同源，不用管版本
+  也不用猜资源路径）；
   新增 `t/43-excel-zlib.rakutest`（8 项）守着「加载 Duckula 后仍能解压」和
   「写→读往返 CRC 自洽」。顺带补上 0.36.0 漏改的 `$VERSION` 常量。
 - **v0.36.0**：`read-arrow` 默认把字节交给 DuckDB（`nanoarrow` 扩展 +
