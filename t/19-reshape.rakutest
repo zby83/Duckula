@@ -24,15 +24,15 @@ my $lists = $d.sql(q{select * from (values
 ) as t(id, x, y)});
 
 is-deeply rows($lists.explode('x')),
-    [[1, 10, '[a, b]'], [1, 20, '[a, b]'], [2, 30, '[c]'], [3, Any, '[]'], [4, Any, Any]],
-    'explode：单列展开，空列表与 NULL 各留一行 NULL';
+    [[1, 10, ('a', 'b').List], [1, 20, ('a', 'b').List], [2, 30, ('c',).List], [3, Any, ().List], [4, Any, Any]],
+    'explode：单列展开，空列表与 NULL 各留一行 NULL（嵌套列是 List 真值）';
 is-deeply $lists.explode('x').names.Array, <id x y>.Array,
     'explode：展开列保持原名';
 is-deeply lrows($lists.lazy.explode('x')), rows($lists.explode('x')),
     'explode：eager 与 lazy 结果一致';
 is-deeply rows($lists.explode('x', :!keep-empty)),
-    [[1, 10, '[a, b]'], [1, 20, '[a, b]'], [2, 30, '[c]']],
-    'explode(:!keep-empty)：空列表/NULL 不产生行（DuckDB 原生行为）';
+    [[1, 10, ('a', 'b').List], [1, 20, ('a', 'b').List], [2, 30, ('c',).List]],
+    'explode(:!keep-empty)：空列表/NULL 不产生行（嵌套列是 List 真值）';
 is-deeply rows($lists.explode(<x y>)),
     [[1, 10, 'a'], [1, 20, 'b'], [2, 30, 'c'], [3, Any, Any], [4, Any, Any]],
     'explode：多列按位置 zip，长度不齐补 NULL';

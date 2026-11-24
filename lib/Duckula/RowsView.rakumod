@@ -36,23 +36,30 @@ class Duckula::RowsView::Iterator does Iterator {
 #| Result 的「第一个 reader」，调过一次 Result 就被消耗 —— 所以
 #| Frame 只在 rows 第一次被调用时拿 column-views，之后一直复用缓存的 views。
 #|
-#| 类型还原：DB::DuckDB 1.3.1 的 ColumnView.at() / to-list() 对 HUGEINT
-#| 和 DECIMAL 仍返回字符串（补码扩展只修了内部表示）。RowsView 在构造时
-#| 扫一遍 view.type 记住哪些列需要 Rat、哪些需要 Int，!row() 里逐元素
-#| 按类型转换 —— 和 Frame.!decode-column 逻辑一致。
+#| 类型还原：标量列（DECIMAL/HUGEINT 等）在 RowsView 里逐元素做 Rat/Int 转换。
+#| **嵌套列**（LIST/STRUCT/MAP/ARRAY）需要 DB::DuckDB 1.4.0 的
+#| `ColumnView.to-list(:typed)` 才能拿到真值 — 标记 kind=3，全量解码时
+#| 一次性拿整列避免每行重复调。
 class Duckula::RowsView does Positional does Iterable {
     has $!result;
     has @!views;
     has Int $!n;
-    #| 每列的解码目标：0=原样，1=Int，2=Rat
+    #| 每列的解码目标：0=原样，1=Int，2=Rat，3=嵌套（需 :typed）
     has @!col-decode;
+    #| 全量 :typed 解码后的列式缓存（Array / List 时一次算完，之后复用）
+    has @!typed-cols;
+    has Bool $!typed-cached = False;
 
     submethod BUILD(:$!result, :@!views, Int :$!n) {
-        # 预先扫描每列的 type，决定解码目标：0=原样，1=Int，2=Rat
+        # 预先扫描每列的 type，决定解码目标
         @!col-decode = @!views.map(-> $v {
             my Str $t = ($v.type // '').Str.uc;
 
-            if $t.starts-with('DECIMAL') || $t.starts-with('NUMERIC') {
+            if $t.starts-with('LIST') || $t.starts-with('ARRAY')
+               || $t.starts-with('STRUCT') || $t.starts-with('MAP')
+               || $t.starts-with('UNION') || $t.starts-with('ENUM') {
+                3   # 嵌套：DB::DuckDB 1.4.0 ColumnView.to-list(:typed) 给真值
+            } elsif $t.starts-with('DECIMAL') || $t.starts-with('NUMERIC') {
                 2   # Rat
             } elsif $t.starts-with('UHUGEINT') || $t.starts-with('UBIGINT')
                    || $t.starts-with('UINTEGER') || $t.starts-with('USMALLINT')
@@ -68,6 +75,23 @@ class Duckula::RowsView does Positional does Iterable {
 
     #| 行数 —— 直接从 ColumnView 的元数据拿，不碰数据。
     method elems(--> Int) { $!n }
+
+    #| 全量 :typed 解码 —— 标量列 at() 逐元素 + 类型还原；
+    #| 嵌套列用 to-list(:typed) 一次拿整列真值。
+    method !materialize-typed() {
+        return if $!typed-cached;
+        @!typed-cols = @!views.kv.map(-> Int $ci, $v {
+            my $kind = @!col-decode[$ci];
+            if $kind == 3 {
+                # 嵌套：一次拿整列真值
+                $v.to-list(:typed).List;
+            } else {
+                # 标量：逐元素 at() + 类型还原
+                gather for ^$!n -> $i { take self!decode-val($v.at($i), $kind) }
+            }
+        });
+        $!typed-cached = True;
+    }
 
     #| 按位置取一行（Array）。
     multi method AT-POS(Int:D $i) { self!row($i) }
@@ -93,9 +117,14 @@ class Duckula::RowsView does Positional does Iterable {
 
     #| 全量解码成 Array of Array。只有 Array / List / .to-list / raku / gist 才触发。
     method Array(--> Array) {
+        self!materialize-typed();
         my @out;
         for ^$!n -> $i {
-            @out.push: self!row($i);
+            my @r;
+            for @!typed-cols.kv -> Int $ci, @col {
+                @r.push(@col[$i]);
+            }
+            @out.push: @r.Array;
         }
         @out;
     }
@@ -115,7 +144,7 @@ class Duckula::RowsView does Positional does Iterable {
 
     method Bool(--> Bool) { $!n > 0 }
 
-    #| 组装一行：逐列 view.at($i) + 按列类型转换。
+    #| 组装一行：标量列 view.at($i) + 类型还原；嵌套列从全量缓存取。
     #| Iterator 类通过公开方法调它（!row 是私有，跨类不可见）。
     method row-at(Int $i --> Array) { self!row($i) }
 
@@ -123,8 +152,14 @@ class Duckula::RowsView does Positional does Iterable {
         return [] unless @!views.elems;
         my @r;
         for @!views.kv -> Int $ci, $v {
-            my $raw = $v.at($i);
-            @r.push: self!decode-val($raw, @!col-decode[$ci]);
+            my $kind = @!col-decode[$ci];
+            if $kind == 3 {
+                # 嵌套列：全量缓存可能已算好，没算就先算
+                self!materialize-typed() unless $!typed-cached;
+                @r.push(@!typed-cols[$ci][$i]);
+            } else {
+                @r.push: self!decode-val($v.at($i), $kind);
+            }
         }
         @r.Array;
     }

@@ -151,14 +151,23 @@ class Duckula::Frame {
     }
 
     method !decode-column($v --> List) {
-        my List $vals = $v.to-list.List;
+        my Str $t = ($v.type // '').Str.uc;
 
-        my Str $t = ($v.type // '').Str;
+        # 嵌套类型（LIST/ARRAY/STRUCT/MAP/UNION/ENUM）—— DB::DuckDB 1.4.0
+        # 的 ColumnView.to-list(:typed) 返回真值（List/Hash），
+        # 默认路径仍是文本，向后兼容。
+        if $t.starts-with('LIST') || $t.starts-with('ARRAY')
+           || $t.starts-with('STRUCT') || $t.starts-with('MAP')
+           || $t.starts-with('UNION') || $t.starts-with('ENUM') {
+            return $v.to-list(:typed).List;
+        }
+
+        my List $vals = $v.to-list.List;
         return $vals unless looks-typed-numeric($t);
 
         # DECIMAL 走 Rat（精确），整数类走 Int。Raku 的 Int 没有位宽上限，
         # 128 位的 HUGEINT 也不会溢出。
-        my Bool $decimal = $t.uc.starts-with('DECIMAL');
+        my Bool $decimal = $t.starts-with('DECIMAL');
 
         # 注意别在 map 块里写 `return` —— 那会从整个方法返回。
         $vals.map(-> $x {
@@ -168,6 +177,27 @@ class Duckula::Frame {
                         !! ($x ~~ /^ '-'? \d+ $/             ?? $x.Int !! $x))
                 !! $x;
         }).List;
+    }
+
+    #| 列式接口 —— 每列一个完整数组，值是 DB::DuckDB 1.4.0 :typed 真值。
+    #| 给 Rakuish::Data::Duck 的 table-from-frame 用：省掉「行 → 列式转置」
+    #| 的中间步骤，嵌套列直接是 List/Hash。
+    method columns-typed(--> List) {
+        self!ensure-views;
+        die 'Frame.columns-typed: 无法获取 column-views' unless @!views.elems;
+        @!views.map(-> $v { self!decode-column($v) }).List;
+    }
+
+    #| 确保 column-views 缓存可用（RowsView 和 !materialize 都要调）。
+    method !ensure-views(--> Nil) {
+        return if @!views.elems;
+        if $!result {
+            @!views = $!result.column-views.List;
+        } else {
+            my $res = $!session.conn.query($!relation-sql);
+            @!views = $res.column-views.List;
+            $!result = $res;
+        }
     }
 
     #| 列名，顺序与 SELECT 输出一致。
