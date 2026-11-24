@@ -1876,6 +1876,33 @@ CRC32。原先是纯 Raku 逐字节循环：9.5MB 的 sheet XML 实测 **34.6 �
 （参考表也预转成 CSV 走 DuckDB 原生读取），与 ibis 版 44.5 秒相比更快，且
 结果逐字段零差异。
 
+### 8.35 read-excel 的 sheet XML 内存/时间炸弹（v0.34.0）
+
+`Duckula::ExcelRead` 原先走纯 Raku 解 OOXML：正则 `:g` 一次性为整张 sheet
+生成 Match 对象，85 万行的 sheet XML 解压后约 905MB，实测 3.7GB 内存 /
+4 分钟仍跑不完。v0.34.0 分两层处理：
+
+1. **兜底路径也改流式**：`shared-strings()` 与 `each-row()` 用手写 `index`
+   扫描替代正则 `:g`，逐行回调灌入临时表；`:all-varchar` 且带表头时只扫描
+   一遍，默认模式为类型推断扫描两遍，但不再把整张表驻留在 Raku 数组里。
+2. **大文件快路径**：探测带 `excel` 扩展的 Python duckdb，把 xlsx 先转 UTF-8
+   CSV，再由 DuckDB `read_csv` 建临时表。Windows mingw 版 DuckDB 没有 excel
+   扩展且官方仓库 404，但 Python wheel 自带；实测 142MB 输入转换 14.5 秒，
+   9.5MB / 18,525 行结果文件读取 1.89 秒。
+
+要点：
+- 解释器按 `DUCKULA_PYTHON` → `python` → `python3` → 本地已知路径探测，
+  probe 只做一次；`DUCKULA_XLSX_PY_DISABLE=1` 可完全关闭，回纯 Raku。
+- 阈值默认 5MB，`DUCKULA_XLSX_PY_MIN=0` 可强制走快路径便于测试。
+- 路径和 sheet 名通过 `sys.argv` 传入 Python，SQL 字面量在脚本内转义，
+  不把用户数据拼进 Python 源码；临时 CSV 在进程结束时清理。
+- `:all-varchar` 时 Python 侧也用 `read_xlsx(all_varchar=true)`，避免
+  `100` 变成 `100.0`；默认模式保留 DuckDB 推断，数值列与兜底同为 DOUBLE。
+- `our $LAST-READER` 记录最后一次是 `python-csv` 还是 `raku`，方便排障。
+
+回归：`t/28-io.rakutest` 新增 4 项强制快路径比对；Windows MoarVM 39 文件
+1537 项全绿，WSL MoarVM / rakupp 上 Python 不可用时自动跳过并仍全绿。
+
 ---
 
 ## 9. SQL 入口与混合查询

@@ -51,9 +51,10 @@ use Duckula::Session;
 #|   Arrow IPC 编解码拆到独立 Arrow::IPC 包，Duckula 只留类型映射与灌表（v0.32.0）
 #|   Expr helpers：sql-expr / case-when / least / greatest / coalesce /
 #|                isin-subquery / lag-default（v0.33.0）
+#|   read-excel 大文件走 Python duckdb 的 Excel→CSV 快路径，纯 Raku 仍兜底（v0.34.0）
 unit module Duckula;
 
-our $VERSION = '0.33.1';
+our $VERSION = '0.34.0';
 
 my Duckula::Session $default;
 

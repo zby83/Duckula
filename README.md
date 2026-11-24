@@ -409,6 +409,12 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.34.0**：`read-excel` 性能根治。大 xlsx 自动探测带 Excel 扩展的 Python
+  duckdb，先转 UTF-8 CSV 再交给 DuckDB `read_csv`；9.5MB / 18,525 行实测
+  **1.89 秒**（此前纯 Raku 解析 905MB sheet XML 约 4 分钟）。路径、表名都经
+  argv/SQL 转义传入，`:all-varchar`、`:sheet`、`:header` 语义与纯 Raku 兜底一致。
+  可用 `DUCKULA_PYTHON` 指定解释器、`DUCKULA_XLSX_PY_MIN` 调整阈值（0 强制）、
+  `DUCKULA_XLSX_PY_DISABLE=1` 关闭；`$LAST-READER` 记录实际路径。
 - **v0.33.1**：`to-excel` 性能。ZIP stored 模式的 CRC32 从纯 Raku 逐字节循环
   换成 zlib 原生调用（有 fallback），9MB sheet 的写出从 ~21 秒降到 ~2 秒；
   列字母改为预计算。85k→836k 行的 Excel→SQL→Excel 全流程实测 31 秒。

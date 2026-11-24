@@ -105,6 +105,34 @@ spurt $quoted, '[{"a":7}]';
     ok dies({ Duckula::ExcelRead::read-excel($d, $xlsx, :sheet<Nope>) }),
         '不存在的 sheet 报错';
 
+    # v0.34.0: 强制走 Python duckdb CSV 快路径，确认与纯 Raku 兜底完全一致。
+    # 没有带 excel 扩展的 Python 时跳过，不让 CI 因环境差异挂掉。
+    {
+        my $old-min = %*ENV<DUCKULA_XLSX_PY_MIN>;
+        %*ENV<DUCKULA_XLSX_PY_MIN> = '0';
+        LEAVE {
+            if $old-min.defined {
+                %*ENV<DUCKULA_XLSX_PY_MIN> = $old-min;
+            }
+            else {
+                %*ENV<DUCKULA_XLSX_PY_MIN>:delete;
+            }
+        }
+
+        my $fast = Duckula::ExcelRead::read-excel($d, $xlsx);
+        if $LAST-READER eq 'python-csv' {
+            is-deeply $fast.names, ('city', 'amount'), 'Python 快路径表头一致';
+            is-deeply $fast.rows, $raw.rows, 'Python 快路径默认类型/值与兜底一致';
+            my $fast-text = Duckula::ExcelRead::read-excel($d, $xlsx, :all-varchar);
+            is-deeply $fast-text.rows, $text.rows, 'Python 快路径 :all-varchar 与兜底一致';
+            my $fast-sheet = Duckula::ExcelRead::read-excel($d, $xlsx, :sheet<Sheet1>);
+            is-deeply $fast-sheet.rows, $raw.rows, 'Python 快路径 :sheet 与兜底一致';
+        }
+        else {
+            skip 'Python duckdb excel 扩展不可用，跳过快路径结果比对', 4;
+        }
+    }
+
     my Str $sql = Duckula::IO::excel-source-sql(:sheet(q[O'Brien]));
     ok $sql.contains(q[sheet = 'O''Brien']), 'sheet 名里的引号被转义';
     ok $sql.contains('read_xlsx(?, '), 'Excel 路径同样留绑定参数';

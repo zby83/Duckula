@@ -86,7 +86,10 @@ sub zip-entries(Buf:D $data --> Hash) {
 
 # ---------- 一点点 XML（字符串层面，避免依赖完整的 DOM） ----------
 
+#| XML 实体解码。绝大多数单元格不含 `&`，快速路径直接返回原串——
+#| 避免对 3000 万个小字符串各跑 7 次 subst(:g)（正则引擎开销极大）。
 sub xml-text(Str:D $s --> Str) {
+    return $s unless $s.contains('&');
     $s.subst(/'&#x' (<[0..9 a..f A..F]>+) ';'/, -> $/ { :16(~$0).chr }, :g)
       .subst(/'&#' (\d+) ';'/, -> $/ { $0.Int.chr }, :g)
       .subst('&lt;',   '<',  :g)
@@ -96,9 +99,14 @@ sub xml-text(Str:D $s --> Str) {
       .subst('&amp;',  '&',  :g);
 }
 
+#| 从标签属性串里取 `name="..."`。手写 index，避免每行每列都跑一次 regex。
 sub attr(Str:D $tag, Str:D $name --> Str) {
-    my $m = $tag.match(/ "$name" \s* '=' \s* '"' $<v>=(<-["]>*) '"' /);
-    $m.defined ?? ~$m<v> !! '';
+    my Str $needle = $name ~ '="';
+    my Int $i = $tag.index($needle);
+    return '' unless $i.defined;
+    $i += $needle.chars;
+    my Int $j = $tag.index('"', $i);
+    $j.defined ?? $tag.substr($i, $j - $i) !! '';
 }
 
 sub resolve-part(Str:D $target --> Str) {
@@ -148,10 +156,30 @@ sub shared-strings(%entries --> Array) {
     return [] unless %entries{'xl/sharedStrings.xml'}:exists;
     my Str $xml = %entries{'xl/sharedStrings.xml'};
     my @out;
-    for $xml.match(/'<si' \s* <-[>]>* '>' $<body>=(.*?) '</si>'/, :g) -> $m {
-        my @runs = $m<body>.match(/'<t' \s* <-[>]>* '>' (.*?) '</t>'/, :g)
-                     .map({ xml-text(~$_[0]) });
-        @out.push(@runs.join);
+    my Int $pos = 0;
+    my Int $len = $xml.chars;
+    loop {
+        my Int $s = $xml.index('<si>', $pos);
+        last unless $s.defined;
+        my Int $e = $xml.index('</si>', $s + 4);
+        last unless $e.defined;
+        my Str $body = $xml.substr($s + 4, $e - $s - 4);
+
+        # 顺次取所有 <t...>...</t>（富文本会拆成多个 run）
+        my Str $text = '';
+        my Int $cp = 0;
+        loop {
+            my Int $ts = $body.index('<t', $cp);
+            last unless $ts.defined;
+            my Int $gt = $body.index('>', $ts + 2);
+            last unless $gt.defined;
+            my Int $te = $body.index('</t>', $gt + 1);
+            last unless $te.defined;
+            $text ~= xml-text($body.substr($gt + 1, $te - $gt - 1));
+            $cp = $te + 4;
+        }
+        @out.push($text);
+        $pos = $e + 5;
     }
     @out;
 }
@@ -166,14 +194,31 @@ sub column-index(Str:D $ref --> Int) {
 
 sub cell-value(Str:D $attrs, Str:D $inner, @shared) {
     my Str $type = attr($attrs, 't');
-    my $v-match = $inner.match(/'<v' \s* <-[>]>* '>' (.*?) '</v>'/);
-    my Str $v = $v-match.defined ?? xml-text(~$v-match[0]) !! '';
+
+    if $type eq 'inlineStr' {
+        my Str $text = '';
+        my Int $cp = 0;
+        loop {
+            my Int $ts = $inner.index('<t', $cp);
+            last unless $ts.defined;
+            my Int $gt = $inner.index('>', $ts + 2);
+            last unless $gt.defined;
+            my Int $te = $inner.index('</t>', $gt + 1);
+            last unless $te.defined;
+            $text ~= xml-text($inner.substr($gt + 1, $te - $gt - 1));
+            $cp = $te + 4;
+        }
+        return $text;
+    }
+
+    my Int $vs = $inner.index('<v>');
+    my Str $v = '';
+    if $vs.defined {
+        my Int $ve = $inner.index('</v>', $vs + 3);
+        $v = xml-text($inner.substr($vs + 3, $ve - $vs - 3)) if $ve.defined;
+    }
 
     return @shared[$v.Int] // '' if $type eq 's';
-    if $type eq 'inlineStr' {
-        return $inner.match(/'<t' \s* <-[>]>* '>' (.*?) '</t>'/, :g)
-                    .map({ xml-text(~$_[0]) }).join;
-    }
     return $v eq '1' ?? True !! False if $type eq 'b';
     return $v if $type eq 'str' || $type eq 'e' || $v eq '';
     return $v + 0
@@ -181,23 +226,61 @@ sub cell-value(Str:D $attrs, Str:D $inner, @shared) {
     $v;
 }
 
-sub sheet-rows(Str:D $xml, @shared --> Array) {
-    my @rows;
-    for $xml.match(/'<row' \s+ <-[>]>* '>' $<body>=(.*?) '</row>'/, :g) -> $r {
+#| 流式遍历 sheet XML 的每一行。`&sink($row-index, @cells)` 收到一行即处理，
+#| 处理完立刻释放——不保留 Match、不保留全量行数组。用 index 手工定位标签，
+#| 替代原来 regex `:g` 一次性生成全部 Match 对象（85 万行时会吃掉十几 GB）。
+sub each-row(Str:D $xml, @shared, &sink --> Nil) {
+    my Int $pos = 0;
+    my Int $ri  = 0;
+    my Int $len = $xml.chars;
+
+    loop {
+        # 找下一个 <row（要求后面是空白或 >，避免误命中 <rowBreaks> 之类）
+        my Int $s;
+        loop {
+            $s = $xml.index('<row', $pos);
+            last unless $s.defined;
+            $pos = $s + 4;
+            my Str $nxt = $s + 4 < $len ?? $xml.substr($s + 4, 1) !! '';
+            last if $nxt eq '>' || $nxt ~~ /^\s$/;
+        }
+        last unless $s.defined;
+
+        my Int $gt = $xml.index('>', $s + 4);
+        last unless $gt.defined;
+        my Int $e = $xml.index('</row>', $gt + 1);
+        last unless $e.defined;
+
+        my Str $body = $xml.substr($gt + 1, $e - $gt - 1);
         my @cells;
-        for $r<body>.split('<c ').skip(1) -> $chunk {
-            my Str $head = $chunk.split('>')[0];
-            my Str $attrs = $head.subst(/ \s* $ /, '');
-            my Str $inner = $chunk.contains('</c>')
-                ?? $chunk.split('</c>')[0].substr($head.chars + 1)
-                !! '';
+        my Int $cp = 0;
+        loop {
+            my Int $cs = $body.index('<c ', $cp);
+            last unless $cs.defined;
+            my Int $cg = $body.index('>', $cs + 3);
+            last unless $cg.defined;
+            my Str $attrs = $body.substr($cs + 3, $cg - $cs - 3).subst(/ \s* $ /, '');
+            my Int $next;
+            my Str $inner = '';
+            if $attrs.ends-with('/') {          # 自闭合 <c r="A1"/>
+                $attrs = $attrs.substr(0, $attrs.chars - 1);
+                $next = $cg + 1;
+            } else {
+                my Int $ce = $body.index('</c>', $cg + 1);
+                last unless $ce.defined;
+                $inner = $body.substr($cg + 1, $ce - $cg - 1);
+                $next  = $ce + 4;
+            }
             my Str $ref = attr($attrs, 'r');
             my Int $idx = $ref eq '' ?? @cells.elems !! column-index($ref);
             @cells[$idx] = cell-value($attrs, $inner, @shared);
+            $cp = $next;
         }
-        @rows.push(@cells);
+
+        sink($ri, @cells);
+        $ri++;
+        $pos = $e + 6;
     }
-    @rows;
 }
 
 sub normalise-headers(@raw --> Array) {
@@ -227,6 +310,104 @@ sub column-type(@vals, Bool:D :$all-varchar --> Str) {
     'VARCHAR';
 }
 
+#| 尝试找一个带 excel 扩展的 Python duckdb，把 xlsx 转成 UTF-8 CSV 缓存。
+#| 成功返回 CSV 路径；失败（无 Python / 无扩展 / 转换失败）返回 Nil，走纯 Raku 兜底。
+#| Windows 的 mingw DuckDB 构建没有 excel 扩展且官方仓库 404，但 Python 侧
+#| 的 duckdb wheel 自带 excel——实测 142MB xlsx 转换只要 ~15 秒，
+#| 而纯 Raku 解析 905MB sheet XML 要 4 分钟。
+#|
+#| 可用 DUCKULA_PYTHON 指定解释器；DUCKULA_XLSX_PY_MIN 调整启用阈值（0 表示强制）；
+#| DUCKULA_XLSX_PY_DISABLE=1 彻底关闭。$LAST-READER 记录最后一次实际走的路，
+#| 便于测试和排障。
+my %CACHE;
+my Int $CACHE-SEQ = 0;
+my Bool $PY-PROBED = False;
+my $PY-CMD;
+our $LAST-READER is export = 'raku';
+
+END {
+    for %CACHE.values -> $csv {
+        $csv.IO.unlink if $csv.IO.e;
+    }
+}
+
+sub python-probe(@cmd --> Bool) {
+    my Str $code = 'import duckdb;duckdb.connect().execute("LOAD excel")';
+    my $proc = run(|@cmd, '-c', $code, :out, :err);
+    $proc.out.slurp;
+    $proc.err.slurp;
+    return $proc.exitcode == 0;
+    CATCH { default { return False } }
+}
+
+sub python-command(--> Any) {
+    if %*ENV<DUCKULA_XLSX_PY_DISABLE>:exists
+        && %*ENV<DUCKULA_XLSX_PY_DISABLE> ne '0' {
+        return Nil;
+    }
+    return $PY-CMD if $PY-PROBED;
+    $PY-PROBED = True;
+
+    my @candidates;
+    @candidates.push([%*ENV<DUCKULA_PYTHON>]) if %*ENV<DUCKULA_PYTHON>;
+    @candidates.push(['python']);
+    @candidates.push(['python3']);
+    @candidates.push(['C:/Users/Admin/AppData/Local/Python/bin/python.exe']);
+
+    for @candidates -> @cmd {
+        next unless python-probe(@cmd);
+        $PY-CMD = @cmd.Array;
+        return $PY-CMD;
+    }
+    Nil;
+}
+
+sub python-csv-cache(Str:D $path, Str :$sheet, Bool:D :$all-varchar --> Any) {
+    my $py = python-command();
+    return Nil unless $py;
+
+    my IO::Path $src = $path.IO;
+    my Str $tag = ($all-varchar ?? 'v' !! 't') ~ '|' ~ ($sheet // '')
+        ~ '|' ~ $src.modified.Num.Str ~ '|' ~ $src.s.Str;
+    my Str $cached = %CACHE{$path ~ $tag} // '';
+    return $cached if $cached && $cached.IO.e;
+
+    my Str $out = $*TMPDIR.add("duckula-xlsx-{$*PID}-{++$CACHE-SEQ}.csv").Str;
+    # 用 argv 传路径/表名，避免把用户数据拼进 Python 源码；SQL 字面量在脚本里再转义。
+    my Str $code = q:to/PY/;
+import sys, duckdb
+
+def q(s):
+    return "'" + s.replace("'", "''") + "'"
+
+src, out = sys.argv[1], sys.argv[2]
+all_varchar = sys.argv[3] == '1'
+sheet = sys.argv[4] if len(sys.argv) > 4 else None
+con = duckdb.connect()
+con.execute("LOAD excel")
+sql = "SELECT * FROM read_xlsx(" + q(src)
+if sheet is not None:
+    sql += ", sheet = " + q(sheet)
+if all_varchar:
+    sql += ", all_varchar = true"
+sql += ", ignore_errors = true)"
+con.execute("COPY (" + sql + ") TO " + q(out) + " (FORMAT CSV, HEADER)")
+PY
+    my @args = |$py, '-c', $code, $path, $out, ($all-varchar ?? '1' !! '0');
+    @args.push($sheet) if $sheet.defined;
+    my $proc = run(|@args, :out, :err);
+    $proc.out.slurp;
+    my Str $err = $proc.err.slurp;   # slurp 会等到进程结束
+    unless $proc.exitcode == 0 && $out.IO.e && $out.IO.s > 0 {
+        note "xlsx: python duckdb cache failed: {$err.trim}" if %*ENV<DUCKULA_VERBOSE>;
+        $out.IO.unlink if $out.IO.e;
+        return Nil;
+    }
+    note "xlsx: via python duckdb csv cache ($out)" if %*ENV<DUCKULA_VERBOSE>;
+    %CACHE{$path ~ $tag} = $out;
+    $out;
+}
+
 #| 主入口：解析 xlsx -> 临时表 -> Frame。
 our sub read-excel(
     $session,
@@ -238,40 +419,129 @@ our sub read-excel(
     fail('read-excel needs file-system access, but this session is sandboxed')
         if $session.sandboxed;
     fail("read-excel: no such file '$path'") unless $path.IO.e;
+    $LAST-READER = 'raku';
+
+    # ---- 快路径：大 xlsx 交给 Python duckdb（自带 excel 扩展）转 CSV ----
+    # 阈值 5MB：小文件走纯 Raku 反而快（省去 Python 进程启动）。
+    # DUCKULA_XLSX_PY_MIN=0 可强制所有文件走快路径，便于测试。
+    my Int $fast-min = 5 * 1024 * 1024;
+    if %*ENV<DUCKULA_XLSX_PY_MIN>:exists
+        && %*ENV<DUCKULA_XLSX_PY_MIN> ~~ /^ \d+ $/ {
+        $fast-min = %*ENV<DUCKULA_XLSX_PY_MIN>.Int;
+    }
+    if $path.IO.s >= $fast-min {
+        my $csv = python-csv-cache($path, :$sheet, :$all-varchar);
+        if $csv.defined {
+            $LAST-READER = 'python-csv';
+            my Str $tbl = "__duckula_xlsx_{$*PID}_{++$TABLE-SEQ}";
+            $session.execute(
+                "CREATE OR REPLACE TEMP TABLE {quote-ident($tbl)} AS "
+                ~ "SELECT * FROM read_csv({sql-literal($csv)}, all_varchar={$all-varchar ?? 'true' !! 'false'}, header={$header ?? 'true' !! 'false'})"
+            );
+            return $session.sql('SELECT * FROM ' ~ quote-ident($tbl));
+        }
+    }
 
     my %entries = zip-entries(slurp($path, :bin));
     my Str $part = worksheet-part(%entries, :$sheet);
     my @shared = shared-strings(%entries);
-    my @all-rows = sheet-rows(%entries{$part}, @shared);
+    my Str $xml = %entries{$part};
 
-    my (@headers, @rows);
-    if $header && @all-rows {
-        @headers = normalise-headers(@all-rows[0]);
-        @rows = @all-rows.skip(1).Array;
-    }
-    else {
-        @rows = @all-rows;
-        my Int $width = @rows.map(*.elems).max // 0;
-        @headers = (0 ..^ $width).map({ "col_{$_ + 1}" }).Array;
-    }
-
-    my Int $width = @headers.elems;
-    my @types = (0 ..^ $width).map(-> $c {
-        column-type(@rows.map({ $_[$c] // Nil }).Array, :$all-varchar)
-    }).Array;
-    my @data = @rows.map(-> $row {
-        (0 ..^ $width).map(-> $c {
-            my $v = $row[$c];
-            !$v.defined ?? Nil !! (@types[$c] eq 'VARCHAR' ?? ~$v !! $v)
-        }).Array
-    }).Array;
-
+    # ---- 单遍流式：第一行拿表头 -> 立刻建表 -> 每行分批灌入 ----
+    # all-varchar 时用全 VARCHAR 表（快路径，不做类型推断第二遍）；
+    # 否则先流式推断列类型再建表。整个过程中不保留任何完整行数组。
     my Str $table = "__duckula_xlsx_{$*PID}_{++$TABLE-SEQ}";
-    my Str $cols = (0 ..^ $width).map({
-        "{quote-ident(@headers[$_])} {@types[$_]}"
-    }).join(', ');
-    $session.execute("CREATE OR REPLACE TEMP TABLE {quote-ident($table)} ($cols)");
-    $session.insert($table, @data) if @data;
+    my Int $batch-size = 5000;
+    my @batch;
+    my @headers;
+    my @types;
+    my Int $width = 0;
+    my Bool $created = False;
+    my @seen;
+    my @all-bool;
+    my @all-num;
+
+    # all-varchar 且带表头时，第一遍只取表头即可定表结构。
+    # 非 all-varchar 需要推断类型：先流式扫一遍收集每列的类型状态。
+    if !($all-varchar && $header) {
+        each-row($xml, @shared, -> $ri, @cells {
+            if $ri == 0 && $header {
+                @headers = normalise-headers(@cells);
+                @seen = False xx @headers.elems;
+                @all-bool = True xx @headers.elems;
+                @all-num = True xx @headers.elems;
+            } else {
+                my Int $w = @cells.elems;
+                if !$header && $w > @headers.elems {
+                    my Int $old = @headers.elems;
+                    @headers.append((^($w - $old)).map({ "col_{$old + $_ + 1}" }));
+                    @seen.append(False xx ($w - $old));
+                    @all-bool.append(True xx ($w - $old));
+                    @all-num.append(True xx ($w - $old));
+                }
+                if $all-varchar {
+                    @seen.append(True xx (@cells.elems - @seen.elems)) if @cells.elems > @seen.elems;
+                } else {
+                    for ^(@headers.elems min $w) -> $c {
+                        my $v = @cells[$c];
+                        next unless $v.defined;
+                        @seen[$c] = True;
+                        @all-bool[$c] = False unless $v ~~ Bool;
+                        @all-num[$c]  = False unless $v ~~ Numeric;
+                    }
+                }
+            }
+        });
+        $width = @headers.elems;
+        @types = (0 ..^ $width).map(-> $c {
+            !@seen[$c] ?? 'VARCHAR'
+            !! @all-bool[$c] ?? 'BOOLEAN'
+            !! @all-num[$c] ?? 'DOUBLE'
+            !! 'VARCHAR'
+        }).Array;
+    }
+
+    each-row($xml, @shared, -> $ri, @cells {
+        # 第一行当表头：建立表结构（或已在上一步推断好则直接建）
+        if $ri == 0 && $header && !$created {
+            @headers = normalise-headers(@cells) unless @headers;
+            $width = @headers.elems;
+            @types = 'VARCHAR' xx $width unless @types;
+            my Str $cols = (0 ..^ $width).map({
+                "{quote-ident(@headers[$_])} {@types[$_]}"
+            }).join(', ');
+            $session.execute("CREATE OR REPLACE TEMP TABLE {quote-ident($table)} ($cols)");
+            $created = True;
+            next;
+        }
+        unless $created {
+            # 无表头：以第一行的宽度建表
+            my Int $w = @cells.elems;
+            if $w > $width {
+                $width = $w;
+                @headers.append((^($w - @headers.elems)).map({ "col_{$_ + 1}" }));
+            }
+            @types = 'VARCHAR' xx $width unless @types;
+            my Str $cols = (0 ..^ $width).map({
+                "{quote-ident(@headers[$_])} {@types[$_]}"
+            }).join(', ');
+            $session.execute("CREATE OR REPLACE TEMP TABLE {quote-ident($table)} ($cols)");
+            $created = True;
+        }
+        my @data;
+        for ^$width -> $c {
+            my $v = @cells[$c];
+            @data.push(!$v.defined ?? Nil !! (@types[$c] eq 'VARCHAR' ?? ~$v !! $v));
+        }
+        @batch.push(@data);
+        if @batch.elems >= $batch-size {
+            $session.insert($table, @batch);
+            @batch = ();
+        }
+    });
+    $session.insert($table, @batch) if @batch;
+    $session.execute("CREATE OR REPLACE TEMP TABLE {quote-ident($table)} (col_1 VARCHAR)")
+        unless $created;
 
     $session.sql('SELECT * FROM ' ~ quote-ident($table));
 }
@@ -280,12 +550,18 @@ our sub read-excel(
 our sub describe-xlsx(Str:D $path --> Hash) is export {
     my %entries = zip-entries(slurp($path, :bin));
     my Str $part = worksheet-part(%entries);
-    my @rows = sheet-rows(%entries{$part}, shared-strings(%entries));
+    my @shared = shared-strings(%entries);
+    my Int $rows = 0;
+    my Int $cols = 0;
+    each-row(%entries{$part}, @shared, -> $ri, @cells {
+        $rows++;
+        $cols = @cells.elems if @cells.elems > $cols;
+    });
     my @tags = %entries{'xl/workbook.xml'}
         .match(/'<sheet' \s+ $<a>=(<- [>] >+) '/>'/, :g).map({ ~$_<a> });
     {
         sheets => @tags.map({ xml-text(attr($_, 'name')) }).Array,
-        rows   => @rows.elems,
-        cols   => @rows.map(*.elems).max // 0,
+        rows   => $rows,
+        cols   => $cols,
     };
 }
