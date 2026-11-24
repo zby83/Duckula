@@ -18,13 +18,26 @@
 | 仓库 | `C:\Users\Admin\duckula`（git bash 里 `~/duckula`） |
 | WSL 镜像 | `~/duckula`（Ubuntu，**需手动同步，不自动跟随**） |
 | 远端 | `https://gitee.com/skyter10086/duckula.git`，分支 `master` |
-| HEAD | `200e2a7 perf(frame): column() 只查那一列（0.36.2）` |
+| HEAD | `872a62f docs: 交接说明（HANDOFF.md）` |
 | 版本链 | 0.35.3 `63b6517` → 0.35.4 `9478756` → 0.35.5 `303c759` → 0.36.0 `8119335` → 0.36.1 `45b8878` → 0.36.2 `200e2a7` |
 
 **约定（作者明确要求，别破）**：每次改动都递增 `META6.json` + `lib/Duckula.rakumod`
 里的 `$VERSION`（这俩漏一个就会出现"装的还是老版本"）；README 的「状态」段加一条；
 `ARCHITECTURE.md` 加一节（现有最后一节是 §8.43，接着往下编 §8.44）。
 推送后单独核对 `git rev-parse HEAD` 与 `git rev-parse origin/master`。
+
+### 另有一份交接，先看它再动手
+
+`C:/Users/Admin/rakuish/docs/HANDOFF-2026-11-24-arrow.md`（2026-11-24 18:40 写的，
+覆盖面是 **Rakuish + DB::DuckDB + Duckula 三仓库的 Arrow 数据通路**）。两份不冲突，
+但**重叠在一处**，动手前务必对齐：
+
+- 那份的"唯一待办：C data 逐层读旁路"要解决的瓶颈，就是本文 §2 的 `Frame.rows`
+  物化（50 万行 `.arrow` 13.1 s 里有 ≈6 s 花在 `Frame.rows`）；
+- 它走的是「从 `Result` 的 ColumnView 按列直接读 C 数据、绕开行 Hash」；本文 §2 走的是
+  「让 `rows` 惰性化」。**同一个病，两种药 —— 选一种，别两条线并行改**。
+- 它里面写的 Duckula 基线（`200e2a7` / 43 文件 1616 项）是 18:40 时点的快照，已过期：
+  现在是 `872a62f` / **45 文件 1639 项**。
 
 ---
 
@@ -250,6 +263,8 @@ README.md                        面向用户；「状态」段按版本倒序�
    推 gitee。（半小时内可收工，先把正确性欠账还掉。）
 2. **§2 P1**：`rows` 惰性化，先做 Arrow chunk 批量解码（2048 行/批），用
    `MATERIALIZATIONS` 之外的指标验证（峰值内存 + `rows.elems` 后是否真的只解了这些行）。
+   ⚠️ 动手前先和跨仓库那份交接的 §4（C data 逐层读）对齐 —— 两者治同一个病，
+   选一条做到底，不要并行。
 3. **§3 P2**：解码器抽公共，Series 跟上。
 4. **§4 P3**：WSL 段错误，看情况报上游。
 
