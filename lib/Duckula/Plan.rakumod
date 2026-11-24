@@ -165,9 +165,14 @@ class Duckula::Plan::Query is export {
     #| `SELECT * FROM (…)`。
     has Str $.passthrough;
 
-    #| 已经投影过 / 分过组：再往这一层塞 WHERE 就会引用不到下层的列名，
-    #| 只能先把这一层物化成子查询。
-    method locked(--> Bool) { @($!select).elems > 0 || @($!group).elems > 0 }
+    #| 已经投影过 / 分过组 / 截过：再往这一层塞 WHERE / ORDER BY 就会改变
+    #| 语义 —— SQL 执行顺序是 FROM → WHERE → GROUP BY → ORDER BY → LIMIT，
+    #| LIMIT 之后再来的 WHERE 会变成"先 WHERE 后 LIMIT"，把全表筛完再取 N 行。
+    #| 所以 limit/offset 也必须是屏障。
+    method locked(--> Bool) {
+        @($!select).elems > 0 || @($!group).elems > 0
+        || $!limit.defined || $!offset.defined
+    }
 
     method !has-clauses(--> Bool) {
         @($!select).elems || @($!where).elems || @($!group).elems
@@ -266,8 +271,9 @@ multi sub plan-query(Duckula::Plan::Aggregate $p --> Duckula::Plan::Query) {
 
     # WHERE 能合并（这正是计划树最值的地方：filter + group-by 待在同一层），
     # 但投影 / 分组 / 排序 / 截断都不行 —— 聚合必须在它们之后。
-    $q = materialize($q)
-        if $q.locked || @($q.order).elems || $q.limit.defined || $q.offset.defined;
+    # 现在 limit/offset 也加进 locked 了，这里只额外看 order（Sort 必须在
+    # Aggregate 外层，ORDER BY 在 GROUP BY 之后是 SQL 语法决定的）。
+    $q = materialize($q) if $q.locked || @($q.order).elems;
 
     Duckula::Plan::Query.new(
         from   => $q.from,
