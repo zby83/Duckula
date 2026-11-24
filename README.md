@@ -319,9 +319,9 @@ say $df.applymap(-> $v { $v * 2 }).rows;               # 逐元素映射
 say $df.set-index('id').verify_integrity;              # 重复标签报错，唯一返回 True
 say $df.set-index('id').reindex(1, 9, :fill(-1)).rows; # 缺失行补值
 
-# 32. Arrow IPC 在 rakupp 上也可用（v0.31.1）
+# 32. Arrow IPC（v0.31.1）
 $df.arrow.write-ipc('out.arrow');        # C Data Interface → IPC 字节
-say $d.read-arrow('out.arrow').rows;     # 自往返； rakupp 下同样成立
+say $d.read-arrow('out.arrow').rows;     # 自往返
 
 # 33. Expr helpers（v0.33.0）：片段仍带列名白名单 / 窗口锚定
 use Duckula::Expr;
@@ -409,6 +409,16 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.35.4**：`shape` / `size` / `empty` 彻底摆脱「数一次就搬一次表」。
+  这三个本来就是 `elems` 的包装（`shape` = `(elems, names.elems)`、
+  `size` = `elems × 列数`、`empty` = `elems == 0`），v0.35.3 之后它们跟着
+  变便宜；本次再把 `empty` 拆出来单独做**存在性探测**——它只关心「有没有行」，
+  不需要那个数字，因此走 `SELECT 1 ... LIMIT 1` 而不是 `count(*)`：
+  Parquet 只读一个 row group、CSV 只扫第一个 chunk，亿级关系上差别是「探一行」
+  和「数完」的区别。`info` 本来就只发 count 查询（不物化），未改。
+  诊断探针实测五种形状（`range(20 万)` / values / `head(0)` / 全滤掉 /
+  group-by）`shape`+`size`+`empty`+`elems` 一次跑完 **物化计数 +0**；
+  `gist` 仍是全量物化（下一步按 pandas 截断）。`t/41` 扩到 30 项。
 - **v0.35.3**：`$df.elems` 不再物化整张表。此前 `elems`（以及 `shape` /
   `empty` / `size`）走的是 `self!materialize; @!rows.elems`——为了数一个行数，
   先把全部行经 ColumnView 解码成 Raku Array-of-Array，86 万行 × 36 列就是
@@ -418,7 +428,7 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
   用它在 values / range(20 万) / filter / group-by / join / 空表 / 全 NULL
   七种形状上断言「取行数不搬数据」（24 项）。实测 100 万行 × 4 列：
   `rows.elems` 12.29 s → `elems` 0.055 s。顺带修掉 `Write::count-rows`
-  （`to-parquet` / `to-csv` / `to-table` 的返回值）的 rakupp 旧账：裸
+  （`to-parquet` / `to-csv` / `to-table` 的返回值）的旧账：裸
   `count(*)` 的 `.value` 在 nullable BIGINT 上会偶发读成 0，改用
   `CAST(... AS VARCHAR)` 中转。
 - **v0.35.2**：读侧补齐坏文件防护（Gitee issue `IKXKJU`）。`read-arrow` /
@@ -663,6 +673,9 @@ for f in t/*.rakutest; do raku -Ilib "$f"; done            # 全部回归
 ```bash
 zef install .
 ```
+
+**后端要求**：Rakudo + MoarVM。本包依赖 `Alien::Libduckdb` 拉原生库，
+rakupp 上装不上，不在支持范围（验证只在 Windows / WSL 两个 MoarVM 环境跑）。
 
 ## 文档
 

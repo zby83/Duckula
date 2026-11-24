@@ -64,4 +64,20 @@ is $empty.empty, True, '空表 empty = True';
 my $nulls = $d.sql('select * from (values (NULL::BIGINT), (NULL::BIGINT)) t(x)');
 is $nulls.elems, 2, '全 NULL 列的行数照样数得出来';
 
+# empty 只要"存在性"，不要那个数字：内部是 `LIMIT 1` 探一行，不是 count(*)。
+my $wide = $d.sql('select range::BIGINT as i from range(200000)');
+is $wide.empty, False, '20 万行的 empty = False';
+is mat() - $m0, 1, 'empty 不物化';
+
+# 物化过的 Frame 直接看内存里的行（别再多查一次，也别算反）。
+my $mat1 = $d.sql('select * from (values (1), (2)) t(x)');
+$mat1.rows;
+is $mat1.empty, False, '物化后 empty = False';
+is $mat1.elems, 2, '物化后 elems = 2';
+
+my $mat0 = $d.sql('select 1 as x where false');
+$mat0.rows;
+is $mat0.empty, True, '物化后空表 empty = True';
+is $mat0.elems, 0, '物化后空表 elems = 0';
+
 done-testing;

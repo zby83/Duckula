@@ -1415,7 +1415,19 @@ class Duckula::Frame {
     method size(--> Int) { self.elems * self.names.elems }
 
     #| pandas 的 `DataFrame.empty`：没有行或没有列。
-    method empty(--> Bool) { self.elems == 0 || self.names.elems == 0 }
+    #|
+    #| 行有无只需要**存在性**，不需要那个数字 —— 所以这里不数整张表，而是把
+    #| 关系截成 `LIMIT 1` 探一行：扫到第一行就停（Parquet 读一个 row group、
+    #| CSV 读一个 chunk），而 `elems` 的 `count(*)` 在 CSV 上是要扫完的。
+    #| 已经物化过的 Frame 直接看内存里的行。
+    method empty(--> Bool) {
+        return True if self.names.elems == 0;
+        return @!rows.elems == 0 if $!materialized;
+
+        my Str $q = 'SELECT 1 AS ' ~ quote-ident('__duckula_one')
+                  ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_probe LIMIT 1';
+        $!session.conn.query($q).arrays.elems == 0;
+    }
 
     #| where / mask 共用的逐列条件替换。条件为 Expr 时走列名白名单；
     #| 为字符串片段时走 Guard；为 Series 时要求来自同一个 Frame。

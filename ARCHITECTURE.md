@@ -1979,7 +1979,7 @@ method elems(--> Int) {
     return @!rows.elems if $!materialized;          # 已物化：数内存里的行
     my Str $q = 'SELECT CAST(count(*) AS VARCHAR) AS "__duckula_n"'
               ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_count';
-    $!session.conn.query($q).arrays.List[0][0].Int;
+    $!session.conn.query($q).value.Int;
 }
 ```
 
@@ -2010,8 +2010,39 @@ method elems(--> Int) {
 改成与 `elems` / `info` 同一套 `CAST(count(*) AS VARCHAR)` + `.value.Int` 后
 两端稳定。教训：**内部计数一律走 VARCHAR 中转**，别赌 nullable BIGINT 的位图。
 
-回归：`t/41-elems-count.rakutest`（24 项）覆盖 values / range(20 万) /
-filter / group-by / join / 空表 / 全 NULL 列，逐个断言物化计数不增。
+回归：`t/41-elems-count.rakutest`（30 项）覆盖 values / range(20 万) /
+filter / group-by / join / 空表 / 全 NULL 列 / 物化后再问，逐个断言物化计数不增。
+
+### 8.39 `empty` 要的是「存在性」，不是那个数字（v0.35.4）
+
+`shape` / `size` / `empty` 本来是 `elems` 的薄包装，§8.38 之后一起变便宜：
+
+| 入口 | 实际计算 | 数据搬运 |
+|---|---|---|
+| `shape` | `(elems, names.elems)` | 无（`names` 走 `LIMIT 0` 或 schema 缓存） |
+| `size` | `elems × 列数` | 无 |
+| `empty` | v0.35.3：`elems == 0` | 无，但要数完整个关系 |
+| `empty` | v0.35.4：`SELECT 1 … LIMIT 1` | 无，只探一行 |
+
+`count(*)` 在 Parquet 上是元数据（只看 footer），在 CSV 上却要扫完 —— 而
+`empty` 只需要知道「有没有第一行」。所以把它从 `elems` 里拆出来：
+
+```raku
+method empty(--> Bool) {
+    return True if self.names.elems == 0;        # 没有列也是空（pandas 语义）
+    return @!rows.elems == 0 if $!materialized;  # 已物化就看内存
+    my Str $q = 'SELECT 1 AS "__duckula_one"'
+              ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_probe LIMIT 1';
+    $!session.conn.query($q).arrays.elems == 0;
+}
+```
+
+Parquet 只读一个 row group、CSV 只扫第一个 chunk；亿级关系上这是「探一行」
+和「数完」的区别。`info` 不受影响 —— 它要每列 non-null 数，必须真扫一遍，本来
+就是 count 查询、从不物化。
+
+剩下的全量物化入口只有 `gist`（REPL 里 `say $df` 会把 86 万行全解出来刷屏），
+按 pandas/Polars 截断是下一步。
 
 ---
 
@@ -2287,7 +2318,11 @@ v0.20.0 完成阶段 14：Series 的运算与统计也齐了。
 > 消费者存在，字节流已覆盖它唯一的实际用途）、`FixedSizeList` / `Union` /
 > `RunEndEncoded` 的读入。
 
-每阶段都要有 `t/` 下的回归测试，双后端（MoarVM / rakupp）都要跑。
+每阶段都要有 `t/` 下的回归测试，在 Windows 与 WSL 两个 MoarVM 环境各跑一遍。
+
+**后端范围**：只支持 MoarVM。rakupp 装不上本包（`Alien::Libduckdb` 的原生库
+与 DB::DuckDB 的 NativeCall 用法在那边跑不通），因此不再是验证矩阵的一员 ——
+新代码不要为 rakupp 做兼容取舍；历史章节里那些 rakupp 记录只当排查笔记看。
 
 ---
 
