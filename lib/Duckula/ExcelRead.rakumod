@@ -5,11 +5,12 @@ use Duckula::X::Frame;
 
 #| 不依赖 DuckDB excel 扩展的最小 XLSX 读取器（兜底路径）。
 #|
-#| Windows 的 windows_amd64_mingw 构建在官方扩展仓库里没有 excel 扩展，
-#| `INSTALL excel` 会 404；这种情况下 read-excel 走这里。支持的是日常表格
-#| 的公共子集：sharedStrings / inlineStr / 数字 / 布尔 / 公式结果，首行
-#| 作表头。样式、日期格式、合并单元格不解析——日期会像 Excel 内部那样
-#| 是序号。需要完整语义时请用带 excel 扩展的 DuckDB 构建。
+#| 正常路径由 `Session.read-excel` 直接走 DuckDB 原生 `read_xlsx`（v2.0.0
+#| 官方 windows_amd64 构建带 excel 扩展，实测 9.5MB / 18525 行约 1.1 秒）。
+#| 只有当前连接确实没有 excel 扩展时才进这里。支持日常表格的公共子集：
+#| sharedStrings / inlineStr / 数字 / 布尔 / 公式结果，首行作表头。样式、
+#| 日期格式、合并单元格不解析——日期会像 Excel 内部那样是序号。需要完整
+#| 语义时请用带 excel 扩展的 DuckDB 构建。
 #|
 #| 解出来的行会灌进一张连接级临时表，然后像 read-arrow 一样返回指向
 #| 那张表的 Frame：后续算子仍然由 DuckDB 执行。
@@ -310,13 +311,16 @@ sub column-type(@vals, Bool:D :$all-varchar --> Str) {
     'VARCHAR';
 }
 
-#| 尝试找一个带 excel 扩展的 Python duckdb，把 xlsx 转成 UTF-8 CSV 缓存。
+#| 可选加速：找一个带 excel 扩展的 Python duckdb，把 xlsx 转成 UTF-8 CSV 缓存。
 #| 成功返回 CSV 路径；失败（无 Python / 无扩展 / 转换失败）返回 Nil，走纯 Raku 兜底。
-#| Windows 的 mingw DuckDB 构建没有 excel 扩展且官方仓库 404，但 Python 侧
-#| 的 duckdb wheel 自带 excel——实测 142MB xlsx 转换只要 ~15 秒，
-#| 而纯 Raku 解析 905MB sheet XML 要 4 分钟。
 #|
-#| 可用 DUCKULA_PYTHON 指定解释器；DUCKULA_XLSX_PY_MIN 调整启用阈值（0 表示强制）；
+#| v0.35.0 起 **默认关闭**：DuckDB 2.0.0 官方构建自带原生 read_xlsx，比
+#| Python 快且不引入外部依赖，正常路径根本不会进这个模块。只有在确实没有
+#| excel 扩展、又必须读超大 xlsx 时，才需要显式开启本加速（纯 Raku 解析
+#| 905MB sheet XML 要 4 分钟，Python duckdb 约 15 秒）。
+#|
+#| 开关：DUCKULA_XLSX_PY=1 开启；DUCKULA_PYTHON 指定解释器；
+#| DUCKULA_XLSX_PY_MIN 调整启用阈值（0 表示强制）；
 #| DUCKULA_XLSX_PY_DISABLE=1 彻底关闭。$LAST-READER 记录最后一次实际走的路，
 #| 便于测试和排障。
 my %CACHE;
@@ -345,6 +349,10 @@ sub python-command(--> Any) {
         && %*ENV<DUCKULA_XLSX_PY_DISABLE> ne '0' {
         return Nil;
     }
+    # v0.35.0: 默认关闭，只在显式 DUCKULA_XLSX_PY=1 时启用。
+    # 原生 read_xlsx 已覆盖常规大文件，不需要额外引入 Python 依赖。
+    return Nil unless %*ENV<DUCKULA_XLSX_PY>:exists
+        && %*ENV<DUCKULA_XLSX_PY> ne '0';
     return $PY-CMD if $PY-PROBED;
     $PY-PROBED = True;
 

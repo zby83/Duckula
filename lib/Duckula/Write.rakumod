@@ -158,12 +158,21 @@ our sub write-json(
     $rows;
 }
 
-#| 把结果写成 XLSX（v0.27.0）。
+#| 把结果写成 XLSX（v0.27.0；v0.35.0 起默认走 DuckDB 原生 COPY）。
 #|
-#| 始终走纯 Raku 的 XLSX 写出。原先想优先用 DuckDB 的 COPY ... FORMAT XLSX，
-#| 但实测这个版本 COPY 出来的文件**没有表头行**，读回来会少一行；而扩展
-#| 在不同平台上的可用性也不一致（Windows mingw 版官方仓库没有 excel）。
-#| 自己写虽然多花一点 Raku 时间，却能保证表头、sheet 名和行序跨平台一致。
+#| 两条路：
+#|   1. DuckDB 装了 excel 扩展且用默认 sheet 名时，直接
+#|      `COPY (<sql>) TO <path> (FORMAT XLSX, HEADER true)`。数据一行不过
+#|      Raku，86 万行也不会在 Raku 侧堆成 Array-of-Array —— 这是原先纯 Raku
+#|      写出大结果集时最吃内存的地方。
+#|   2. 自定义 sheet 名（DuckDB COPY 不支持指定 sheet）或没有 excel 扩展时，
+#|      退回纯 Raku 的 OOXML 写出，保证 sheet 名、表头、行序跨平台一致。
+#|
+#| 旧注释说「COPY 出来的文件没有表头」——那是 mingw/旧构建的行为；官方
+#| windows_amd64 的 2.0.0 上 `HEADER true` 已被实测带表头且可读回。
+#|
+#| `$rows` / `$names` 可以是可调用对象（惰性 thunk）：原生路径不会调用它，
+#| 只有兜底路径才求值，避免白白把整张表拉进内存。
 our sub write-excel(
     $session,
     Str:D $sql,
@@ -175,20 +184,33 @@ our sub write-excel(
 ) is export {
     need-file-access($session, 'to-excel');
 
-    # Frame/LazyFrame 会把已经物化好的 rows/names 交进来：这是 ColumnView
-    # 的解码路径，比 Result.arrays 在 rakupp 上稳定（后者对 nullable bitmap
-    # 有既有的解码缺陷）。直接调用本函数时仍可只给 SQL。
-    my (@names, @rows);
-    if $names.defined && $rows.defined {
-        @names = $names.List;
-        @rows  = $rows.List;
-    } else {
+    my Int $count = count-rows($session, $sql);
+    my Bool $native = $sheet eq 'Sheet1' && excel-available($session);
+
+    if $native {
+        # COPY 不支持绑定参数，路径必须自己转义成 SQL 字面量。
+        $session.conn.execute(
+            "COPY ({clean-sql($sql)}) TO {sql-literal($path)} "
+            ~ '(FORMAT XLSX, HEADER true)'
+        );
+        return $count;
+    }
+
+    # 兜底：这时才把行拉进 Raku。Frame/LazyFrame 传进来的是 thunk，
+    # 走原生路径时它们根本不会被调用。
+    my @names = $names.defined
+        ?? ($names ~~ Callable ?? $names().List !! $names.List) !! ();
+    my @rows = $rows.defined
+        ?? ($rows ~~ Callable ?? $rows().List !! $rows.List) !! ();
+    unless @names && @rows {
         my $res = $session.conn.query(clean-sql($sql));
-        @names = $res.names.List;
-        # 每行都钉成 Array，避免赋值时被展平成单元格字符串。
-        @rows = $res.arrays.map(-> $r { $r.Array }).List;
+        @names = $res.names.List unless @names;
+        # 每行钉成 Array，避免赋值时被展平成单元格字符串；同时这也是
+        # ColumnView 的解码路径，比 Result.arrays 在 rakupp 上稳定。
+        @rows = $res.arrays.map(-> $r { $r.Array }).List unless @rows;
     }
     Duckula::ExcelWrite::write-xlsx($path, @names, @rows, :$sheet);
+    $count;
 }
 
 #| 把结果变成一张真表（`CREATE TABLE ... AS SELECT`）。

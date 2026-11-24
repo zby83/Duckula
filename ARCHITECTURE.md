@@ -1903,6 +1903,38 @@ CRC32。原先是纯 Raku 逐字节循环：9.5MB 的 sheet XML 实测 **34.6 �
 回归：`t/28-io.rakutest` 新增 4 项强制快路径比对；Windows MoarVM 39 文件
 1537 项全绿，WSL MoarVM / rakupp 上 Python 不可用时自动跳过并仍全绿。
 
+### 8.36 Excel 读写全面原生化（v0.35.0）
+
+v0.34.0 走 Python duckdb 快路径，根因是当时 `Alien::Libduckdb` 在 Windows
+回退到 MinGW 源码构建（`windows_amd64_mingw`），官方扩展仓库没有对应的
+`excel` 扩展包（404）。升级 `Alien::Libduckdb` 1.2.1 后 Windows 默认使用
+官方 `windows_amd64` 预编译 DLL，`DB::DuckDB` 1.2.2 原生 `read_xlsx` /
+`COPY ... (FORMAT XLSX)` 全部可用，外部 Python 依赖不再需要。
+
+读侧：`Session.read-excel` 本来就已优先原生，实测 9.5MB / 18,525 行约
+1.1 秒。`Duckula::ExcelRead` 的 Python CSV 快路径降级为显式 opt-in，必须
+`DUCKULA_XLSX_PY=1` 才启用；默认即使设了 `DUCKULA_XLSX_PY_MIN=0` 也不触发，
+彻底消除"读大 Excel 要装 Python duckdb"的隐含要求。纯 Raku 流式兜底仍保留，
+供没有 excel 扩展的连接使用。
+
+写侧原先是真瓶颈：`Frame.to-excel` 无条件 `self.rows` 把整张结果集物化成
+Raku 的 Array-of-Array，86 万行会吃掉十几 GB。v0.35.0 改为：
+
+| 条件 | 路径 | 数据是否进 Raku |
+|---|---|---|
+| 默认 sheet + 有 excel 扩展 | `COPY (<sql>) TO <path> (FORMAT XLSX, HEADER true)` | 否，DuckDB 直写 |
+| 自定义 sheet 名 / 无扩展 | 纯 Raku OOXML 兜底 | 是，惰性物化 |
+
+要点：
+- 旧注释"COPY 出来的文件没有表头"是 mingw/旧构建行为；官方 2.0.0 的
+  `HEADER true` 实测带表头且可读回，数值列仍按 DOUBLE 与兜底一致。
+- `rows` / `names` 参数在 `Write::write-excel` 里接受 thunk，原生路径根本
+  不求值；`LazyFrame.to-excel` 连 `collect` 都推迟到兜底时才做一次。
+- 自定义 sheet 名 DuckDB COPY 不支持，仍走兜底以保证 sheet 名/行序一致。
+
+实测：18,525 行 14 列读 → 写 → 读回全流程 **1.76 秒**，行数/列数一致。
+回归：`t/28-io.rakutest` 39 项、`t/31-write-more` 26 项、`t/38-excel-crc` 5 项全绿。
+
 ---
 
 ## 9. SQL 入口与混合查询

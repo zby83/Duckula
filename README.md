@@ -409,6 +409,15 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.35.0**：依赖升级 + Excel 读写全面原生化。依赖更新到
+  `DB::DuckDB:ver<1.2.2+>` / `Alien::Libduckdb:ver<1.2.1+>`，Windows 默认
+  使用官方 `windows_amd64` 预编译 DLL，DuckDB 2.0.0 自带 `excel` 扩展，
+  **不再需要 Python duckdb**。读侧 `Session.read-excel` 直接走原生 `read_xlsx`
+  （9.5MB / 18,525 行约 1.1 秒）；写侧 `to-excel` 默认走原生
+  `COPY ... (FORMAT XLSX, HEADER true)`，数据一行不进 Raku，18,525 行读写
+  往返约 1.8 秒。自定义 sheet 名或无扩展时才回退纯 Raku，rows/names 改为
+  惰性取值。v0.34.0 的 Python CSV 快路径降级为显式 `DUCKULA_XLSX_PY=1`
+  开启的可选加速。
 - **v0.34.0**：`read-excel` 性能根治。大 xlsx 自动探测带 Excel 扩展的 Python
   duckdb，先转 UTF-8 CSV 再交给 DuckDB `read_csv`；9.5MB / 18,525 行实测
   **1.89 秒**（此前纯 Raku 解析 905MB sheet XML 约 4 分钟）。路径、表名都经

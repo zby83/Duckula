@@ -311,12 +311,15 @@ class Duckula::Frame {
         Duckula::Write::write-json($!session, $!relation-sql, $path, :$format);
     }
 
-    #| 写成 XLSX，返回行数。有 DuckDB excel 扩展时走 COPY，否则走纯 Raku
-    #| 的 XLSX 写出兜底；非默认 sheet 名一律走兜底路径。
+    #| 写成 XLSX，返回行数。有 DuckDB excel 扩展且用默认 sheet 名时直接走
+    #| COPY，数据不进 Raku；自定义 sheet 名或没扩展时走纯 Raku 兜底。
+    #| rows/names 传 thunk：原生路径不取行，兜底路径才惰性物化，
+    #| 避免大结果集为了导出而被整张拉进 Raku 内存。
     method to-excel(Str:D $path, Str:D :$sheet = 'Sheet1' --> Int) {
         Duckula::Write::write-excel($!session, $!relation-sql, $path,
-                                    :$sheet, rows => self.rows,
-                                    names => self.names);
+                                    :$sheet,
+                                    rows  => -> { self.rows },
+                                    names => -> { self.names });
     }
 
     #| 变成一张真表（`CREATE TABLE ... AS`），返回行数。

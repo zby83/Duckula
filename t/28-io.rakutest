@@ -105,20 +105,46 @@ spurt $quoted, '[{"a":7}]';
     ok dies({ Duckula::ExcelRead::read-excel($d, $xlsx, :sheet<Nope>) }),
         '不存在的 sheet 报错';
 
-    # v0.34.0: 强制走 Python duckdb CSV 快路径，确认与纯 Raku 兜底完全一致。
-    # 没有带 excel 扩展的 Python 时跳过，不让 CI 因环境差异挂掉。
+    # v0.35.0: Session 默认走 DuckDB 原生 read_xlsx，确认与纯 Raku 兜底一致。
+    # WSL 等无 excel 扩展的环境会走兜底，此时原生那条自然跳过。
+    if Duckula::IO::excel-available($d) {
+        is-deeply $via-session.names, $raw.names, '原生 read_xlsx 表头与兜底一致';
+        is-deeply $via-session.rows, $raw.rows, '原生 read_xlsx 默认类型/值与兜底一致';
+        is-deeply $d.scan-excel($xlsx).collect.rows, $raw.rows,
+            '原生路径下 scan-excel 仍与兜底一致';
+    }
+    else {
+        skip '当前连接无 excel 扩展，跳过原生 read_xlsx 比对', 3;
+    }
+
+    # v0.34.0 的 Python CSV 快路径降级为显式 opt-in，默认不该被触发。
     {
+        my $old-py  = %*ENV<DUCKULA_XLSX_PY>;
         my $old-min = %*ENV<DUCKULA_XLSX_PY_MIN>;
+        %*ENV<DUCKULA_XLSX_PY>:delete;
         %*ENV<DUCKULA_XLSX_PY_MIN> = '0';
         LEAVE {
-            if $old-min.defined {
-                %*ENV<DUCKULA_XLSX_PY_MIN> = $old-min;
-            }
-            else {
-                %*ENV<DUCKULA_XLSX_PY_MIN>:delete;
-            }
+            if $old-py.defined { %*ENV<DUCKULA_XLSX_PY> = $old-py }
+            else { %*ENV<DUCKULA_XLSX_PY>:delete }
+            if $old-min.defined { %*ENV<DUCKULA_XLSX_PY_MIN> = $old-min }
+            else { %*ENV<DUCKULA_XLSX_PY_MIN>:delete }
         }
+        Duckula::ExcelRead::read-excel($d, $xlsx);
+        is $LAST-READER, 'raku', 'Python 快路径默认关闭，强制阈值也不触发';
+    }
 
+    # 显式开启后仍可用，确认与纯 Raku 兜底完全一致（无 Python 时跳过）。
+    {
+        my $old-py  = %*ENV<DUCKULA_XLSX_PY>;
+        my $old-min = %*ENV<DUCKULA_XLSX_PY_MIN>;
+        %*ENV<DUCKULA_XLSX_PY> = '1';
+        %*ENV<DUCKULA_XLSX_PY_MIN> = '0';
+        LEAVE {
+            if $old-py.defined { %*ENV<DUCKULA_XLSX_PY> = $old-py }
+            else { %*ENV<DUCKULA_XLSX_PY>:delete }
+            if $old-min.defined { %*ENV<DUCKULA_XLSX_PY_MIN> = $old-min }
+            else { %*ENV<DUCKULA_XLSX_PY_MIN>:delete }
+        }
         my $fast = Duckula::ExcelRead::read-excel($d, $xlsx);
         if $LAST-READER eq 'python-csv' {
             is-deeply $fast.names, ('city', 'amount'), 'Python 快路径表头一致';

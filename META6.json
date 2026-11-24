@@ -1,6 +1,6 @@
 {
   "name": "Duckula",
-  "version": "0.34.0",
+  "version": "0.35.0",
   "auth": "zef:skyter10086",
   "authors": [
     "skyter10086"
@@ -24,9 +24,9 @@
   ],
   "depends": [
     "Arrow::IPC:ver<0.1.0+>",
-    "DB::DuckDB:ver<1.2.1+>",
+    "DB::DuckDB:ver<1.2.2+>",
     "DB:ver<0.5+>",
-    "Alien::Libduckdb:ver<1.1.0>",
+    "Alien::Libduckdb:ver<1.2.1+>",
     "Compress::Zlib::Raw:ver<1.0.1+>"
   ],
   "test-depends": [

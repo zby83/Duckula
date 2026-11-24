@@ -154,12 +154,15 @@ class Duckula::LazyFrame {
         Duckula::Write::write-json($!session, self!write-sql, $path, :$format);
     }
 
-    #| 写成 XLSX，返回行数；扩展不可用时走纯 Raku 兜底。
+    #| 写成 XLSX，返回行数。有扩展且用默认 sheet 名时直接 COPY，
+    #| 连 collect 都不做；只有兜底路径才惰性 collect 一次拿 rows/names。
     method to-excel(Str:D $path, Str:D :$sheet = 'Sheet1' --> Int) {
-        my $f = self.collect;
+        my $frame;
+        my &lazy-rows  = -> { $frame = self.collect unless $frame.defined; $frame.rows };
+        my &lazy-names = -> { $frame = self.collect unless $frame.defined; $frame.names };
         Duckula::Write::write-excel($!session, self!write-sql, $path,
-                                    :$sheet, rows => $f.rows,
-                                    names => $f.names);
+                                    :$sheet, rows => &lazy-rows,
+                                    names => &lazy-names);
     }
 
     #| 变成一张真表，返回行数。
