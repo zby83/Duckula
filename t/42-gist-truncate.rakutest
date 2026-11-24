@@ -1,0 +1,91 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Frame;
+
+# `gist`（REPL 里 `say $df` 走这里）曾经无条件 `self!materialize`：86 万行 ×
+# 36 列的表一 `say` 就是十几 GB 解码 + 刷屏。0.35.5 起按 pandas 那套截断：
+# 默认前 5 行（`LIMIT` 下推到 SQL），被截断补 `… N more rows`，末尾给
+# `[N rows x M columns]`。
+#
+# `$Duckula::Frame::MATERIALIZATIONS` 是物化次数计数器，用来证明预览没有
+# 偷偷搬整张表。每个 .rakutest 是独立进程，计数从 0 起。
+
+my $d = duckula;
+sub mat(--> Int) { $Duckula::Frame::MATERIALIZATIONS }
+
+# --- 小表：全都显示，没有截断提示 ---
+my $small = $d.sql(q{select * from (values (1, 'a'), (2, 'b'), (3, 'c')) t(i, s)});
+my Int $m0 = mat();
+my Str $g = $small.gist;
+
+is mat() - $m0, 0, 'gist 不物化整张表';
+is $g.lines.elems, 6, '3 行 + 表头 + 分隔线 + 汇总行';
+like $g.lines[0], /^'i'/, '第一行是列名';
+like $g.lines[1], /^ '-'+ '+' '-'+ $/, '第二行是分隔线';
+like $g, /'1 | a'/, '第一行数据在';
+like $g, /'3 | c'/, '最后一行数据也在（小表不截断）';
+unlike $g, /'more rows'/, '没截断就没有 more rows 提示';
+like $g, /'[3 rows x 2 columns]'/, '末尾给形状';
+
+# --- 大表：只取前 5 行 ---
+my $big = $d.sql('select range::BIGINT as i from range(100000)');
+$m0 = mat();
+my Str $gb = $big.gist;
+
+is mat() - $m0, 0, '10 万行的 gist 也不物化';
+is $gb.lines.elems, 9, '表头 + 分隔线 + 5 行 + 截断提示 + 形状';
+like $gb, /'… 99995 more rows'/, '截断提示给出剩余行数';
+like $gb, /'[100000 rows x 1 columns]'/, '形状用的是总行数而非取到的行数';
+unlike $gb, /'99999'/, '没有把最后一行也解出来';
+
+# --- 自定义行数 ---
+my Str $g2 = $big.gist(2);
+is $g2.lines.elems, 6, 'gist(2) 只显示 2 行';
+like $g2, /'… 99998 more rows'/, 'gist(2) 的剩余行数跟着变';
+
+my Str $g3 = $small.gist(3);
+unlike $g3, /'more rows'/, 'gist(3) 正好取完，不提示截断';
+like $g3, /'[3 rows x 2 columns]'/, 'gist(3) 形状正确';
+
+my Str $g0 = $small.gist(0);
+is $g0.lines.elems, 4, 'gist(0) 只有表头 + 分隔线 + 提示 + 形状';
+like $g0, /'… 3 more rows'/, 'gist(0) 全部算作剩余';
+
+dies-ok { $small.gist(-1) }, '负数行数报错';
+
+# --- pandas 的 display.max_rows：60 行以内全显示，超过才截断 ---
+my $forty = $d.sql('select range::BIGINT as i from range(40)');
+my Str $g40 = $forty.gist;
+is $g40.lines.elems, 40 + 2 + 1, '40 行的小表全显示（不截断）';
+unlike $g40, /'more rows'/, '40 行的表没有截断提示';
+like $g40, /'[40 rows x 1 columns]'/, '40 行的表形状正确';
+
+my $sixtyone = $d.sql('select range::BIGINT as i from range(61)');
+my Str $g61 = $sixtyone.gist;
+is $g61.lines.elems, 5 + 2 + 1 + 1, '61 行越过阈值，只显示前 5 行';
+like $g61, /'… 56 more rows'/, '61 行的剩余行数是 56';
+
+# --- 空结果与 NULL ---
+my $empty = $d.sql('select 1 as x where false');
+like $empty.gist, /'[0 rows x 1 columns]'/, '空表照样给形状';
+unlike $empty.gist, /'more rows'/, '空表没有截断提示';
+
+my $nulls = $d.sql(q{select * from (values (1, NULL::VARCHAR), (2, 'x')) t(i, s)});
+like $nulls.gist, /'NULL'/, 'NULL 照原样显示，不当成空串';
+
+# --- 已物化的 Frame 直接看内存，不再查库 ---
+my $mat = $d.sql('select range::BIGINT as i from range(10)');
+$mat.rows;
+my Int $m1 = mat();
+like $mat.gist, /'[10 rows x 1 columns]'/, '物化后 gist 仍然正确';
+is mat() - $m1, 0, '物化后 gist 不再查库、也不重复物化';
+like $mat.gist(2), /'… 8 more rows'/, '物化后同样按行数截断';
+
+# --- 派生 Frame（filter / group-by）同样走 LIMIT ---
+my $filt = $d.sql('select range::BIGINT as i from range(1000)').filter('i % 2 = 0');
+$m0 = mat();
+like $filt.gist, /'[500 rows x 1 columns]'/, 'filter 后行数正确';
+is mat() - $m0, 0, 'filter 后的 gist 不物化';
+
+done-testing;

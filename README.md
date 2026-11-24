@@ -409,6 +409,13 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.35.5**：`gist`（REPL 里 `say $df`）按 pandas 那套截断。此前它是
+  `self!materialize` + 全量排版 —— 86 万行的表一 `say` 就是十几 GB 解码再刷屏。
+  现在 `LIMIT` 下推到 SQL：行数 ≤ 60（pandas 的 `display.max_rows`）全显示，
+  超过就只取前 5 行并补一行 `… N more rows`，末尾固定给
+  `[N rows x M columns]`；想多看用 `$df.gist(20)`。总数那个 `N` 只在真被截断时
+  才多跑一次 `count(*)`。实测 100 万行 × 4 列：**10.49 s / 物化 +1 → 0.025 s /
+  物化 +0**。新增 `t/42-gist-truncate.rakutest`（33 项）。
 - **v0.35.4**：`shape` / `size` / `empty` 彻底摆脱「数一次就搬一次表」。
   这三个本来就是 `elems` 的包装（`shape` = `(elems, names.elems)`、
   `size` = `elems × 列数`、`empty` = `elems == 0`），v0.35.3 之后它们跟着
@@ -417,8 +424,8 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
   Parquet 只读一个 row group、CSV 只扫第一个 chunk，亿级关系上差别是「探一行」
   和「数完」的区别。`info` 本来就只发 count 查询（不物化），未改。
   诊断探针实测五种形状（`range(20 万)` / values / `head(0)` / 全滤掉 /
-  group-by）`shape`+`size`+`empty`+`elems` 一次跑完 **物化计数 +0**；
-  `gist` 仍是全量物化（下一步按 pandas 截断）。`t/41` 扩到 30 项。
+  group-by）`shape`+`size`+`empty`+`elems` 一次跑完 **物化计数 +0**。
+  `t/41` 扩到 30 项。
 - **v0.35.3**：`$df.elems` 不再物化整张表。此前 `elems`（以及 `shape` /
   `empty` / `size`）走的是 `self!materialize; @!rows.elems`——为了数一个行数，
   先把全部行经 ColumnView 解码成 Raku Array-of-Array，86 万行 × 36 列就是

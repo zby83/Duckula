@@ -1969,8 +1969,9 @@ MoarVM / rakupp 三端全绿。
 经 ColumnView 解码成 Raku Array-of-Array。86 万行 × 36 列的表就是十几 GB，
 而这条路径只该回答一个整数。
 
-这是 §8.35 / §8.36 同一类坑的第三个入口：`rows` 要数据（该物化）、`gist` 要
-数据来排版（该物化），但 `elems` 只要计数 —— **计数是聚合，不是取数**。
+这是 §8.35 / §8.36 同一类坑的第三个入口：`rows` 要数据（该物化）、`gist` 只是
+排版预览（后来在 §8.40 也改成 `LIMIT` 了），而 `elems` 只要计数 ——
+**计数是聚合，不是取数**。
 
 修复（`Frame.elems`）：
 
@@ -2041,8 +2042,45 @@ Parquet 只读一个 row group、CSV 只扫第一个 chunk；亿级关系上这�
 和「数完」的区别。`info` 不受影响 —— 它要每列 non-null 数，必须真扫一遍，本来
 就是 count 查询、从不物化。
 
-剩下的全量物化入口只有 `gist`（REPL 里 `say $df` 会把 86 万行全解出来刷屏），
-按 pandas/Polars 截断是下一步。
+### 8.40 `gist` 预览不该搬整张表（v0.35.5）
+
+`gist` 是 `say $df` 的入口，此前同样是 `self!materialize` + 全量排版 —— 与 §8.38
+同源，但后果更外露：86 万行 × 36 列的表，REPL 里随手敲一个变量名就把十几 GB
+解码进 Raku 再刷屏。
+
+改法：`LIMIT` 推到 SQL，只解码要显示的那几行。
+
+```raku
+method gist(Int $rows? --> Str) {
+    my Int $head   = $rows // 5;
+    my Int $exempt = $rows.defined ?? $head !! 60;   # pandas 的 display.max_rows
+    my Int $limit  = ($head max $exempt) + 1;        # 多取一行判断「还有没有」
+    ...
+}
+```
+
+规则对齐 pandas 的 `_repr_`：
+
+| 行数 | 显示 |
+|---|---|
+| ≤ 60（`display.max_rows`） | 全显示 |
+| > 60 | 前 5 行 + `… N more rows`，末尾 `[N rows x M columns]` |
+| `gist(20)` | 精确 20 行（显式行数不做小表豁免） |
+
+`N` 只在真被截断时才多跑一次 `count(*)`；小表直接用取到的行数，不必多查。
+
+**为什么不做 pandas 的「前 5 + 后 5」**：SQL 关系没有行序，取末尾 5 行得靠
+`row_number() OVER ()` 或 `OFFSET count(*)-n`，都是二次全扫（`tail` 已经为
+这个付过一次代价）。预览不值得。
+
+实测（100 万行 × 4 列）：旧 `gist` 10.49 s / 物化 +1；新 0.025 s / 物化 +0。
+
+回归：`t/42-gist-truncate.rakutest`（33 项）——小表全显、60/61 行阈值两侧、
+`gist(0)` / `gist(2)` / `gist(3)`、负数报错、NULL 原样显示、物化后走内存、
+filter 派生 Frame。
+
+至此 `Frame` 里会真正把行搬进 Raku 的入口只剩「本来就要数据」的
+`rows` / `to-list` / `arrow`。
 
 ---
 

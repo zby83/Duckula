@@ -1568,27 +1568,70 @@ class Duckula::Frame {
         self.column($names[$i]);
     }
 
-    method gist(--> Str) {
-        self!materialize;
+    #| 表格预览（REPL 里 `say $df` 走这里）。
+    #|
+    #| **不搬整张表**：`LIMIT` 下推到 SQL，86 万行的表也只解码前几行。
+    #| 规则照 pandas 的 `_repr_`：
+    #|   - 行数 ≤ 60（pandas 的 `display.max_rows`）→ 全显示；
+    #|   - 超过 → 前 5 行 + `… N more rows`，末尾永远给 `[N rows x M columns]`。
+    #| 想多看点：`$df.gist(20)`（显式行数，不做小表豁免）。
+    #|
+    #| 总数 `N` 只在真被截断时才多跑一次 `count(*)`；小表直接用取到的行数。
+    method gist(Int $rows? --> Str) {
+        my Int $head   = $rows // 5;
+        my Int $exempt = $rows.defined ?? $head !! 60;
+        die Duckula::X::Frame.new(
+            reason => "gist() needs a non-negative row count, got $head"
+        ) if $head < 0;
 
-        my @cols = @!names;
-        return '(empty frame)' unless @cols.elems;
+        my Int $limit = ($head max $exempt) + 1;   # 多取一行只为判断「还有没有」
+        my List $cols;
+        my List $data;
+        my Int $total = 0;
+        my Bool $truncated = False;
 
-        my @cells = @!rows.map(-> @r { @r.map({ $_.defined ?? $_.Str !! 'NULL' }) });
-        my @width = @cols.map({ $_.chars });
+        if $!materialized {
+            $cols = @!names.List;
+            $truncated = @!rows.elems > $exempt;
+            $data = $truncated ?? @!rows.head($head).List !! @!rows.List;
+            $total = @!rows.elems;
+        } else {
+            my $res = $!session.conn.query(
+                'SELECT * FROM (' ~ $!relation-sql ~ ') AS __duckula_gist'
+                ~ ' LIMIT ' ~ $limit
+            );
+            $cols = $res.names.List;
+
+            my @views = ();
+            @views = $res.column-views.List if $res.can('column-views');
+            my List $got = (@views.elems && @views.elems == $cols.elems)
+                ?? self!rows-from-views(@views)
+                !! $res.arrays.List;
+
+            $truncated = $got.elems > $exempt;
+            $data = $truncated ?? $got.head($head).List !! $got;
+            $total = $truncated ?? self.elems !! $got.elems;
+        }
+
+        return '(empty frame)' unless $cols.elems;
+
+        my @cells = $data.map(-> @r { @r.map({ $_.defined ?? $_.Str !! 'NULL' }) });
+        my @width = $cols.map({ $_.chars });
         for @cells -> @r {
-            for ^@cols.elems -> $i {
+            for ^$cols.elems -> $i {
                 my $w = (@r[$i] // '').chars;
                 @width[$i] = $w if $w > @width[$i];
             }
         }
 
         my Str $out = '';
-        $out ~= (@cols Z @width).map({ .[0].fmt("%-{.[1]}s") }).join(' | ') ~ "\n";
+        $out ~= ($cols Z @width).map({ .[0].fmt("%-{.[1]}s") }).join(' | ') ~ "\n";
         $out ~= (@width.map({ '-' x $_ })).join('-+-') ~ "\n";
         for @cells -> @r {
             $out ~= (@r Z @width).map({ (.[0] // '').fmt("%-{.[1]}s") }).join(' | ') ~ "\n";
         }
+        $out ~= '… ' ~ ($total - $head) ~ " more rows\n" if $truncated;
+        $out ~= '[' ~ $total ~ ' rows x ' ~ $cols.elems ~ " columns]\n";
         $out;
     }
 }
