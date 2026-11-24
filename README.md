@@ -729,6 +729,8 @@ rakupp 上装不上，不在支持范围（验证只在 Windows / WSL 两个 Moa
 ## 文档
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) —— 架构、复用边界、已知坑、API 草案
+- Arrow 读写的跨仓库交接（本包在分层里的位置、0.36.x 各版做了什么、
+  遗留的 C data 逐层读旁路）见 `C:/Users/Admin/rakuish/docs/HANDOFF-2026-11-24-arrow.md`
 
 ## 家族
 
