@@ -1519,6 +1519,16 @@ class Duckula::Frame {
             die Duckula::X::Frame.new(
                 reason => "no condition column named '{$cond.name}'"
             ) unless $cond.name ∈ $cf.names.Set;
+            # row_number() OVER () 的序号依赖扫描顺序。两边关系行数不同时，
+            # 序号相同但对应的行完全不同 —— JOIN 之后静默错位。
+            # with-column 这类「纯列添加」派生 Frame 行数相同、扫描序一致，
+            # JOIN 后序号能对上；但 filter / group-by 改变了行数时，必须拒绝。
+            die Duckula::X::Frame.new(
+                reason => 'condition Series must have the same row count as '
+                        ~ 'this Frame for row_number alignment; '
+                        ~ 'got {$cf.elems} vs {self.elems}. '
+                        ~ 'Express the condition as an Expr or SQL string instead.'
+            ) unless $cf.elems == self.elems;
 
             # 布尔 Series 通常是 self 的派生 Frame（那一列已变成 true/false）。
             # 直接用它的 SQL 当源会把原列也换成布尔值，所以按扫描序 JOIN
