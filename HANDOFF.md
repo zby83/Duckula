@@ -18,7 +18,7 @@
 | 仓库 | `C:\Users\Admin\duckula`（git bash 里 `~/duckula`） |
 | WSL 镜像 | `~/duckula`（Ubuntu，**需手动同步，不自动跟随**） |
 | 远端 | `https://gitee.com/skyter10086/duckula.git`，分支 `master` |
-| HEAD | `872a62f docs: 交接说明（HANDOFF.md）` |
+| HEAD | 见 `git log --oneline -1`（0.36.2 `200e2a7` 之后只有文档提交，代码未变） |
 | 版本链 | 0.35.3 `63b6517` → 0.35.4 `9478756` → 0.35.5 `303c759` → 0.36.0 `8119335` → 0.36.1 `45b8878` → 0.36.2 `200e2a7` |
 
 **约定（作者明确要求，别破）**：每次改动都递增 `META6.json` + `lib/Duckula.rakumod`
