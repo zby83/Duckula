@@ -1935,6 +1935,33 @@ Raku 的 Array-of-Array，86 万行会吃掉十几 GB。v0.35.0 改为：
 实测：18,525 行 14 列读 → 写 → 读回全流程 **1.76 秒**，行数/列数一致。
 回归：`t/28-io.rakutest` 39 项、`t/31-write-more` 26 项、`t/38-excel-crc` 5 项全绿。
 
+### 8.37 ipc-buf 对 timestamptz 产出非法 FlatBuffers（v0.35.1，issue IKXKJW）
+
+现象：读入含 `TIMESTAMP WITH TIME ZONE` 的 Arrow 后，`$frame.ipc-buf`
+产出的 stream 字节 pyarrow `open_stream` 报 `Invalid flatbuffers message`，
+`Arrow::IPC::decode-ipc` 直接段错误；无时区 timestamp 正常。
+
+根因在 `Arrow::IPC::Write::build-type` 的 Timestamp 分支：Arrow fbs 里
+`table Timestamp { unit: TimeUnit; timezone: string; }`，`timezone` 是 string
+字段，FlatBuffers 要求 table 槽位放一个 **uoffset 引用**（指向先写好的字符串
+对象）。原实现直接 `prepend-string($tz); slot(1)`，把字符串的 int32 长度前缀
+（`"Asia/Shanghai"` 是 13）当成字段值；reader 解引用时跳到缓冲区外，整个
+metadata 在 flatbuffers 层就不可解析。对照正常字段（`build-field` 里的
+`name`）一直是「先 `prepend-string` 拿 offset，再 `prepend-uoffset`」两步。
+
+修复（`Arrow::IPC` 0.1.1）：
+- timezone 改为「写字符串 → 记 offset → table 里 `prepend-uoffset`」。
+- 顺带按官方 `Schema.fbs` 校正 `unit`：`Timestamp.unit` / `Interval.unit`
+  **无默认值必须写**（原来 `!= 0` 会漏掉 SECOND）；`Time.unit` /
+  `Duration.unit` 默认 MILLISECOND(1)（原来 `!= 0` 会在 SECOND 时省略导致
+  读回 1，在 MILLISECOND 时多写）。
+
+Duckula 侧把依赖提到 `Arrow::IPC:ver<0.1.1+>`，新增
+`t/39-ipc-timestamptz.rakutest`：SQL timestamptz → `ipc-buf` → pyarrow
+`open_stream`，验证行数、时区名保留。Arrow::IPC 侧新增
+`t/03-timestamp-tz.rakutest` 验证包自身写出→解码不崩。两包 Windows / WSL
+MoarVM / rakupp 三端全绿。
+
 ---
 
 ## 9. SQL 入口与混合查询

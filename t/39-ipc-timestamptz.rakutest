@@ -1,0 +1,56 @@
+use v6.d;
+use Test;
+use Duckula;
+
+# IKXKJW: Frame.ipc-buf 对 TIMESTAMP WITH TIME ZONE 产出非法 FlatBuffers。
+# 根因在 Arrow::IPC 写侧把 timezone 字符串内容直接写进 table 槽位而不是
+# uoffset 引用。Duckula 0.35.1 依赖 Arrow::IPC 0.1.1+ 后修复。
+# 这里验证端到端：SQL(timestamptz) -> Frame.ipc-buf -> pyarrow open_stream。
+
+sub has-pyarrow(--> Bool) {
+    (try {
+        my $p = run('python', '-c', 'import pyarrow', :out, :err);
+        $p.exitcode == 0;
+    }) // False;
+}
+
+my $d = duckula;
+my $dir = $*TMPDIR.add("duckula-ipc-tz-{$*PID}");
+$dir.mkdir;
+END { $dir.dir>>.unlink; $dir.rmdir }
+
+my $f = $d.sql(q{
+  select * from (values
+    (TIMESTAMPTZ '2020-01-01 08:00:00+08', 'a'),
+    (TIMESTAMPTZ '2020-01-02 08:00:00+08', 'bb')
+  ) t(ts, label)
+});
+
+plan 4;
+
+my Buf $buf = $f.ipc-buf;
+ok $buf.elems > 0, 'ipc-buf produces bytes for timestamptz';
+is $buf.subbuf(0, 4).list, (255, 255, 255, 255),
+    'ipc-buf is stream format';
+
+if has-pyarrow() {
+    my $p = $dir.add('tsz.arrows').Str;
+    $p.IO.spurt($buf, :bin);
+
+    my $code = qq{
+import pyarrow.ipc as ipc
+t = ipc.open_stream(r"$p").read_all()
+print(t.num_rows)
+print(t.schema.field("ts").type)
+print("Asia/Shanghai" in str(t.schema.field("ts").type))
+};
+    my $proc = run('python', '-c', $code, :out, :err);
+    my @lines = $proc.out.lines;
+    is @lines[0], '2', 'pyarrow open_stream reads the stream';
+    is @lines[2], 'True', 'timezone name survives in schema';
+}
+else {
+    skip 'pyarrow unavailable, skip cross-language check', 2;
+}
+
+done-testing;

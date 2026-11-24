@@ -1,6 +1,6 @@
 {
   "name": "Duckula",
-  "version": "0.35.0",
+  "version": "0.35.1",
   "auth": "zef:skyter10086",
   "authors": [
     "skyter10086"
@@ -23,7 +23,7 @@
     "data-analysis"
   ],
   "depends": [
-    "Arrow::IPC:ver<0.1.0+>",
+    "Arrow::IPC:ver<0.1.1+>",
     "DB::DuckDB:ver<1.2.2+>",
     "DB:ver<0.5+>",
     "Alien::Libduckdb:ver<1.2.1+>",

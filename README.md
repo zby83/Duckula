@@ -409,6 +409,14 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.35.1**：修复 `ipc-buf` 对 `TIMESTAMP WITH TIME ZONE` 列产出非法
+  FlatBuffers 字节流（Gitee issue `IKXKJW`，pyarrow `open_stream` 报
+  `Invalid flatbuffers message`、`Arrow::IPC::decode-ipc` 段错误）。根因在
+  `Arrow::IPC` 写侧：timezone 是 FlatBuffers string 字段，必须先写字符串拿
+  偏移、再用 uoffset 引用，原实现直接把字符串内容塞进 table 槽位。依赖升到
+  `Arrow::IPC:ver<0.1.1+>`，并修正 Time/Timestamp/Interval/Duration 的
+  `unit` 默认值与必填性。新增 `t/39-ipc-timestamptz.rakutest`（4 项，含
+  pyarrow 跨语言验证）。
 - **v0.35.0**：依赖升级 + Excel 读写全面原生化。依赖更新到
   `DB::DuckDB:ver<1.2.2+>` / `Alien::Libduckdb:ver<1.2.1+>`，Windows 默认
   使用官方 `windows_amd64` 预编译 DLL，DuckDB 2.0.0 自带 `excel` 扩展，
