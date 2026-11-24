@@ -32,6 +32,10 @@ submethod BUILD(:$!result!, :$!schema!, :@!names) { }
 #|
 #| 用鸭子类型取 `$frame.session` / `$frame.relation-sql`，不 `use
 #| Duckula::Frame`：Frame 会 `use` 本模块，反向依赖会形成预编译循环。
+#|
+#| Arrow 必须持有独立的 Result —— free() 会释放它，和 Frame 的 $!result
+#| 不能共享。所以这里仍然 query 一次 relation-sql（P0#1 只覆盖 rows()/
+#| column()，arrow() 的独立 Result 是必要的生命周期隔离）。
 method from-frame($frame --> Duckula::Arrow) {
     my Str $sql = $frame.relation-sql;
     my $res = $frame.session.conn.query($sql);

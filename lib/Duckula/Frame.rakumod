@@ -166,13 +166,20 @@ class Duckula::Frame {
     #| 确保 column-views 缓存可用（RowsView 和 !materialize 都要调）。
     method !ensure-views(--> Nil) {
         return if @!views.elems;
-        if $!result {
-            @!views = $!result.column-views.List;
-        } else {
-            my $res = $!session.conn.query($!relation-sql);
-            @!views = $res.column-views.List;
-            $!result = $res;
-        }
+        self!ensure-result();
+        @!views = $!result.column-views.List;
+    }
+
+    #| 确保 $!result 存在。Session.sql 创建 Frame 时已经 query 过一次，
+    #| 正常情况 $!result 已经有值。只有 LazyFrame.collect 或显式清空后才
+    #| 会走 query 回退 —— 这是唯一允许重新 query 的地方。
+    method !ensure-result(--> Nil) {
+        return if $!result;
+        $!result = $!session.conn.query($!relation-sql);
+        $!materialized = False;
+        @!views = ();
+        @!names = ();
+        $!names-known = False;
     }
 
     #| 列名，顺序与 SELECT 输出一致。
@@ -321,8 +328,10 @@ class Duckula::Frame {
     #|     $t.chunks: -> $chunk { ... };
     #|     $t.free;
     #|
-    #| 返回的对象持有自己的 Result（Arrow 的 schema 引用着它），所以这个
-    #| Frame 之后再被复用也无所谓 —— 代价是多执行一次 SELECT。
+    #| Arrow 必须持有独立的 Result（它是 C data interface 的 schema 来源，
+    #| chunks() 也从它拿数据），free() 会释放它 —— 和 Frame 的 $!result
+    #| 不能共享。所以这里仍然 query 一次 relation-sql（P0#1 只覆盖 rows()/
+    #| column()，arrow() 的独立 Result 是必要的生命周期隔离）。
     method arrow(--> Duckula::Arrow) {
         Duckula::Arrow.from-frame(self);
     }
