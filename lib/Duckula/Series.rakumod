@@ -168,8 +168,8 @@ class Duckula::Series does Iterable {
     #| 元素个数（含 NULL）。
     method elems(--> Int) { $!view.elems }
 
-    #| 非 NULL 的个数。
-    method count(--> Int) { $!view.count }
+    #| 非 NULL 的个数。走 SQL COUNT —— 只返回一行一列，不搬数据进 Raku。
+    method count(--> Int) { self!scalar('COUNT(' ~ col($!name).render ~ ')').Int }
 
     #| 整列取成 List。内部走 Duckula::Decode.column-decode：
     #|   - HUGEINT / DECIMAL / NUMERIC 列的 ColumnView.to-list() 对负值
@@ -183,15 +183,16 @@ class Duckula::Series does Iterable {
     #| 所以 Series.to-list() 现在和 Frame.rows 走同一份解码逻辑，类型一致。
     method to-list(Bool :$typed = False --> List) { column-decode($!view) }
 
-    #| SUM，跳过 NULL。整数列返回 Int，浮点列返回 Num。
-    method sum(--> Mu) { $!view.sum }
+    #| SUM，跳过 NULL。走 SQL SUM —— 只返回一行一列，不搬数据进 Raku。
+    #| 整数列返回 Int，浮点列返回 Num；DECIMAL 列返回 Rat。
+    method sum(--> Mu) { self!scalar('SUM(' ~ col($!name).render ~ ')') }
 
-    method min(--> Mu) { $!view.min }
+    method min(--> Mu) { self!scalar('MIN(' ~ col($!name).render ~ ')') }
 
-    method max(--> Mu) { $!view.max }
+    method max(--> Mu) { self!scalar('MAX(' ~ col($!name).render ~ ')') }
 
-    #| sum / count，全 NULL 时返回 Any。
-    method mean(--> Mu) { $!view.mean }
+    #| mean：AVG(col) 跳过 NULL。DuckDB AVG 对整数列返回 DOUBLE（Num）。
+    method mean(--> Mu) { self!scalar('AVG(' ~ col($!name).render ~ ')') }
 
     #| 第 $i 个值（0 基），越界返回 Any，NULL 也是 Any。
     method at(Int $i --> Mu) { $!view.at($i) }
