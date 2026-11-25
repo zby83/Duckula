@@ -35,8 +35,56 @@ multi sub sql-literal(Numeric:D $value --> Str) is export {
     $value.Str;
 }
 
+multi sub sql-literal(Rat:D $value --> Str) is export {
+    # Raku 的 Rat.Str 只保留 6 位小数（(1/3).Str eq "0.333333"），直接拼进
+    # SQL 会静默丢精度。这里分两种：
+    #   - 有限小数（分母只含 2/5 因子）：按精确十进制拼，如 1/10 -> 0.1；
+    #   - 循环小数：拼成 (n.0 / d)，交给 DuckDB 做浮点除，等价于 Num。
+    my ($n, $d) = $value.nude;
+    return $n.Str if $d == 1;
+
+    my Int $rest = $d;
+    my Int $twos = 0;
+    while $rest %% 2 { $rest div= 2; $twos++ }
+    my Int $fives = 0;
+    while $rest %% 5 { $rest div= 5; $fives++ }
+
+    unless $rest == 1 {
+        return '(' ~ $n ~ '.0 / ' ~ $d ~ ')';
+    }
+
+    my Int $digits = $twos max $fives;
+    my Str $sign = $n < 0 ?? '-' !! '';
+    my Int $scaled = ($n.abs * (10 ** $digits)) div $d;
+    my Str $s = $scaled.Str;
+    if $digits > 0 {
+        $s = ('0' x ($digits + 1 - $s.chars)) ~ $s if $s.chars <= $digits;
+        my Int $cut = $s.chars - $digits;
+        $s = $s.substr(0, $cut) ~ '.' ~ $s.substr($cut);
+    }
+    $sign ~ $s;
+}
+
 multi sub sql-literal(Str:D $value --> Str) is export {
     "'" ~ $value.subst("'", "''", :g) ~ "'";
+}
+
+#| 日期 / 时间戳字面量。以前这两类会落到 `unsupported SQL literal`，
+#| 于是 `filter('d > ?', Date.new(...))` 这类最自然的写法根本用不了。
+multi sub sql-literal(Date:D $value --> Str) is export {
+    "DATE '" ~ $value.year.fmt('%04d') ~ '-'
+             ~ $value.month.fmt('%02d') ~ '-'
+             ~ $value.day.fmt('%02d') ~ "'";
+}
+
+multi sub sql-literal(DateTime:D $value --> Str) is export {
+    my $utc = $value.utc;
+    "TIMESTAMP '" ~ $utc.year.fmt('%04d') ~ '-'
+                  ~ $utc.month.fmt('%02d') ~ '-'
+                  ~ $utc.day.fmt('%02d') ~ ' '
+                  ~ $utc.hour.fmt('%02d') ~ ':'
+                  ~ $utc.minute.fmt('%02d') ~ ':'
+                  ~ $utc.second.Int.fmt('%02d') ~ "'";
 }
 
 multi sub sql-literal(Positional:D $value --> Str) is export {

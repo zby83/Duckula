@@ -26,8 +26,11 @@ class Duckula::Session {
     has Bool $!owns-conn = False;
     has Bool $!sandboxed = False;
     has Bool $!strict = True;
-    has Int $!view-seq = 0;
     has @!views;
+
+    #| close 之后置真。所有入口经 `conn` 取值，关闭后一律明确报错，
+    #| 避免驱动懒重开空库造成的"数据好像丢了"。
+    has Bool $!closed = False;
 
     #| 活 Frame 列表 —— 用来判断临时视图能不能 DROP。
     #| Frame BUILD 时注册，DESTROY 时取消。
@@ -46,7 +49,13 @@ class Duckula::Session {
         }
     }
 
-    method conn(--> DB::DuckDB) { $!conn }
+    method conn(--> DB::DuckDB) {
+        die Duckula::X::Frame.new(
+            reason => 'this Duckula::Session has been closed; '
+                    ~ 'create a new session instead of reusing a closed one'
+        ) if $!closed;
+        $!conn;
+    }
 
     #| 让 DuckDB 的解析器看一眼这条 SQL 是什么。自查用，不执行、不校验。
     #|
@@ -56,7 +65,7 @@ class Duckula::Session {
     #| 与 `check-sql` 的关系：那个是守门（不安全就 die），这个是照镜子
     #| （把结论给你看）。想知道「为什么被拒」时用它。
     method classify(Str:D $sql --> List) {
-        $!conn.classify-sql($sql).map(*.type).List;
+        self.conn.classify-sql($sql).map(*.type).List;
     }
 
 
@@ -72,13 +81,21 @@ class Duckula::Session {
     #| 后立刻建好视图，再把用户 SQL 包成计划节点。
     method bind-view(Str:D $sql --> Str) {
         my Str $view = self!view-name;
-        $!conn.execute("CREATE OR REPLACE TEMP VIEW $view AS $sql");
+        self.conn.execute("CREATE OR REPLACE TEMP VIEW $view AS $sql");
         @!views.push: $view;
         $view;
     }
 
     #| 临时视图的单调命名，避免与用户表撞名。
-    method !view-name(--> Str) { '__duckula_view_' ~ (++$!view-seq) }
+    #|
+    #| 用**进程级** `state` 而不是会话级计数器：`Session.new(:conn($c))` 允许
+    #| 多个会话共用一条连接，而临时视图是连接级的 —— 会话级计数会让两个会话
+    #| 都建出 `__duckula_view_1`，后者的 CREATE OR REPLACE 直接覆盖前者的
+    #| 视图，派生 Frame 之后就会读到另一个会话的数据（静默串数据）。
+    method !view-name(--> Str) {
+        state $seq = 0;
+        '__duckula_view_' ~ (++$seq);
+    }
 
     method !clean(Str:D $sql --> Str) {
         $sql.trim.subst(/ ';' $ /, '').trim;
@@ -92,10 +109,13 @@ class Duckula::Session {
     #| 值走参数绑定，不经过 SQL 文本；`?` 的个数必须与实参一致，否则当场 die。
     method sql(Str:D $sql, *@args, Bool :$unsafe = False --> Duckula::Frame) {
         my Str $text = self!clean($sql);
-        check-sql($text, :params(@args.elems), :strict(!$unsafe && $!strict), :conn($!conn));
+        check-sql($text, :params(@args.elems), :strict(!$unsafe && $!strict), :conn(self.conn));
 
-        my $res = $!conn.query($text, |@args);
+        # 先把参数渲染进 relation-sql，再执行。反过来的话（先 query 后
+        # render-bindings）渲染失败时写操作已经提交，调用方却收到异常，
+        # 一重试就是重复写入。
         my Str $relation = @args.elems ?? render-bindings($text, @args) !! $text;
+        my $res = self.conn.query($text, |@args);
 
         Duckula::Frame.new(session => self, relation-sql => $relation, result => $res);
     }
@@ -366,7 +386,7 @@ class Duckula::Session {
     method execute(Str:D $sql, *@args --> Int) {
         my Str $text = self!clean($sql);
         check-sql($text, :params(@args.elems), :strict(False));
-        $!conn.execute($text, |@args).Int;
+        self.conn.execute($text, |@args).Int;
     }
 
     #| 把一批 Raku 行写进已有表，走 Appender（单事务，失败整批回滚）。
@@ -398,7 +418,7 @@ class Duckula::Session {
                 # （比如用户上传的 SQL 文件）传进来时不能绕过安全网关。
                 # check-sql 的 strict 给 False：create-table 语义就是写，
                 # 但单语句 + 参数绑定校验仍然有效。
-                check-sql($clean, :params(0), :strict(False), :conn($!conn));
+                check-sql($clean, :params(0), :strict(False), :conn(self.conn));
                 $clean;
             }
             elsif $source.can('collect') { $source.collect.relation-sql }
@@ -433,7 +453,7 @@ class Duckula::Session {
         my Str $sql = do {
             if $source ~~ Str:D {
                 my Str $clean = self!clean($source);
-                check-sql($clean, :params(0), :strict(False), :conn($!conn));
+                check-sql($clean, :params(0), :strict(False), :conn(self.conn));
                 $clean;
             }
             elsif $source.can('collect') { $source.collect.relation-sql }
@@ -480,25 +500,26 @@ class Duckula::Session {
         # 那一条。所以视图得先建出来——否则 DuckDB 的解析器会说
         # `Table with name __duckula_view_1 does not exist`，校验永远过不了。
         # 建临时视图没有副作用（只是名字绑定），校验失败时再拆掉即可。
-        $!conn.execute("CREATE OR REPLACE TEMP VIEW $view AS {$frame.relation-sql}");
+        self.conn.execute("CREATE OR REPLACE TEMP VIEW $view AS {$frame.relation-sql}");
         @!views.push: $view;
 
         my Str $bound = replace-bare-ident($text, 'self', $view);
 
         {
             check-sql($bound, :params(@args.elems), :strict(!$unsafe && $!strict),
-                      :conn($!conn));
+                      :conn(self.conn));
             CATCH {
                 default {
-                    $!conn.execute("DROP VIEW IF EXISTS $view");
+                    self.conn.execute("DROP VIEW IF EXISTS $view");
                     @!views.pop;
                     .rethrow;
                 }
             }
         }
 
-        my $res = $!conn.query($bound, |@args);
+        # 同上：先渲染再执行，避免写操作已提交、渲染却抛异常。
         my Str $relation = @args.elems ?? render-bindings($bound, @args) !! $bound;
+        my $res = self.conn.query($bound, |@args);
 
         Duckula::Frame.new(session => self, relation-sql => $relation, result => $res);
     }
@@ -513,7 +534,7 @@ class Duckula::Session {
         my Set $protected = $force ?? Set.new() !! @!frames.map({ | .view-refs }).Set;
         for @!views -> $v {
             next if $v ∈ $protected;
-            $!conn.execute("DROP VIEW IF EXISTS $v");
+            self.conn.execute("DROP VIEW IF EXISTS $v");
         }
         @!views = @!views.grep({ $_ ∈ $protected });
     }
@@ -528,8 +549,19 @@ class Duckula::Session {
     }
 
     #| 关闭会话。只关自己开的连接；外部传入的连接仍归调用方所有。
+    #|
+    #| 关闭后会话进入 `closed` 状态，任何再用它的操作都会明确报错。不设这个
+    #| 状态的话，`DB::DuckDB` 会在下次取 `conn` 时**懒重开一个空内存库**，
+    #| 于是 close 之后的查询要么静默成功、要么报 `Table ... does not exist`
+    #| —— 看起来像数据丢了，实际是换了一个库。
     method close(--> Nil) {
+        return if $!closed;
         self.drop-views;
+        $!closed = True;
+        @!views = ();
+        @!frames = ();
         $!conn.close if $!owns-conn;
     }
+
+    method closed(--> Bool) { $!closed }
 }

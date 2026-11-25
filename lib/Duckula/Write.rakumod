@@ -3,6 +3,7 @@ use Duckula::SQL;
 use Duckula::X::Frame;
 use Duckula::IO;
 use Duckula::ExcelWrite;
+use Duckula::ExcelRead;
 
 #| 把结果「写出去」：落到 Parquet / CSV，或者写进一张真表。
 #|
@@ -195,10 +196,24 @@ our sub write-excel(
 
     if $native {
         # COPY 不支持绑定参数，路径必须自己转义成 SQL 字面量。
+        #
+        # 先写临时文件再校验/改名：DuckDB 的 XLSX 写出不会过滤 XML 1.0
+        # 非法字符，直接写目标路径会留下一个"读不回来"的坏文件（还会
+        # 毁掉原文件）。临时文件 + 产后自检能让失败保持原子。
+        my Str $tmp = "$path.tmp-{$*PID}";
+        LEAVE $tmp.IO.unlink if $tmp.IO.e;
         $session.conn.execute(
-            "COPY ({clean-sql($sql)}) TO {sql-literal($path)} "
+            "COPY ({clean-sql($sql)}) TO {sql-literal($tmp)} "
             ~ '(FORMAT XLSX, HEADER true)'
         );
+        my Str $bad = Duckula::ExcelRead::xlsx-illegal-char($tmp);
+        die Duckula::X::Frame.new(
+            reason => "to-excel: refusing to write an unreadable workbook ({$bad}). "
+                    ~ 'A string cell contains a control character XML 1.0 cannot '
+                    ~ 'represent; strip or replace it before exporting.'
+        ) unless $bad eq '';
+        $path.IO.unlink if $path.IO.e;
+        $tmp.IO.move($path);
         return $count;
     }
 

@@ -236,7 +236,12 @@ multi sub plan-query(Duckula::Plan::Project $p --> Duckula::Plan::Query) {
         );
     }
 
-    $q = materialize($q) if $q.locked;
+    #| Project 叠在 Sort 之上时也必须物化：DuckDB 里裸列引用的 ORDER BY
+    #| 会优先绑定到 SELECT 的输出别名，若这一层同时改了列名/值（cast、
+    #| fill-nulls、with-column），内层 `ORDER BY "v"` 就会排到「新 v」上，
+    #| 排序键被悄悄换掉。Filter 合到 Sort 层是安全的，所以不能把 order
+    #| 塞进 locked()，只在这里和 Aggregate 一样单独判断。
+    $q = materialize($q) if $q.locked || @($q.order).elems;
 
     Duckula::Plan::Query.new(
         from   => $q.from,

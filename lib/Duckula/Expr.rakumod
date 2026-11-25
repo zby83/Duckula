@@ -104,7 +104,12 @@ class Duckula::Expr {
 
     #| 布尔取反：`col('flag').not`
     method not(--> Duckula::Expr) {
-        Duckula::Expr.new(sql => "(NOT {$!sql})", columns => $!columns);
+        Duckula::Expr.new(
+            sql          => "(NOT {$!sql})",
+            columns      => $!columns,
+            is-aggregate => $!is-aggregate,
+            window       => $!window,
+        );
     }
     # 字符串方法：直接挂在 Expr 上，不做 `.str` 二级对象。
     # 二级对象会引入跨类前向引用（`Duckula::Expr` 引用后面定义的
@@ -184,10 +189,15 @@ class Duckula::Expr {
     #| 类型只能拼进文本，所以它和列名一样必须由我们保证合法 —— 带分号、引号、
     #| 注释符的一律拒绝，免得 CAST 之后的文本变成另一条语句。
     method cast(Str:D $type --> Duckula::Expr) {
+        # `is-aggregate` / `window` 必须一起带过去：`sum(v).cast('DOUBLE')`
+        # 仍然含聚合（agg 要认它），`rank().cast('VARCHAR')` 仍然含窗口
+        # （with-column 要给它钉行序锚点）。
         Duckula::Expr.new(
-            sql     => "CAST({$!sql} AS {check-type-name($type)})",
-            columns => $!columns,
-            label   => $!label,
+            sql          => "CAST({$!sql} AS {check-type-name($type)})",
+            columns      => $!columns,
+            label        => $!label,
+            is-aggregate => $!is-aggregate,
+            window       => $!window,
         );
     }
 
@@ -560,10 +570,14 @@ my sub coerce($v --> Duckula::Expr) {
 my sub binop(Str:D $op, $a, $b --> Duckula::Expr) {
     my Duckula::Expr $l = coerce($a);
     my Duckula::Expr $r = coerce($b);
+    # window 必须传播：`rank() OVER (...) + 0` 里仍然含窗口函数，with-column
+    # 要靠这个标志走行序锚定，否则整列的算完之后行序会被 DuckDB 重排。
+    my Str $w = $l.window // $r.window;
     Duckula::Expr.new(
         sql          => '(' ~ $l.sql ~ ' ' ~ $op ~ ' ' ~ $r.sql ~ ')',
         columns      => $l.columns ∪ $r.columns,
         is-aggregate => $l.is-aggregate || $r.is-aggregate,
+        window       => $w,
     );
 }
 
@@ -588,7 +602,12 @@ multi sub infix:</>(Duckula::Expr:D $a, Any:D $b --> Duckula::Expr) is export { 
 multi sub infix:</>(Any:D $a, Duckula::Expr:D $b --> Duckula::Expr) is export { binop('/', $a, $b) }
 
 multi sub prefix:<->(Duckula::Expr:D $a --> Duckula::Expr) is export {
-    Duckula::Expr.new(sql => "(-{$a.sql})", columns => $a.columns);
+    Duckula::Expr.new(
+        sql          => "(-{$a.sql})",
+        columns      => $a.columns,
+        is-aggregate => $a.is-aggregate,
+        window       => $a.window,
+    );
 }
 
 # ============================================================
@@ -661,8 +680,19 @@ my sub func-list(Str:D $fn, *@vals, Int:D :$min! --> Duckula::Expr) {
         if @vals.elems < $min;
     my @e = @vals.map({ coerce($_) });
     my Set $cols = Set.new;
-    for @e -> $e { $cols = $cols ∪ $e.columns }
-    Duckula::Expr.new(sql => $fn ~ '(' ~ @e.map(*.render).join(', ') ~ ')', columns => $cols);
+    my Str $w;
+    my Bool $agg = False;
+    for @e -> $e {
+        $cols = $cols ∪ $e.columns;
+        $agg = True if $e.is-aggregate;
+        $w = $e.window if !$w.defined && $e.window.defined;
+    }
+    Duckula::Expr.new(
+        sql          => $fn ~ '(' ~ @e.map(*.render).join(', ') ~ ')',
+        columns      => $cols,
+        is-aggregate => $agg,
+        window       => $w,
+    );
 }
 
 #| SQL CASE 表达式。两种写法都支持：
@@ -683,6 +713,8 @@ sub case-when(*@raw, :$else --> Duckula::Expr) is export {
 
     my @parts;
     my Set $cols = Set.new;
+    my Str $w;
+    my Bool $agg = False;
     for @arms -> $arm {
         die Duckula::X::Frame.new(
             reason => 'each case-when arm must be a two-element list: (condition, value)'
@@ -693,13 +725,24 @@ sub case-when(*@raw, :$else --> Duckula::Expr) is export {
         my Duckula::Expr $val  = coerce($v);
         @parts.push: 'WHEN ' ~ $cond.render ~ ' THEN ' ~ $val.render;
         $cols = $cols ∪ $cond.columns ∪ $val.columns;
+        for ($cond, $val) -> $e {
+            $agg = True if $e.is-aggregate;
+            $w = $e.window if !$w.defined && $e.window.defined;
+        }
     }
     if $else.defined {
         my $e = coerce($else);
         @parts.push: 'ELSE ' ~ $e.render;
         $cols = $cols ∪ $e.columns;
+        $agg = True if $e.is-aggregate;
+        $w = $e.window if !$w.defined && $e.window.defined;
     }
-    Duckula::Expr.new(sql => 'CASE ' ~ @parts.join(' ') ~ ' END', columns => $cols);
+    Duckula::Expr.new(
+        sql          => 'CASE ' ~ @parts.join(' ') ~ ' END',
+        columns      => $cols,
+        is-aggregate => $agg,
+        window       => $w,
+    );
 }
 
 #| `ibis.least` / `ibis.greatest` 的直接对应；参数可以是 Expr 或字面量。
@@ -715,8 +758,10 @@ sub isin-subquery($value, Str:D $subquery --> Duckula::Expr) is export {
     check-fragment($subquery);
     my Duckula::Expr $v = coerce($value);
     Duckula::Expr.new(
-        sql     => $v.render ~ ' IN (' ~ $subquery ~ ')',
-        columns => $v.columns,
+        sql          => $v.render ~ ' IN (' ~ $subquery ~ ')',
+        columns      => $v.columns,
+        is-aggregate => $v.is-aggregate,
+        window       => $v.window,
     );
 }
 

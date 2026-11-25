@@ -87,6 +87,22 @@ sub xml-escape(Str:D $s --> Str) {
       .subst("'", '&apos;', :g);
 }
 
+#| XML 1.0 不允许的字符：直接写进 sheet1.xml 会让整个文件不是 well-formed
+#| （DuckDB / ElementTree / Excel 全部拒收）。宁可当场报错，也不要产出一个
+#| "写入成功但读不回来"的坏文件 —— 静默写坏文件比报错更难查。
+my sub check-xml-chars(Str:D $s, Str:D $where --> Nil) {
+    for $s.ords -> Int $o {
+        next unless $o <= 0x08 || $o == 0x0B || $o == 0x0C
+                 || (0x0E <= $o <= 0x1F) || $o == 0xFFFE || $o == 0xFFFF;
+        die Duckula::X::Frame.new(
+            reason => "$where contains control character U+"
+                    ~ $o.fmt('%04X')
+                    ~ " which XML 1.0 cannot represent; "
+                    ~ 'strip or replace it before to-excel'
+        );
+    }
+}
+
 sub col-letter(Int:D $i --> Str) {
     my Str $s = '';
     my Int $n = $i + 1;
@@ -106,6 +122,7 @@ sub clean-sheet(Str:D $name --> Str) {
     die Duckula::X::Frame.new(
         reason => 'sheet name cannot contain []:*?/\\'
     ) if $s ~~ /<[\[ \] \: \* \? \/ \\]>/;
+    check-xml-chars($s, 'sheet name');
     $s.substr(0, 31);
 }
 
@@ -123,8 +140,10 @@ sub cell-xml(Str:D $ref, $v --> Str) {
         my Str $n = $v ~~ Rat ?? $v.Num.Str !! $v.Str;
         return "<c r=\"$ref\"><v>{$n}</v></c>";
     }
-    my Str $text = xml-escape($v.Str);
-    "<c r=\"$ref\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{$text}</t></is></c>";
+    my Str $text = $v.Str;
+    check-xml-chars($text, "cell $ref");
+    "<c r=\"$ref\" t=\"inlineStr\"><is><t xml:space=\"preserve\">"
+        ~ xml-escape($text) ~ "</t></is></c>";
 }
 
 sub sheet-xml(@names, @rows --> Str) {

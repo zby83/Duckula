@@ -2748,6 +2748,156 @@ col2 type=BIGINT   at0=42         to-list0=42
 
 ---
 
+### 8.56 P0 隐患：十组"不报错但结果错"（v0.49.0）
+
+一次系统性排查（三路代码审查 + 逐条写脚本复现）找出 26 个问题，其中 10 组会
+静默产生错误数据。这里记录根因与修法；回归在 `t/46-p0-hardening`（28 项）。
+
+#### 1. 共享连接的两个 Session 会互相覆盖临时视图
+
+`!view-name` 原来用**会话级**计数器 `$!view-seq`。`Session.new(:conn($c))`
+允许两个会话共用一条连接，而临时视图是**连接级**的：两边都建
+`__duckula_view_1`，后者 `CREATE OR REPLACE` 直接覆盖前者，先建视图的会话
+之后派生出的 Frame 读到的是另一个会话的数据（实测 A 的 `head(1)` 返回 2）。
+
+改成进程级 `state $seq`：同一进程内的会话不可能撞名；跨进程更不可能共用
+连接。视图名格式不变，`Frame.view-refs` 的正则与既有测试都不用动。
+
+#### 2. Project 叠在 Sort 之上不能物化 = 排序键被换掉
+
+SQL 里裸列引用的 `ORDER BY` **优先绑定 SELECT 的输出别名**。`Query.locked`
+只把 select / group / limit / offset 当屏障，`plan-query(Project)` 于是把
+`ORDER BY "v"` 和"改名/改值"的投影留在同一层：
+
+```raku
+$e.lazy.sort-values('v').cast('v' => 'VARCHAR')
+# 原来: SELECT ..., CAST("v" AS VARCHAR) AS "v" FROM (...) ORDER BY "v"  ← 按字符串排
+# 现在: SELECT ... FROM (SELECT ... ORDER BY "v") ...                    ← 按数值排
+```
+
+修法与 `Aggregate` 对齐：`materialize if $q.locked || @($q.order).elems`。
+**不能**把 order 塞进 `locked()` —— Filter 合到 Sort 层是安全的，塞进去会
+把本来能合并的一层拆开。
+
+#### 3. Expr 组合构造丢了 `window` / `is-aggregate`
+
+`+` 传播了 `is-aggregate` 却没传播 `window`；`cast` / `not` / `coalesce`
+/ `case-when` / `isin-subquery` 则两个都丢。后果：
+
+- `with-column((rank(:desc) + 0))` 不被识别成窗口表达式 → 没有 `__duckula_ord`
+  锚点 → DuckDB 按窗口顺序重排整表（实测行序 1,2,3 变成 2,3,1，
+  **eager 与 lazy 一起错，所以两条路径对账抓不到**）；
+- `agg(sum(v).cast('DOUBLE'))` 因 `is-aggregate` 丢失被当成"非聚合"拒绝。
+
+三处构造（一元、二元、多参函数）统一传播：`window` 取任一操作数的窗口子句
+（只关心 defined），`is-aggregate` 取 OR，`bare-agg` 一律保持 False（复合
+表达式不能直接补 `OVER ()`）。
+
+#### 4. Raku 的 `Rat.Str` 只有 6 位小数
+
+`my $rate = $a / $b` 在 Raku 里得到的是 `Rat`，而 `(1/3).Str` 是
+`"0.333333"`。`sql-literal(Numeric)` 直接 `.Str`，于是 `3 * (1/3)` 在 SQL 里
+是 `3 * 0.333333 = 0.999999`，**eager / lazy 完全一致，测试对账同样抓不到**。
+
+`sql-literal(Rat)` 现在分两种：分母只含 2/5 因子时按精确十进制渲染
+（`1/10 → 0.1`），否则渲染成 `(n.0 / d)` 交给 DuckDB 做浮点除（与 `Num`
+语义一致）。阈值 `filter(col('x') > 2/3)` 这类用法一并修正。顺带补了
+`Date` / `DateTime` 字面量（原先落到 `unsupported SQL literal`）。
+
+#### 5. `Session.sql` 先执行、后渲染
+
+```raku
+my $res = $!conn.query($text, |@args);          # ← 写操作已提交
+my Str $relation = @args.elems ?? render-bindings($text, @args) !! $text;  # ← 这里抛
+```
+
+`render-bindings` 遇到不支持的参数类型会 die，但那时 INSERT 已经落库：调用方
+收到异常、重试就变成重复写入。现在先渲染出 `relation-sql`，再执行。配合第 4
+条的 `Date` 支持，`insert ... values (?)` 带日期也能正常走通。
+
+#### 6. `close` 之后的使用会静默重开空库
+
+`Session.close` 只关了自有连接，没有状态；`DB::DuckDB` 的 `conn` 访问器下次
+会**懒重开一个空内存库**。于是 `close` 之后的查询要么静默成功（空库），要么
+报 `Table ... does not exist` —— 用户会以为数据丢了。
+
+新增 `$!closed` 与 `closed()`；`close` 置位、清空 `@!views`/`@!frames`；
+`conn` 在 closed 时抛 `Duckula::X::Frame`。Session 内部所有 `$!conn` 取值改走
+`self.conn`，Frame 等外部路径自然被同一道门挡住。重复 `close` 幂等。
+
+#### 7. `ARRAY` 列变文本、`UNION` 列变 NULL
+
+DB::DuckDB 的 `%NAME` 映射里没有 `ARRAY(33)` / `UNION(28)`，`ColumnView.type`
+对两者都返回 `'UNKNOWN'`。`Decode` 按类型名前缀判断，于是：
+
+| 类型 | 修前 | 修后 |
+|---|---|---|
+| `INTEGER[3]` | `"[1, 2, 3]"`（文本） | `(1, 2, 3)`（`to-list(:typed)`） |
+| `UNION` | 整列 `Any`（静默 NULL） | 明确 die，提示先 cast 成 VARCHAR/JSON |
+
+`type-decode-kind` 增加 `:$tid` 参数（ARRAY → kind 3，UNION → kind 4），
+调用方传 `$view.tid`。UNION 在 ColumnView 层**确实拿不到值**（`at()` 与
+`to-list(:typed)` 都是 `Any`），所以只能拒绝 —— 静默给一列 NULL 比报错危险得多。
+
+#### 8. Excel 兜底读：大整数与 NULL
+
+两个独立缺陷：
+
+- `9007199254740993` 被推成 DOUBLE，读回 `9007199254740992`（身份证 / 订单号
+  级别）。类型推断记录"是否全整数 + 最大绝对值"：超过 2^53 用 BIGINT，
+  超过 int64 用 HUGEINT；**普通整数列仍保持 DOUBLE**，因为 `t/28` 有"兜底读
+  与原生 `read_xlsx` 类型一致"的契约，不能整列改类型。
+- 空白单元格返回 `''`：NULL 变成空串，并把整列从数值降级成 VARCHAR。现在
+  `<c/>`（没有 `<v>`）返回 `Any`，推断时跳过空值，灌库时落 NULL。
+
+#### 9. Excel 写出：XML 非法字符会产出读不回来的文件
+
+控制字符（`U+0000–U+0008` 等）在 XML 1.0 里非法。修前 `to-excel` 会"成功"
+返回，但产出的文件 DuckDB / ElementTree / Excel 全部拒收：
+
+- **兜底写**：`xml-escape` 前先扫一遍，遇到非法字符当场 die，并指出是哪个
+  单元格、哪个码位；
+- **原生 `COPY ... (FORMAT XLSX)`**：DuckDB 的写出同样不过滤。改为先写
+  `$path.tmp-<pid>`，用 `Duckula::ExcelRead::xlsx-illegal-char` 解压自检，
+  没问题再改名到目标路径。**失败时临时文件删掉、原文件不动** —— 顺带解决
+  "写一半把旧文件毁了"的问题。
+
+#### 10. 可空 BOOLEAN 的 IPC 写出：true 全变 false（上游 bug）
+
+`write-ipc` 的 Raku 兜底路径会把 `(true, false, NULL)` 写成
+`(false, false, NULL)`。DuckDB 给的缓冲区是对的（实测 validity `0x7F`、data
+`0xFF`），问题在 `Arrow::IPC::Write::BodyAcc.clear-bits`：
+
+```raku
+$!data[$b] = $!data[$b] +& ~(1 +< ($i % 8));   # ← Raku 的 ~ 是字符串化！
+```
+
+Raku 里 `~` 是**字符串化**，`~(1 +< 7)` 得到 `128` 而不是 `-129`。于是
+"清掉第 7 位"实际等于"只保留第 7 位"，其余位全被清零。没有 NULL 的布尔列
+不触发这段归一化，所以问题只在可空列上出现。
+
+修复在 **Arrow::IPC 0.1.3**（同机另一个仓库）：改成
+`0xFF +^ (1 +< $i)`，新增可空布尔往返回归，并用修复后的写侧重生成
+`t/fixtures` —— 原夹具本身就是坏字节，上游 `01-ipc` 里
+`[False, False, Any]` 的断言把错误行为固化成了"预期"。Duckula 侧依赖提到
+`Arrow::IPC:ver<0.1.3+>`。
+
+#### 教训
+
+1. **"不报错"比"报错"危险**。这十组里有八组测试全绿、调用方也看不出问题，
+   只有拿真实值逐条对账才暴露。性能/语义改造后要问"这个值还对吗"，不能只问
+   "跑通了吗"。
+2. **元数据是跨函数契约**。`Expr` 的 `window` / `is-aggregate` 只要有一个
+   构造器忘了传，下游行为就静默退化；新增构造器时统一走传播 helper。
+3. **上游 bug 要在上游修，但要先证实是哪一侧**。IPC 布尔这条用 pyarrow
+   独立读了一遍才确定是"写坏"而不是"读坏"（`decode-ipc` 自己读自己永远是
+   自洽的）。修完上游后，Duckula 侧只需要提依赖版本。
+4. **别让兜底路径与原生路径的类型契约悄悄分叉**。Excel 大整数改 BIGINT 时
+   `t/28` 立刻用"与 read_xlsx 一致"的断言挡住；最终选择只在 DOUBLE 会丢精度
+   的区间（>2^53）才偏离原生。
+
+---
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /

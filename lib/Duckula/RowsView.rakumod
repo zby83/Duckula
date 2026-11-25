@@ -45,15 +45,15 @@ class Duckula::RowsView does Positional does Iterable {
     has $!result;
     has @!views;
     has Int $!n;
-    #| 每列的解码目标：0=原样，1=Int，2=Rat，3=嵌套（需 :typed）
+    #| 每列的解码目标：0=原样，1=Int，2=Rat，3=嵌套（需 :typed），4=UNION（不支持）
     has @!col-decode;
     #| 全量 :typed 解码后的列式缓存（Array / List 时一次算完，之后复用）
     has @!typed-cols;
     has Bool $!typed-cached = False;
 
     submethod BUILD(:$!result, :@!views, Int :$!n) {
-        # 预先扫描每列的 type，决定解码目标（委托 Duckula::Decode）
-        @!col-decode = @!views.map(-> $v { type-decode-kind(($v.type // '').Str) });
+        # 预先扫描每列的 type/tid，决定解码目标（委托 Duckula::Decode）
+        @!col-decode = @!views.map(-> $v { type-decode-kind(($v.type // '').Str, $v.tid) });
     }
 
     #| 行数 —— 直接从 ColumnView 的元数据拿，不碰数据。
@@ -136,8 +136,9 @@ class Duckula::RowsView does Positional does Iterable {
         my @r;
         for @!views.kv -> Int $ci, $v {
             my $kind = @!col-decode[$ci];
-            if $kind == 3 {
-                # 嵌套列：全量缓存可能已算好，没算就先算
+            if $kind >= 3 {
+                # 嵌套（3）或 UNION（4）：列级解码，UNION 会在 column-decode 里
+                # 给出明确错误（全量缓存可能已算好，没算就先算）
                 self!materialize-typed() unless $!typed-cached;
                 @r.push(@!typed-cols[$ci][$i]);
             } else {

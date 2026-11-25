@@ -1,14 +1,28 @@
 use v6.d;
 use DB::DuckDB;
+use Duckula::X::Frame;
+
+#| DB::DuckDB 的 `%NAME` 映射里没有这两个 tid，`ColumnView.type` 都会回落成
+#| `'UNKNOWN'`，所以只能按 tid 判断。
+#|   ARRAY(33)：`to-list(:typed)` 能给真值（和 LIST 一样）
+#|   UNION(28)：`at()` / `to-list(:typed)` 都给 Any —— ColumnView 层拿不到值
+my constant TID-UNION = 28;
+my constant TID-ARRAY = 33;
 
 #| DuckDB ColumnView 类型 → 解码目标：
 #|   0 = 原样（已经是 Raku 原生或不需要转换）
 #|   1 = Int（HUGEINT / BIGINT / INTEGER / SMALLINT / TINYINT + 无符号版）
 #|   2 = Rat（DECIMAL / NUMERIC）
-#|   3 = 嵌套（LIST / ARRAY / STRUCT / MAP / UNION / ENUM ——
-#|       需要 DB::DuckDB 1.4.0 的 ColumnView.to-list(:typed) 拿真值）
-sub type-decode-kind(Str $t-raw --> Int) is export {
+#|   3 = 嵌套（LIST / ARRAY / STRUCT / MAP / ENUM）——
+#|       需要 DB::DuckDB 1.4.0 的 ColumnView.to-list(:typed) 拿真值
+#|   4 = UNION —— ColumnView 层解不了，取值时明确报错而不是静默回 NULL
+sub type-decode-kind(Str $t-raw, Int $tid = 0 --> Int) is export {
     my Str $t = $t-raw.uc;
+
+    # 先看 tid：ARRAY / UNION 的 type 名都是 'UNKNOWN'，靠前缀判断会漏，
+    # 漏掉的后果是 ARRAY 静默变文本、UNION 静默变 NULL。
+    return 4 if $tid == TID-UNION;
+    return 3 if $tid == TID-ARRAY;
 
     if $t.starts-with('LIST') || $t.starts-with('ARRAY')
        || $t.starts-with('STRUCT') || $t.starts-with('MAP')
@@ -59,9 +73,18 @@ sub val-decode($raw, Int $kind --> Mu) is export {
 #| 导致和原始 Series.to-list 返回值类型不一致。
 sub column-decode($view --> List) is export {
     my Str $t = ($view.type // '').Str;
-    my Int $kind = type-decode-kind($t);
+    my Int $kind = type-decode-kind($t, $view.tid);
 
-    # 嵌套类型（LIST/ARRAY/STRUCT/MAP/UNION/ENUM）—— DB::DuckDB 1.4.0
+    # UNION：ColumnView 的 at()/to-list(:typed) 都给 Any，拿不到值。
+    # 静默返回一列 NULL 比报错更危险，所以这里明确拒绝；用户可以在 SQL 里
+    # `union_value(...)::VARCHAR` 或 cast 成 JSON 后再进来。
+    die Duckula::X::Frame.new(
+        reason => 'UNION columns cannot be decoded through ColumnView '
+                ~ '(DB::DuckDB returns NULL for every value). '
+                ~ 'Cast the column to VARCHAR or JSON in SQL first.'
+    ) if $kind == 4;
+
+    # 嵌套类型（LIST/ARRAY/STRUCT/MAP/ENUM）—— DB::DuckDB 1.4.0
     # 的 ColumnView.to-list(:typed) 返回真值（List/Hash）。
     if $kind == 3 {
         return $view.to-list(:typed);

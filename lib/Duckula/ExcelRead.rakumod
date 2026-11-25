@@ -214,14 +214,22 @@ sub cell-value(Str:D $attrs, Str:D $inner, @shared) {
 
     my Int $vs = $inner.index('<v>');
     my Str $v = '';
+    my Bool $has-v = False;
     if $vs.defined {
         my Int $ve = $inner.index('</v>', $vs + 3);
-        $v = xml-text($inner.substr($vs + 3, $ve - $vs - 3)) if $ve.defined;
+        if $ve.defined {
+            $v = xml-text($inner.substr($vs + 3, $ve - $vs - 3));
+            $has-v = True;
+        }
     }
 
-    return @shared[$v.Int] // '' if $type eq 's';
+    # 没有 <v> 的单元格是真的空白 —— 必须返回 Any（NULL），不能返回空字符串：
+    # 返回 '' 会让 NULL 变成空串，并且把整列从数值降级成 VARCHAR。
+    return @shared[$v.Int] // Any if $type eq 's';
+    return Any unless $has-v;
     return $v eq '1' ?? True !! False if $type eq 'b';
-    return $v if $type eq 'str' || $type eq 'e' || $v eq '';
+    return $v if $type eq 'str' || $type eq 'e';
+    return Any if $v eq '';
     return $v + 0
         if $v ~~ /^ <[+\-]>? \d+ ['.' \d*]? <[eE]>? <[+\-]>? \d* $/;
     $v;
@@ -468,6 +476,9 @@ our sub read-excel(
     my @seen;
     my @all-bool;
     my @all-num;
+    #| 全整数列用 BIGINT（大整数精确），只有出现小数才退 DOUBLE。
+    my @all-int;
+    my @int-max;
 
     # all-varchar 且带表头时，第一遍只取表头即可定表结构。
     # 非 all-varchar 需要推断类型：先流式扫一遍收集每列的类型状态。
@@ -478,6 +489,8 @@ our sub read-excel(
                 @seen = False xx @headers.elems;
                 @all-bool = True xx @headers.elems;
                 @all-num = True xx @headers.elems;
+                @all-int = True xx @headers.elems;
+                @int-max = 0 xx @headers.elems;
             } else {
                 my Int $w = @cells.elems;
                 if !$header && $w > @headers.elems {
@@ -486,6 +499,8 @@ our sub read-excel(
                     @seen.append(False xx ($w - $old));
                     @all-bool.append(True xx ($w - $old));
                     @all-num.append(True xx ($w - $old));
+                    @all-int.append(True xx ($w - $old));
+                    @int-max.append(0 xx ($w - $old));
                 }
                 if $all-varchar {
                     @seen.append(True xx (@cells.elems - @seen.elems)) if @cells.elems > @seen.elems;
@@ -496,6 +511,8 @@ our sub read-excel(
                         @seen[$c] = True;
                         @all-bool[$c] = False unless $v ~~ Bool;
                         @all-num[$c]  = False unless $v ~~ Numeric;
+                        @all-int[$c]  = False unless $v ~~ Int;
+                        @int-max[$c]  = $v.abs if $v ~~ Int && $v.abs > @int-max[$c];
                     }
                 }
             }
@@ -504,6 +521,14 @@ our sub read-excel(
         @types = (0 ..^ $width).map(-> $c {
             !@seen[$c] ?? 'VARCHAR'
             !! @all-bool[$c] ?? 'BOOLEAN'
+            # 普通整数列仍用 DOUBLE —— 与 DuckDB 原生 read_xlsx 的类型保持一致
+            # （t/28 的"两条路径一致"契约）。只有超出 2^53、DOUBLE 必然丢精度
+            # 的整数才改用 BIGINT / HUGEINT，宁可与原生不同也不静默改值。
+            !! @all-int[$c] ?? (
+                   @int-max[$c] <= 9007199254740992 ?? 'DOUBLE'
+                   !! @int-max[$c] <= 9223372036854775807 ?? 'BIGINT'
+                   !! 'HUGEINT'
+               )
             !! @all-num[$c] ?? 'DOUBLE'
             !! 'VARCHAR'
         }).Array;
@@ -552,6 +577,24 @@ our sub read-excel(
         unless $created;
 
     $session.sql('SELECT * FROM ' ~ quote-ident($table));
+}
+
+#| 检查一份 xlsx 里是否存在 XML 1.0 非法字符（U+0000–U+0008 等）。
+#|
+#| 有些写入方（例如 DuckDB 自带的 `COPY ... (FORMAT XLSX)`）不会过滤这些
+#| 字符，产出的文件 Excel / read_xlsx / 任何 XML 解析器都读不回来。写侧
+#| 拿这个做一次产后自检，返回第一处问题描述；没问题返回空字符串。
+our sub xlsx-illegal-char(Str:D $path --> Str) is export {
+    my %entries = zip-entries(slurp($path, :bin));
+    for %entries.kv -> $name, $text {
+        next unless $name.ends-with('.xml');
+        for $text.ords -> Int $o {
+            next unless $o <= 0x08 || $o == 0x0B || $o == 0x0C
+                     || (0x0E <= $o <= 0x1F) || $o == 0xFFFE || $o == 0xFFFF;
+            return "$name contains U+" ~ $o.fmt('%04X');
+        }
+    }
+    '';
 }
 
 #| 只看骨架：sheet 名和行列数（不建表）。

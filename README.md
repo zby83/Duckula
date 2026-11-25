@@ -424,6 +424,36 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.49.0**：P0 隐患排查与修复（10 组）—— 三路代码审查 + 逐条实测，修掉一批
+  "不报错但结果错"的问题：
+  - **共享 `:conn` 的两个 Session 建同名临时视图**、后者覆盖前者，派生 Frame
+    读到另一个会话的数据（视图名改为进程级单调序号）；
+  - **lazy 的 Project 叠在 Sort 之上不物化**：DuckDB 把裸列 `ORDER BY` 重绑到
+    输出别名，`cast` / `fill-nulls` / `with-column` 会悄悄换掉排序键；
+  - **Expr 组合丢 `window` / `is-aggregate` 元数据**（`+`、`cast`、`not`、
+    `coalesce`、`case-when`、`isin-subquery`）→ `with-column` 不再锚定行序、
+    `agg(sum.cast('DOUBLE'))` 被误拒；
+  - **Raku 的 `Rat` 字面量被 `.Str` 截成 6 位小数**：`3 * (1/3)` 得到
+    `0.999999`；改为有限小数精确渲染、循环小数用浮点除，并补上 `Date` /
+    `DateTime` 字面量与绑定参数；
+  - **`Session.sql` 先执行后渲染**：写操作已提交却对外抛异常（`render-bindings`
+    挪到 `query` 之前）；
+  - **`close` 后继续用会静默重开空库**：新增 `closed` 状态，所有入口经 `conn`
+    取值时明确报错；
+  - **定长 `ARRAY` 列静默变文本、`UNION` 列静默变 NULL**：按 `ColumnView.tid`
+    识别（两者 type 名都是 `UNKNOWN`）；ARRAY 走 `:typed` 真值，UNION 明确
+    拒绝；
+  - **Excel 兜底读**：大整数被推成 DOUBLE（`9007199254740993` 变
+    `...992`）、空白单元格变空串；现在只有超出 2^53 才用 BIGINT/HUGEINT，
+    空白回 NULL；
+  - **Excel 写出控制字符**：兜底写当场报错（不再产出读不回来的坏 XML）；
+    原生 `COPY ... (FORMAT XLSX)` 路径改为 **临时文件 + 产后自检 + 改名**，
+    失败不毁原文件；
+  - **可空 `BOOLEAN` 的 IPC 写出把 true 写成 false**。根因在
+    `Arrow::IPC`：`clear-bits` 把 Raku 的字符串化 `~` 当成按位取反，
+    "清 null 位"实际成了"只保留 null 位"。已在 **Arrow::IPC 0.1.3** 修复并
+    加回归，本包依赖提到 `0.1.3+`。
+  新增 `t/46-p0-hardening`（28 项）钉住以上行为，全套 47 文件 **1677 项**。
 - **v0.48.2**：文档补齐 —— 0.38.0–0.48.1 共 11 个版本的代码改动都没有对应的
   文档条目，README「状态」与 ARCHITECTURE 停在 0.37.0 / §8.44。这次按
   `git show` 的改动逐条补上 §8.45–§8.54（嵌套真值、公共解码器、入口只查一次、
