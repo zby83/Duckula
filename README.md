@@ -424,6 +424,27 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.50.0**：P1 生命周期与沙箱修复：
+  - **Session 不再强引用 Frame**。以前 `@!frames` 从活的 Session 出发可达，
+    Frame 与它的 `Result` 永远不回收；`register-frame` 还是 O(n) 去重，建
+    Frame 的总代价 O(n²)。现在只按**视图名**记引用计数，没有视图引用的
+    Frame 完全不登记：3000 个派生 Frame 从 ~5 s 降到 **0.12 s**，Frame 也
+    可以正常回收。
+  - **活 LazyFrame / Frame 依赖的临时视图不再被 `drop-views` 误删**。
+    引用挂在计划树的 `ViewRef` 上（派生计划共享同一份），视图计数归零前
+    会被跳过；`:force` 才是无条件清空。
+  - **被 Guard 拒绝的 `LazyFrame.sql` 不再残留临时视图**（失败即
+    `discard-view`）。
+  - **沙箱补口**：`:sandbox` 会话下 `write-ipc` / `Arrow.write-ipc` 现在
+    明确拒绝（以前能直接写文件）；`:sandbox` 也不再接受借用的 `:conn`
+    —— `enable_external_access=false` 运行期不可逆，不能永久废掉别人的连接。
+  - **`join(:suffix(''))` 撞名不再死循环**，改成当场报错。
+  - **`write-ipc` 非法 `:format` 不再先把目标文件清成 0 字节**：先白名单
+    校验，再走临时文件 + 改名，编码失败也不毁旧文件。
+  注意：视图引用计数的归还在 `DESTROY` 里，而 Rakudo 的 GC 时机不确定
+  （普通对象常常到进程退出才触发），所以 `drop-views` 默认保护可能"多保护
+  一段时间"；要立刻清干净用 `drop-views(:force)`。新增 `t/47-p1-hardening`
+  （24 项），全套 48 文件 **1701 项**。
 - **v0.49.0**：P0 隐患排查与修复（10 组）—— 三路代码审查 + 逐条实测，修掉一批
   "不报错但结果错"的问题：
   - **共享 `:conn` 的两个 Session 建同名临时视图**、后者覆盖前者，派生 Frame

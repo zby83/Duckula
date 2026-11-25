@@ -80,8 +80,8 @@ class Duckula::Frame {
 
     #| 本 Frame 的 relation-sql 里引用的临时视图名（`__duckula_view_N`）。
     #| LazyFrame.sql 会把 self 替换成临时视图名 —— 这个视图必须在
-    #| Frame 活着时存在。Session.drop-views 靠这份清单跳过被活 Frame
-    #| 引用的视图，避免 Frame 悬空。
+    #| Frame 活着时存在。Session 按名字记引用计数（不持有 Frame 对象），
+    #| drop-views 只跳过计数非零的视图。
     has @!view-refs = ();
     method view-refs(--> List) { @!view-refs }
 
@@ -94,11 +94,16 @@ class Duckula::Frame {
         # 自动从 relation-sql 提取对临时视图的引用（LazyFrame.sql 会把
         # self 替换成 __duckula_view_N）。这些视图在 Frame 活着时不能 DROP。
         @!view-refs = $!relation-sql.match(/"__duckula_view_" \d+/, :global).map({ .Str }).unique.List;
-        $!session.register-frame(self);
+        $!session.retain-views(@!view-refs) if @!view-refs.elems;
     }
 
     submethod DESTROY {
-        $!session.unregister-frame(self) if $!session.defined;
+        # 注意：Rakudo 的 DESTROY 时机由 GC 决定（普通对象常常到进程退出
+        # 才触发），所以视图引用计数的归还**不是确定性的**。它保证"活着
+        # 的对象一定保护视图"，但可能多保护一段时间；要立刻清干净用
+        # `drop-views(:force)`。
+        $!session.release-views(@!view-refs)
+            if $!session.defined && @!view-refs.elems;
     }
 
     method !materialize(--> Nil) {
@@ -360,6 +365,13 @@ class Duckula::Frame {
     #|
     #| `format` 参数只在 Raku 兜底时生效（原生总是 file 格式 IPC）。
     method write-ipc(Str:D $path, Str:D :$format = 'file' --> Nil) {
+        # 先校验 format 再碰文件：底层 Arrow::IPC 是"先 open(:w) 再校验"，
+        # 非法 format 会把已有文件截成 0 字节再抛错。
+        die Duckula::X::Frame.new(
+            reason => "write-ipc: unknown format '$format' (expected file or stream)"
+        ) unless $format eq 'file' || $format eq 'stream';
+        $!session.require-file-access('Frame.write-ipc');
+
         # 原生路径：DB::DuckDB.to-arrow-ipc 是 C++ 侧直接出 IPC，比
         # Raku 侧 Arrow::IPC 编码快一个数量级。建临时 VIEW 包装
         # relation-sql → 取 IPC Buf → 写文件 → DROP VIEW。
@@ -367,19 +379,29 @@ class Duckula::Frame {
             my $vn = ($!session.WHICH.gist.comb(/<[A..Z a..z 0..9 _]>/)).join.substr(0, 16);
             my $viewname = "__duckula_ipc_$vn";
             $!session.conn.execute("CREATE TEMP VIEW $viewname AS ($!relation-sql)");
+            # 临时文件 + 改名：编码中途失败不会留下半截文件，也不会毁掉旧文件。
+            my Str $tmp = "$path.tmp-{$*PID}";
             my $ok = False;
             try {
                 my $buf = $!session.conn.to-arrow-ipc($viewname);
-                $buf.io.spurt($path);
+                $buf.io.spurt($tmp);
                 $ok = True;
             }
             CATCH { }
             $!session.conn.execute("DROP VIEW IF EXISTS $viewname");
-            return Nil if $ok;
+            if $ok {
+                $path.IO.unlink if $path.IO.e;
+                $tmp.IO.move($path);
+                return Nil;
+            }
+            $tmp.IO.unlink if $tmp.IO.e;
         }
         # 兜底：Raku 编码路径
         my $a = self.arrow;
-        LEAVE $a.free;
+        # `$a` 必须在 LEAVE 里判空：LEAVE 是块级 phaser，方法前面若提前 die
+        # （沙箱 / 非法 format），这里拿到的是未初始化的 Any，`$a.free` 会把
+        # 真正的错误顶掉。
+        LEAVE $a.free if $a.defined;
         $a.write-ipc($path, :$format);
     }
 
@@ -391,6 +413,9 @@ class Duckula::Frame {
     #|
     #| `format` 参数只在 Raku 兜底时生效（原生总是返回 DuckDB 产的 IPC）。
     method ipc-buf(Str:D :$format = 'stream' --> Buf) {
+        die Duckula::X::Frame.new(
+            reason => "ipc-buf: unknown format '$format' (expected file or stream)"
+        ) unless $format eq 'file' || $format eq 'stream';
         # VIEW 名字不能有特殊字符 —— DuckDB 标识符只允许 [A-Za-z0-9_]
         if $!session.conn.arrow-available {
             my $vn = ($!session.WHICH.gist.comb(/<[A..Z a..z 0..9 _]>/)).join.substr(0, 16);
@@ -406,7 +431,7 @@ class Duckula::Frame {
         }
         # 兜底：Raku 编码路径
         my $a = self.arrow;
-        LEAVE $a.free;
+        LEAVE $a.free if $a.defined;
         $a.ipc-buf(:$format);
     }
 

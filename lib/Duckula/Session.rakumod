@@ -12,6 +12,30 @@ use Duckula::ExcelRead;
 use Duckula::SqlDb;
 use Duckula::X::Frame;
 
+#| 对一张临时视图的「活引用」。
+#|
+#| 放进 `Plan::Source`：一份计划树可能被多个派生 LazyFrame 共享，持有者只要
+#| 还有任何一个活着，视图引用计数就不为零；全部释放后 DESTROY 自动减回去。
+#| 这样 `drop-views` 既不会误删活 LazyFrame 依赖的视图，也不需要 Session
+#| 反向强引用 LazyFrame（那会导致永不回收）。
+class Duckula::ViewRef is export {
+    has $.session is required;
+    has Str $.name is required;
+    has Bool $!released = False;
+
+    submethod BUILD(:$!session!, Str :$!name!) {
+        $!session.retain-views([$!name]);
+    }
+
+    method release(--> Nil) {
+        return if $!released;
+        $!released = True;
+        $!session.release-views([$!name]);
+    }
+
+    submethod DESTROY { self.release }
+}
+
 #| 一次数据分析会话：一个 DuckDB 连接 + 小写入口 `$session.sql(...)`。
 #|
 #| 职责很小，只做四件事：
@@ -32,9 +56,14 @@ class Duckula::Session {
     #| 避免驱动懒重开空库造成的"数据好像丢了"。
     has Bool $!closed = False;
 
-    #| 活 Frame 列表 —— 用来判断临时视图能不能 DROP。
-    #| Frame BUILD 时注册，DESTROY 时取消。
-    has @!frames;
+    #| 临时视图的「谁还在用」登记：视图名 => 引用计数。
+    #|
+    #| **不要**在这里存 Frame 对象。以前是 `@!frames` 强引用活 Frame，而
+    #| Frame 又持有 session 与 Result —— 从活的 Session 出发永远可达，Frame
+    #| 与它的物化数据就永远不回收，`drop-views` 也会因为历史 Frame 一直"在
+    #| 用"而失效。现在只记视图名的计数，Frame / LazyFrame 在 DESTROY 里
+    #| 减回去；没有视图引用的对象根本不登记（所以建 Frame 是 O(1)）。
+    has %!view-refs;
 
     #| :$conn    复用已有连接（DB::DuckDB 实例）；不传则自己开一个
     #| :$sandbox 立刻切断外部文件/网络访问（见 §9.5.5）
@@ -44,6 +73,15 @@ class Duckula::Session {
         $!conn = $conn // DB::DuckDB.new;
         $!strict = $strict;
         if $sandbox {
+            # `enable_external_access=false` 在 DuckDB 运行期不可逆，而借用
+            # 连接的真正主人是调用方 —— 对他人的连接做这种永久降权太霸道。
+            # 沙箱只接受自有连接，想隔离就 `Session.new(:sandbox)`。
+            die Duckula::X::Frame.new(
+                reason => 'a sandboxed session must own its connection: '
+                        ~ '`enable_external_access=false` cannot be undone while '
+                        ~ 'the database is running. Use Duckula::Session.new(:sandbox) '
+                        ~ 'instead of passing :conn.'
+            ) unless $!owns-conn;
             apply-sandbox($!conn);
             $!sandboxed = True;
         }
@@ -527,11 +565,11 @@ class Duckula::Session {
     #| 丢掉本会话建过的全部临时视图。临时视图本是连接级的，连接一关就消失；
     #| 这个方法给长期存活的会话用，避免一连串 `Frame.sql` 攒出上百个视图。
     #|
-    #| 默认安全：被活 Frame 的 relation-sql 引用的视图会被跳过 —— 强行 DROP
-    #| 会让 Frame 悬空（后续 rows()/column() 都报 Table does not exist）。
-    #| 传 `:force` 无条件清空（**危险**，会让活 Frame 悬空）。
+    #| 默认安全：被活 Frame / LazyFrame 引用的视图会被跳过 —— 强行 DROP
+    #| 会让它们悬空（后续 rows()/column()/collect 都报 Table does not exist）。
+    #| 传 `:force` 无条件清空（**危险**，会让活对象悬空）。
     method drop-views(Bool :$force = False --> Nil) {
-        my Set $protected = $force ?? Set.new() !! @!frames.map({ | .view-refs }).Set;
+        my Set $protected = $force ?? Set.new() !! %!view-refs.keys.Set;
         for @!views -> $v {
             next if $v ∈ $protected;
             self.conn.execute("DROP VIEW IF EXISTS $v");
@@ -539,13 +577,47 @@ class Duckula::Session {
         @!views = @!views.grep({ $_ ∈ $protected });
     }
 
-    #| Frame 注册/注销 —— drop-views 靠 @!frames 判断哪些临时视图还在用。
-    #| Frame BUILD 时注册，DESTROY 时注销。这两个方法跨类调用，所以公开。
-    method register-frame($f --> Nil) {
-        @!frames.push($f) unless @!frames.grep({ $_ === $f });
+    #| 登记/释放对临时视图的引用。`Frame` / `LazyFrame` 在 BUILD/DESTROY 里
+    #| 成对调用；只有计数归零的视图才允许被 `drop-views` 删掉。
+    method retain-views(@names --> Nil) {
+        %!view-refs{$_}++ for @names;
     }
-    method unregister-frame($f --> Nil) {
-        @!frames = @!frames.grep({ $_ !=== $f });
+
+    method release-views(@names --> Nil) {
+        for @names -> $n {
+            next unless %!view-refs{$n}:exists;
+            my Int $left = %!view-refs{$n} - 1;
+            if $left > 0 { %!view-refs{$n} = $left }
+            else { %!view-refs{$n}:delete }
+        }
+    }
+
+    #| 某个临时视图当前被几个活对象引用（0 表示可以被 drop-views 删掉）。
+    #| 诊断用：测试与排查泄漏时比"猜 GC 什么时候跑"可靠。
+    method view-ref-count(Str:D $name --> Int) {
+        %!view-refs{$name} // 0;
+    }
+
+    #| 建视图后、还没来得及交给持有者就被拒绝（`LazyFrame.sql` 的 Guard
+    #| 校验失败）时用：立刻 DROP 并把名字从台账里摘掉，不留残余视图。
+    method discard-view(Str:D $v --> Nil) {
+        self.conn.execute("DROP VIEW IF EXISTS $v");
+        @!views = @!views.grep({ $_ ne $v });
+        %!view-refs{$v}:delete;
+    }
+
+    #| 造一个视图引用持有者（放进计划树，随计划对象一起销毁）。
+    method view-ref(Str:D $name --> Duckula::ViewRef) {
+        Duckula::ViewRef.new(session => self, name => $name);
+    }
+
+    #| 写文件的统一入口：沙箱会话一律拒绝。
+    method require-file-access(Str:D $what --> Nil) {
+        return unless $!sandboxed;
+        die Duckula::X::Frame.new(
+            reason => "$what needs file-system access, but this session is sandboxed; "
+                    ~ 'create it with Duckula::Session.new(:!sandbox) to allow writes'
+        );
     }
 
     #| 关闭会话。只关自己开的连接；外部传入的连接仍归调用方所有。
@@ -559,7 +631,7 @@ class Duckula::Session {
         self.drop-views;
         $!closed = True;
         @!views = ();
-        @!frames = ();
+        %!view-refs = ();
         $!conn.close if $!owns-conn;
     }
 

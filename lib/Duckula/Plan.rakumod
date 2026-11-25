@@ -45,6 +45,9 @@ class Duckula::Plan is export {
 class Duckula::Plan::Source is Duckula::Plan is export {
     has Str $.sql is required;
     has $.params = ();
+    #| 这条 SQL 依赖的临时视图（Duckula::ViewRef）。计划树被派生 Frame 共享，
+    #| 持有者随计划对象一起存亡 —— 引用计数归零后视图才允许被 drop-views 删。
+    has $.view-holder;
 
     method kind(--> Str) { 'source' }
 
@@ -348,8 +351,8 @@ multi sub plan-query(Duckula::Plan::Join $p --> Duckula::Plan::Query) {
 
 # ---------------------------------------------------------------- 构造
 
-sub plan-source(Str:D $sql, *@params --> Duckula::Plan::Source) is export {
-    Duckula::Plan::Source.new(:$sql, params => @params.List);
+sub plan-source(Str:D $sql, *@params, :$view-holder --> Duckula::Plan::Source) is export {
+    Duckula::Plan::Source.new(:$sql, params => @params.List, :$view-holder);
 }
 
 sub plan-filter(Duckula::Plan:D $p, Str:D $pred, *@params --> Duckula::Plan) is export {

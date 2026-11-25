@@ -1,25 +1,25 @@
-# Duckula 交接说明（2026-11-25，v0.49.0）
+# Duckula 交接说明（2026-11-25，v0.50.0）
 
 接手对象：继续做 Duckula（Raku 的 DataFrame 库，DuckDB 做执行引擎）的同学。
-本文描述 **0.49.0 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
+本文描述 **0.50.0 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
 
 ---
 
 ## 0. 一句话现状
 
-`C:\Users\Administrator\duckula` 在 **v0.49.0**，工作区干净、与
-`origin/master` 一致，全套测试 **47 文件 1677 项 0 失败**。
-0.48.2 补齐了 0.38–0.48 的文档欠账；0.49.0 做完一轮 P0 隐患排查（十组
-"不报错但结果错"的问题，见 ARCHITECTURE §8.56）。**下一批是 P1：生命周期
-与沙箱**（详见 §3）。
+`C:\Users\Administrator\duckula` 在 **v0.50.0**，工作区干净、与
+`origin/master` 一致，全套测试 **48 文件 1701 项 0 失败**。
+0.49.0 修完 P0（十组静默错误），0.50.0 修完 P1（生命周期 / 沙箱 / join /
+IPC 写失败的原子性）。**下一批 P1 是有 arrow 扩展环境下的原生 IPC 验证**，
+本机 `arrow-available=False` 做不了（详见 §3）。
 
 | 项 | 值 |
 |---|---|
 | 仓库 | `C:\Users\Administrator\duckula`（git bash 里 `~/duckula`） |
 | 远端 | `https://gitee.com/skyter10086/duckula.git`，分支 `master` |
 | HEAD | 见 `git log --oneline -1` |
-| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 47 个文件、1677 项断言 |
-| 版本链（近期） | 0.37.0 `92cac28` → 0.38.0 `ca7cfb9` → 0.39.0 `ff13247` → 0.40.0 `e881cbe` → 0.41.0 `a52c445` → 0.42.0 `17e109f` → 0.43.0 `1ef2167` → 0.44.0 `a66612b` → 0.45.0 `674a53c` → 0.46.0 `44c0d26` → 0.47.0 `bd35057` → 0.48.0 `5fb67b9` → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 |
+| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 48 个文件、1701 项断言 |
+| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 |
 
 ### 约定（作者明确要求，别破）
 
@@ -102,6 +102,7 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 | 0.48.0/1 | read-arrow 单次 Appender | 少开关事务与 handle；handle 类型修正 |
 | 0.48.2 | 文档补齐 + §8.44 订正 | 0.38–0.48 的决策可追溯 |
 | 0.49.0 | P0 隐患十组（§8.56） | 串会话视图、lazy 排序键、Expr 元数据、Rat 精度、写后抛错、close 状态、ARRAY/UNION、Excel 读/写、IPC 布尔 |
+| 0.50.0 | P1 生命周期 + 沙箱（§8.57） | 不再强引用 Frame（1701 项、3000 Frame 0.12 s）、活视图保护、沙箱写口、join 空后缀、IPC 写原子性 |
 
 更早的 0.1.0–0.37.0 见 README「状态」段。**明确不要动的**：
 
@@ -114,27 +115,7 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 
 ## 3. 待办（建议顺序）
 
-### P1：生命周期与沙箱（下一批，已定位、未修）
-
-0.49.0 的排查里，P1 这批都还没动：
-
-1. **`Session.@!frames` 强引用所有 Frame**，Frame 又持有 session 与 `$!result`
-   —— 从活的 Session 出发可达，永远不回收。连带 `drop-views` 形同虚设
-   （实测建 101 个视图后 `drop-views` 仍是 101），且 `register-frame` 的
-   `grep` 去重是 O(n²)（1 万个 Frame 52 秒）。方向：Session 只登记"视图名 →
-   引用计数"（字符串），不持有 Frame；无视图的 Frame 压根不登记。
-2. **`drop-views` 不认识 LazyFrame**：会删掉活 LazyFrame 依赖的视图，后续
-   `collect` 报 `Table ... does not exist`；`LazyFrame.sql` 被 Guard 拒绝时
-   还会残留一个临时视图。
-3. **沙箱逃逸**：`:sandbox` 会话下 `write-ipc` 仍能写文件（`to-csv` /
-   `to-excel` 都正确拒绝）。应统一走 `need-file-access`。
-4. **`:sandbox` 作用于借用的 `:conn` 且不可逆**：会话关了之后外部连接永久
-   失去文件访问能力，DuckDB 运行期又无法重新开启。方向：只对自有连接生效。
-5. **`join(:suffix(''))` 撞名时死循环**（`$cand ~= $suffix while %taken`）。
-6. **`write-ipc` 遇到非法 `:format` 会先把目标文件清成 0 字节**再报错。
-   方向：先白名单校验 + 临时文件 + 改名。
-
-### P2：在有 arrow 扩展的环境验证原生 IPC 路径
+### P1：在有 arrow 扩展的环境验证原生 IPC 路径
 
 0.47.0 的 `write-ipc` / `ipc-buf` 原生分支（`conn.to-arrow-ipc`）在本机
 `arrow-available=False`，**一次都没真正跑过**。需要：
@@ -146,7 +127,7 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
    但没人测过）；
 4. 顺带确认临时 VIEW `__duckula_ipc_*` 在异常路径上也被 DROP。
 
-### P3：P2 级边界（0.49.0 排查已确认，未修）
+### P2：P2 级边界（0.49.0 排查已确认，未修）
 
 - `sort-values` 叠 `sort-values` 丢内层排序（稳定排序次键丢失）；
 - `tail` / `iloc` 的辅助列名避让不完整（用户列叫 `__duckula_rn_n` 时 tail
@@ -157,7 +138,7 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 - Excel 解析不认自闭合 `<row/>` / `<si/>`；解压无上限（zip bomb）；
 - `Series` 聚合是否重新下推（§8.50 的取舍）。
 
-### P4：WSL moar-2026.11 的 `t/40-ipc-bounds` 段错误（未复验）
+### P3：WSL moar-2026.11 的 `t/40-ipc-bounds` 段错误（未复验）
 
 旧交接记录：WSL 上 moar-2026.09 全绿、moar-2026.11 段错误，怀疑
 Arrow::IPC 与新版 MoarVM 的 CArray 边界处理冲突，**没验证**。
@@ -183,7 +164,16 @@ wsl -d Ubuntu -e bash -lc 'cd ~/duckula && ~/.rakubrew/versions/moar-2026.11/bin
   `$res.arrays`（大量 bug 只在某一条路径上出现时，先查这个环境变量）。
 - **`Frame` 的 Result 不能和 `Arrow` 共享**：`Arrow.free` 会释放它，共享会让
   Frame 悬空（0.45.0 试过，`t/13` 第 74 行立刻挂）。
-- **`drop-views` 默认保护活 Frame 引用的临时视图**，要全清得 `:force`。
+- **`drop-views` 默认保护活对象引用的视图**，要全清得 `:force`。保护靠视图名
+  引用计数，而计数在 `DESTROY` 里归还 —— Rakudo 普通对象常常到进程退出才
+  finalize，所以默认保护可能"多保护一段时间"，这是有意为之（见 §8.57）。
+- **`DB::DuckDB` 会按 SQL 文本缓存 Result**：`drop-views` 之后执行**同一条**
+  SQL 仍会命中旧结果。验证"视图已删"要换一条 SQL 或直接查 `duckdb_views()`。
+- **`LEAVE` 是块级 phaser**：方法前面提前 `die` 时，LEAVE 里引用的变量可能还是
+  `Any`（如 `LEAVE $a.free`），会顶掉真正的错误。释放动作要加 `.defined` 守卫。
+- **`submethod DESTROY` 不保证运行期触发**：Rakudo 普通对象通常在进程退出时
+  才 finalize，别把资源回收建在 DESTROY 上（视图引用计数只用于"保护"，不用于
+  精确清理）。
 - **Appender 从 `conn.appender($table)` 开**，不要自己
   `Appender.open(conn, ...)`（handle 类型不对，0.48.1 的修正）。
 - **`Compress::Zlib::Raw` 是编译期硬依赖**：没装它，`use Duckula` 直接

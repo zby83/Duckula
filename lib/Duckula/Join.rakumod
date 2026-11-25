@@ -33,6 +33,12 @@ my constant @ALL-KINDS = (|%JOIN-SQL.keys, |%EXISTS-KIND.keys).sort;
 #| 的「两边都加后缀」更贴近直觉，也避免为了 join 一次把左表的列名全改掉。
 my sub unique-name(Str:D $base, %taken, Str:D $suffix --> Str) {
     my Str $cand = $base;
+    # 空后缀 + 撞名 = 永远无法消解冲突（`$cand ~= ''` 不前进）。
+    # 与其死循环，不如当场说清楚。
+    die Duckula::X::Frame.new(
+        reason => "join: column '$base' exists on both sides and suffix is empty; "
+                ~ 'pass a non-empty :suffix or rename one of the columns'
+    ) if $suffix eq '' && %taken{$cand};
     $cand ~= $suffix while %taken{$cand};
     %taken{$cand} = True;
     $cand;

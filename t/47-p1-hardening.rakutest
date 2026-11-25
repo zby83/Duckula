@@ -1,0 +1,119 @@
+use v6.d;
+use Test;
+use Duckula;
+use DB::DuckDB;
+
+# P1 隐患的回归清单（ARCHITECTURE §8.57）：
+# 生命周期（不泄漏 / drop-views 正确）、沙箱、join 空后缀、IPC 写失败不毁文件。
+
+plan 24;
+
+my $tmp = $*TMPDIR.add("duckula-p1-{$*PID}");
+$tmp.mkdir unless $tmp.e;
+LEAVE { $tmp.dir.grep(*.f).map(*.unlink); $tmp.rmdir if $tmp.e }
+
+sub view-count($s --> Int) {
+    $s.conn.query(q{select cast(count(*) as varchar) as n from duckdb_views()
+        where view_name like '__duckula_view_%'}).value.Int
+}
+
+# ---------- 1. 活 LazyFrame 依赖的视图不能被 drop-views 删掉 ----------
+{
+    my $s = Duckula::Session.new;
+    my $lf = $s.sql('select 1 as v').lazy.sql('select * from self');
+    is view-count($s), 1, 'LazyFrame.sql 建了一个临时视图';
+    $s.drop-views;
+    is view-count($s), 1, 'drop-views 跳过活 LazyFrame 引用的视图';
+    is-deeply $lf.collect.rows.List, ([1],), 'drop-views 之后 collect 仍可用';
+}
+
+# ---------- 2. 被 Guard 拒绝的 LazyFrame.sql 不留残余视图 ----------
+{
+    my $s = Duckula::Session.new;
+    my $before = view-count($s);
+    dies-ok { $s.sql('select 1 as v').lazy.sql('select 1; select 2') },
+        '多语句被 Guard 拒绝';
+    is view-count($s), $before, '被拒的 .sql 不泄漏临时视图';
+}
+
+# ---------- 3. 视图引用计数：retain / release 成对 ----------
+{
+    my $s = Duckula::Session.new;
+    my $v = $s.view-ref('__duckula_view_9999');
+    is $s.view-ref-count('__duckula_view_9999'), 1, 'ViewRef 建立时计数 +1';
+    $v.release;
+    is $s.view-ref-count('__duckula_view_9999'), 0, 'release 后计数归零';
+}
+
+# ---------- 4. Session 不再强引用 Frame（泄漏与 O(n²) 的根因） ----------
+{
+    my $s = Duckula::Session.new;
+    nok $s.^attributes.first(*.name.ends-with('frames')),
+        'Session 不再持有 Frame 注册表（否则 Frame 永不回收）';
+    my $base = $s.sql('select 1 as a');
+    my $t0 = now;
+    for ^3000 { my $f = $base.head(1); }
+    my $elapsed = now - $t0;
+    ok $elapsed < 10, "3000 个派生 Frame 在 10 秒内建完（实际 {$elapsed.round(0.01)}s，旧实现约 5s+）";
+}
+
+# ---------- 5. Frame 引用的视图默认受保护，:force 才清掉 ----------
+{
+    my $s = Duckula::Session.new;
+    my $g;
+    {
+        my $f = $s.sql('select 1 as v');
+        $g = $f.sql('select * from self');
+        is view-count($s), 1, 'Frame.sql 建了一个视图';
+        $s.drop-views;
+        is view-count($s), 1, '活 Frame 引用的视图被保护';
+        is-deeply $g.head(1).rows.List, ([1],), '保护期间派生 Frame 仍可查';
+    }
+    $s.drop-views(:force);
+    is view-count($s), 0, 'drop-views(:force) 无条件清空';
+    # 换一条没跑过的 SQL：DB::DuckDB 会按 SQL 文本缓存 Result，同一条 SQL
+    # 在 drop 之后仍会命中旧结果，测不出问题。
+    dies-ok { $g.filter('v = 1').rows }, ':force 之后旧 Frame 明确失败（文档写明的危险操作）';
+}
+
+# ---------- 6. :sandbox 不能写文件（Frame / Arrow 两条路径） ----------
+{
+    my $box = Duckula::Session.new(:sandbox);
+    my $f = $box.sql('select 1 as a');
+    my $p1 = $tmp.add('box1.arrow').Str;
+    dies-ok { $f.write-ipc($p1) }, 'Frame.write-ipc 在沙箱下拒绝';
+    nok $p1.IO.e, '拒绝时不落文件';
+
+    my $p2 = $tmp.add('box2.arrow').Str;
+    dies-ok { $f.arrow.write-ipc($p2) }, 'Arrow.write-ipc 在沙箱下拒绝';
+    nok $p2.IO.e, 'Arrow 路径也不落文件';
+}
+
+# ---------- 7. :sandbox 不能作用于借用的连接（不可逆） ----------
+{
+    my $conn = DB::DuckDB.new;
+    dies-ok { Duckula::Session.new(:conn($conn), :sandbox) },
+        '借用连接的沙箱被拒绝';
+    lives-ok { $conn.query('select 1').value }, '借用连接保持原能力';
+    $conn.close;
+}
+
+# ---------- 8. join 空后缀撞名不再死循环 ----------
+{
+    my $d = Duckula::Session.new;
+    my $l = $d.sql('select 1 as id, 10 as v');
+    my $r = $d.sql('select 1 as id, 20 as v');
+    dies-ok { $l.join($r, on => 'id', :suffix('')) }, 'suffix 为空 + 撞名当场报错';
+    lives-ok { $l.join($r, on => 'id', :suffix('_r')) }, '正常后缀仍可 join';
+}
+
+# ---------- 9. write-ipc 非法 format 不毁已有文件 ----------
+{
+    my $d = Duckula::Session.new;
+    my $p = $tmp.add('fmt.arrow').Str;
+    $d.sql('select 1 as a').write-ipc($p);
+    my $size = $p.IO.s;
+    dies-ok { $d.sql('select 2 as b').write-ipc($p, :format<feather>) },
+        '非法 format 当场报错';
+    is $p.IO.s, $size, '原有文件字节数不变（不再被截成 0）';
+}

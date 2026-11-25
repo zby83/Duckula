@@ -2898,6 +2898,120 @@ Raku 里 `~` 是**字符串化**，`~(1 +< 7)` 得到 `128` 而不是 `-129`。�
 
 ---
 
+### 8.57 P1 生命周期：不持有 Frame，也要保护视图（v0.50.0）
+
+#### 1. 强引用注册表 = 内存泄漏 + O(n²)
+
+0.46.0 为了不让 `drop-views` 删掉活 Frame 依赖的临时视图，让 `Session` 用
+`@!frames` 强引用每个 Frame，`drop-views` 再从它们的 `relation-sql` 里收集
+"还被引用"的视图名。两个问题：
+
+- **从活的 Session 出发永远可达** —— 这不是普通循环引用（那种 GC 能收），
+  而是"根对象持有全部历史 Frame"，Frame 又各自持有 `DB::DuckDB::Result`
+  与物化出来的行数组；
+- `register-frame` 用 `grep` 去重，注册是 O(n)，建 n 个 Frame 就是 O(n²)：
+  实测 5000 个派生 Frame **14.2 s**、再 5000 个 **52.4 s**（4 倍）。
+
+还连带一个功能性 bug：历史 Frame 永远"活着"，`drop-views` 会把所有视图都
+当成"还有人用" —— 实测建 101 个视图后调用 `drop-views`，一个都删不掉。
+
+#### 2. 改成"按视图名记引用计数"
+
+Session 只存 `%!view-refs`（视图名 → 计数）：
+
+```raku
+method retain-views(@names) { %!view-refs{$_}++ for @names }
+method release-views(@names) { ... 减到 0 就 delete ... }
+```
+
+- `Frame` 在 BUILD 里从 `relation-sql` 提取 `__duckula_view_N` 并 retain，
+  DESTROY 里 release；**没有视图引用的 Frame 什么都不登记**（所以建普通
+  Frame 是 O(1)）；
+- `LazyFrame.sql` 的引用放在**计划树**的 `Plan::Source.view-holder`
+  （`Duckula::ViewRef`）。派生 LazyFrame 共享同一份计划，只要还有任何一个
+  活着，计数就不为零；`LazyFrame.discard-view` 负责"建了视图、校验没过"
+  时的清理。
+- `drop-views` 只跳过计数非零的视图；`:force` 无条件清。
+
+实测 3000 个派生 Frame **0.12 s**（原来 5 s+），Session 的 `@!frames`
+属性消失，Frame 可回收。
+
+#### 3. 放弃的方案：GC 驱动的确定性清理
+
+`ViewRef` / `Frame` 的 `DESTROY` 释放计数，但 **Rakudo 的 DESTROY 时机由
+GC 决定**：普通对象常常到进程退出才触发（实测 `class C { method DESTROY
+{...} }` 的对象在 2000 万次分配后仍未被回收；只有引用环会触发运行期
+finalization）。也就是说：
+
+- "活着的一定被保护"是成立的（计数只会偏高，不会偏低）；
+- "死了的立刻释放"不成立 —— 长会话里 `drop-views` 可能一直认为视图有人在用。
+
+两条路都试过：
+
+1. **弱引用**：Raku 没有 `is weak` 属性（`Can't use unknown trait 'is' ->
+   'weak'`），也没有可用的 `nqp::forcegc`；
+2. **按需重建视图**（`drop-views` 删物理视图、保留定义，Frame 查询前自动
+   `CREATE OR REPLACE`）：设计上更干净，但需要把 `relation-sql` 的每个执行
+   入口（rows / elems / names / column / write-* / pivot / dtypes / info …）
+   都接上"确保视图存在"，漏一个就是难查的 Binder Error，改动面远大于收益。
+
+最终保留"计数偏高"的语义，并在文档与测试里写清楚：**默认保护，`:force`
+才能确定性清理**。这不是妥协到旧行为 —— 旧行为是"活对象被删、之后报
+`Table does not exist`"，现在是"活对象一定安全，历史计数可能延迟释放"。
+
+#### 4. 沙箱：写路径不能漏
+
+`:sandbox` 的 `enable_external_access=false` 只约束 DuckDB，管不到 Raku 的
+`spurt`。`to-csv` / `to-excel` 早就检查了，`write-ipc` 漏了 —— 实测沙箱
+会话能写出 434 字节的 `.arrow`。现在：
+
+- `Frame.write-ipc` 在碰文件前调 `Session.require-file-access`；
+- `Duckula::Arrow` 记住来源 session，`Arrow.write-ipc`（不经过 Frame 的
+  快捷路径）同样检查；
+- `ipc-buf` 不落盘，不查。
+
+另外 `:sandbox` 不再接受借用的 `:conn`：`enable_external_access=false` 在
+数据库运行期**不可逆**（DuckDB 拒绝再打开），对调用方传入的连接做这种
+永久降权太危险。要隔离就 `Session.new(:sandbox)` 让它自己开连接。
+
+#### 5. `join(:suffix(''))` 撞名死循环
+
+`unique-name` 的实现是 `$cand ~= $suffix while %taken{$cand}`。后缀为空串
+时 `$cand` 永远不变，撞名就直接挂死（实测 15 s 无输出）。现在检测到
+"空后缀 + 撞名"当场 die，并提示改后缀或改名。
+
+#### 6. `write-ipc` 非法 format 毁文件
+
+底层 `Arrow::IPC::Write::write-ipc` 是"先 `open(:w)` 截断目标文件、再校验
+format"，传 `:format<feather>` 会把已有文件清成 0 字节。Duckula 侧现在：
+
+1. 先白名单校验 `format ∈ {file, stream}`；
+2. Raku 兜底写走临时文件 + 改名（`Duckula::ArrowIPC::write-ipc`），原生
+   `to-arrow-ipc` 路径同样先写临时文件再改名 —— 编码中途失败不留半截文件，
+   也不毁旧文件。
+
+#### 7. 排查中发现的上游行为（未修，记录备查）
+
+`DB::DuckDB` 会**按 SQL 文本缓存 Result**：`drop-views` 之后再执行同一条
+`select * from __duckula_view_1`，仍会命中旧结果；换一条没跑过的 SQL 才会
+报 `Table ... does not exist`。这解释了"视图明明掉了、查询还成功"的现象，
+也意味着**测试里不能用同一条 SQL 验证"视图已删"**（`t/47` 的 `:force`
+用例特意换了一条 SQL）。这属于 DB::DuckDB 的行为，是否算 bug 需要上游确认
+（缓存键只有 SQL、不含 schema 版本）。
+
+#### 教训
+
+1. **"谁还在用"要靠显式登记，不要靠 GC**。Rakudo 的 finalizer 时机不适合
+   做资源回收；对象生命周期与资源生命周期要分开设计。
+2. **删除类 API 必须有两个档位**：默认保守（保护活对象）、显式危险
+   （`:force`），并把"延迟释放"写进文档，而不是假装它是精确的。
+3. **沙箱要逐个写入口检查**。`enable_external_access` 管不到 Raku 侧文件
+   IO，凡是 `spurt` / `open(:w)` / `write` 都要过 `require-file-access`。
+4. **测试也会被缓存骗**。验证"资源已不存在"时，换一条没执行过的 SQL 或
+   直接查系统表，别复用同一条语句。
+
+---
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /

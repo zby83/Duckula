@@ -25,8 +25,10 @@ has $!result;
 has $!schema;
 has @!names;
 has Bool $!freed = False;
+#| 用来做沙箱检查：`Arrow.write-ipc` 会落盘，沙箱会话必须拒绝。
+has $!session;
 
-submethod BUILD(:$!result!, :$!schema!, :@!names) { }
+submethod BUILD(:$!result!, :$!schema!, :@!names, :$!session) { }
 
 #| 从一个已经存在的 Frame 建 Arrow 视图。
 #|
@@ -40,7 +42,8 @@ method from-frame($frame --> Duckula::Arrow) {
     my Str $sql = $frame.relation-sql;
     my $res = $frame.session.conn.query($sql);
     my $sch = arrow-schema($res);
-    self.new(result => $res, schema => $sch, names => $res.names.List);
+    self.new(result => $res, schema => $sch, names => $res.names.List,
+             session => $frame.session);
 }
 
 #| 结果里的列名，顺序与 schema 的 children 一致。
@@ -86,6 +89,7 @@ method chunks(&code --> Nil) {
 #|     $df.arrow.write-ipc('out.arrows', :format<stream>);
 method write-ipc(Str:D $path, Str:D :$format = 'file' --> Nil) {
     self!check-usable('write-ipc');
+    $!session.require-file-access('Arrow.write-ipc') if $!session.defined;
     Duckula::ArrowIPC::write-ipc(self, $path, :$format);
     Nil;
 }

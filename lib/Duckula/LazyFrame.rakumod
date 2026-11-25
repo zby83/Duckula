@@ -1080,9 +1080,21 @@ class Duckula::LazyFrame {
         my Str $view = $!session.bind-view($body-sql);
         my Str $bound = replace-bare-ident($text, 'self', $view);
 
-        check-sql($bound, :params(@args.elems), :strict(!$unsafe && $!session.strict),
-                  :conn($!session.conn));
+        # 校验失败时把刚建的视图拆掉：留着的话，每次被拒的 `.sql` 都会
+        # 泄漏一个临时视图（而且它会一直被 drop-views 当成"有人在用"）。
+        {
+            check-sql($bound, :params(@args.elems), :strict(!$unsafe && $!session.strict),
+                      :conn($!session.conn));
+            CATCH {
+                default {
+                    $!session.discard-view($view);
+                    .rethrow;
+                }
+            }
+        }
 
-        self!derive(plan-source($bound, |@args));
+        # 引用挂在计划树的 Source 节点上：派生 LazyFrame 共享同一份计划，
+        # 只要还有任何一个活着，视图就不会被 drop-views 删掉。
+        self!derive(plan-source($bound, |@args, :view-holder($!session.view-ref($view))));
     }
 }
