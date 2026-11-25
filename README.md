@@ -424,6 +424,81 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.48.2**：文档补齐 —— 0.38.0–0.48.1 共 11 个版本的代码改动都没有对应的
+  文档条目，README「状态」与 ARCHITECTURE 停在 0.37.0 / §8.44。这次按
+  `git show` 的改动逐条补上 §8.45–§8.54（嵌套真值、公共解码器、入口只查一次、
+  LIMIT 屏障、Series 行数对齐、聚合下推的尝试与回退、批量列解码、安全与
+  生命周期、原生 IPC、单次 Appender）。同时**订正 §8.44 的一条错结论**：
+  本机实测 DB::DuckDB 1.4.1 的
+  `ColumnView.to-list` 对 HUGEINT / DECIMAL **仍返回十进制字符串**
+  （`-1::HUGEINT` → `"-1"`），所以 `Duckula::Decode` 不是"多余的安全网"，
+  而是必需的解码层，删掉它 `rows` / `Series.to-list` 立刻退回字符串。
+  README 的依赖段与 `META6.json` 对齐（此前还写着 1.0.1 / 1.1.0），
+  删掉"`LazyFrame` 与写入仍待实现"这句过期话，`HANDOFF.md` 按 0.48.x 重写。
+  全套 46 文件 1649 项。
+- **v0.48.1**：`read-arrow` 灌库改从 `conn.appender($table)` 拿 Appender ——
+  0.48.0 里 `use DB::DuckDB::Appender` + `Appender.open(conn, $table)` 在
+  `Session.conn` 收窄返回类型后拿到的 native handle 类型不对。顺带把
+  `Session.conn` 的返回类型从 `Mu` 精确到 `DB::DuckDB`，`to-arrow-ipc` /
+  `appender` 这些原生方法才在类型检查下可见。全套 46 文件 1649 项。
+- **v0.48.0**：`read-arrow` 从「4096 行一批 `Session.insert`」改成**一次 Appender
+  灌完** —— 解码后的列本来就全部常驻内存，分 chunk 只会多开事务、反复开关
+  handle；Appender 自带事务，`free` 时 flush + commit，整批原子。配套把
+  `Session.conn` 的返回类型写成 `DB::DuckDB`。
+- **v0.47.0**：`write-ipc` / `ipc-buf` 优先走 **DB::DuckDB 原生 `to-arrow-ipc`**
+  （C++ 侧直接出 IPC 字节：5 万行 × 3 列 0.009 s，Raku 侧 `Arrow::IPC` 编码
+  0.075 s，**8×**）。原生路径用临时 VIEW 包住 `relation-sql`，取完字节立刻
+  `DROP VIEW`；`conn.arrow-available` 为假时自动退回 Raku 编码。`format`
+  参数只在兜底路径生效（原生总是 file 格式 IPC）。
+- **v0.46.0**：安全网关补口 + 临时视图生命周期 —— `read-arrow` /
+  `describe-arrow` 要碰文件系统，补上与 `read-excel` 对称的沙箱检查；
+  `create-table` / `to-sql` 的 **Str 源**过 `check-sql` 网关（`:params(0)`
+  `:strict(False)`），Frame / LazyFrame 源来自自家 SQL 渲染仍信任。`Frame`
+  在 BUILD 时从 `relation-sql` 提取 `__duckula_view_N` 引用并向 `Session`
+  注册、DESTROY 时注销；`drop-views` 默认跳过被活 Frame 引用的视图
+  （`:force` 才是无条件清空），避免 `LazyFrame.sql` 绑的视图被 DROP 后
+  Frame 悬空成 `Table does not exist`。
+- **v0.45.0**：三处收口 —— `Frame!ensure-result` 抽成最底层
+  （`ensure-views` / `ensure-names` / `rows` / `column` 全部委托它）；
+  `Arrow.from-frame` 保留**独立** query（试过共享 Result，`t/13` 第 74 行
+  立刻暴露 `Arrow.free()` 让 Frame 的 Result 悬空）；`Series.sum` / `min` /
+  `max` / `mean` / `count` **从 0.43.0 的 SQL 下推退回 ColumnView** ——
+  提交说明的理由是"类型正确 + 不触发物化"比那点延迟更重要（见 §8.50）。
+- **v0.44.0**：`RowsView.Array` / `.List` 的全量解码从「逐格 `view.at()`」
+  改成「每列一次 `column-decode`」—— 20 万行 × 36 列原来是 720 万次
+  `at()` 函数调用，每次带边界检查 + 指针计算；标量列现在整列 `to-list`
+  一次拿完，再在 Raku 侧 map 还原类型。5 万 × 5 列 `rows.Array` 3.2 s，
+  惰性单行索引不变（1000 次 `row[12345]` 0.13 s）。
+- **v0.43.0**：`Series` 聚合尝试下推 SQL（`SELECT SUM(col) FROM (rel)`），
+  省掉「整列解码进 Raku 再遍历」，20 万行 × 36 列 0.317 s / 486 MB →
+  DuckDB 内部 0.05 s / 2 MB。**此改动在 0.45.0 被回退**，取舍见 §8.50；
+  `median` / `std` / `skew` / `kurt` / `quantile` / `nunique` / `product` /
+  `mode` / `any` / `all` 仍走 `!scalar`（ColumnView 没有对应原生实现）。
+- **v0.42.0**：`where` / `mask` 接受 Series 条件时补**行数一致性检查** ——
+  两边靠 `row_number() OVER ()` 锚定行号再 JOIN，行数不同（filter /
+  group-by / limit 派生的 Frame）时序号会静默错位：self 的第 2 行拿到
+  原表第 3 行的条件值。现在 `$cf.elems != self.elems` 直接拒绝，并提示
+  改用 Expr 或 SQL 字符串。行数不变的 `with-column` 派生 Frame 照常可用。
+- **v0.41.0**：惰性路径的 **LIMIT / OFFSET 屏障** —— `head(10).filter(...)`
+  在 eager 路径是「先截断再筛」，lazy 路径却因为 `Query.locked` 只把
+  select / group 当屏障，把 WHERE 拼进 LIMIT 同一层，变成「全表筛完再取
+  10 行」。`locked` 加入 `limit` / `offset` 后两条路径语义一致。
+- **v0.40.0**：入口二次执行消除 —— `Session.sql` 已经 query 过
+  `relation-sql` 并把 Result 存进 Frame，`rows()` 在 0.37.0 惰性化时却
+  自己硬写了一段 query，1 GB CSV / 亿级 Parquet 白跑第二遍。改为统一走
+  `!ensure-names` + `!ensure-views`；`column()` 优先从已缓存的整表
+  column-views 按索引取列，**零额外查询**。`.sql(...).rows`、
+  `.column('x')`、`.column('x').rows` 都只执行一次。
+- **v0.39.0**：解码逻辑抽成公共模块 **`Duckula::Decode`**
+  （`type-decode-kind` / `val-decode` / `column-decode`），`Frame`、
+  `RowsView`、`Series` 共用同一份。`Series.to-list` 不再直接透传
+  `ColumnView.to-list`：HUGEINT → `Int`、DECIMAL → `Rat`、嵌套列 → 真值，
+  和 `rows` 完全一致。顺带补上 0.38.0 漏同步的 `Duckula.rakumod` 版本号。
+- **v0.38.0**：嵌套类型（LIST / ARRAY / STRUCT / MAP / UNION / ENUM）返回
+  **真值**而非文本 —— 依赖 DB::DuckDB 1.4.0 的 `ColumnView.to-list(:typed)`，
+  原来 `[1, 2]` / `{'k': 1}` 只是 DuckDB 的 VARCHAR 渲染。`Frame` 新增
+  `columns-typed` 列式接口（Rakuish 的 `table-from-frame` 用，省掉行→列
+  转置）；`rows` 里嵌套列按 kind=3 整列解码并缓存。
 - **v0.37.0**：`$df.rows` 惰性化 —— 未物化时返回 `Duckula::RowsView`（独立模块
   `lib/Duckula/RowsView.rakumod`），实现 `Positional` + `Iterable` 角色。RowsView
   内部只持有 Result + ColumnViews（不预先解码任何列），取值发生在访问时：
@@ -741,15 +816,19 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
   `Duckula::Guard`（单语句 / 只读 / 占位符校验 + 外部访问沙箱）。
 - **v0.1.0**：骨架（`META6.json` + 入口模块 + 加载测试）。
 
-`LazyFrame` 与写入（Parquet / Appender）仍待实现。
-
 路线图见 [ARCHITECTURE.md](ARCHITECTURE.md#10-路线图)。
 
 ## 依赖
 
 - Raku 6.d
-- `DB::DuckDB` >= 1.0.1
-- `Alien::Libduckdb` >= 1.1.0
+- `DB::DuckDB` >= 1.3.1（1.3.0 及以前会把负的 128 位 DECIMAL / HUGEINT 读成天文数字）
+- `Alien::Libduckdb` >= 1.2.1
+- `Arrow::IPC` >= 0.1.2（IPC 读写的 Raku 侧编解码与兜底）
+- `Compress::Zlib::Raw` >= 1.0.1（xlsx 的 crc32 / inflate，和 ExcelWrite 共用同一份 zlib）
+- `DB` >= 0.5（`DB::DuckDB` 的接口层）
+
+`write-ipc` / `ipc-buf` 的原生路径还要求 libduckdb 带 `arrow` 扩展
+（`conn.arrow-available` 为真）；不可用时自动退回 Raku 侧编码，功能不受影响。
 
 ## 开发
 
@@ -769,9 +848,9 @@ rakupp 上装不上，不在支持范围（验证只在 Windows / WSL 两个 Moa
 
 ## 文档
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) —— 架构、复用边界、已知坑、API 草案
-- Arrow 读写的跨仓库交接（本包在分层里的位置、0.36.x 各版做了什么、
-  遗留的 C data 逐层读旁路）见 `C:/Users/Admin/rakuish/docs/HANDOFF-2026-11-24-arrow.md`
+- [ARCHITECTURE.md](ARCHITECTURE.md) —— 架构、复用边界、已知坑、API 草案；
+  §8.x 按版本记录每个决策与实测数字
+- [HANDOFF.md](HANDOFF.md) —— 接手说明：现状、待办、环境与验证命令
 
 ## 家族
 

@@ -2309,6 +2309,443 @@ DB::DuckDB 的 `ColumnView.to-list` 现在对 DECIMAL / HUGEINT 直接返回 Rat
    ColumnView 会给天文数字，而这个 bug 在文本转换路径上测不出来（所以老测试
    全绿）。
 
+> **订正（v0.48.2）**：本节"Series.to-list 的类型还原已在上游修复"这一段
+> 只对当时装着的 DB::DuckDB 1.3.1 成立。本机在 DB::DuckDB 1.4.1 上复验，
+> HUGEINT / DECIMAL 的 `ColumnView.at` / `to-list` **又回到十进制字符串**，
+> 因此 `!decode-column`（以及 0.39.0 起的 `Duckula::Decode`）是必需的，
+> 不是"冗余安全网"。详见 §8.55。
+
+---
+
+### 8.45 嵌套类型：要真值，不要 DuckDB 的文本形式（v0.38.0）
+
+`ColumnView` 的默认 `to-list` / `at` 对嵌套类型给的是 DuckDB 的 **VARCHAR 渲染**：
+
+```raku
+LIST<INT>     →  "[1, 2, 3]"        （Str）
+STRUCT<a INT> →  "{'a': 1}"         （Str）
+MAP<VARCHAR, INT> → "{k=1}"         （Str）
+```
+
+对 Duckula 来说这是类型系统在边界上的失真：`explode` 拿到字符串、`rows` 返回
+字符串、任何"把列当真值用"的下游代码都得自己解析 DuckDB 的文本格式 —— 而那个
+格式是**人看的**，不是接口（转义规则、嵌套引号都没有承诺）。
+
+DB::DuckDB 1.4.0 给 `ColumnView.to-list(:typed)` 加了真值解码：LIST / ARRAY →
+`List`，STRUCT / MAP → `Hash`。但默认的 `to-list` 必须保持文本（不破坏既有
+调用方），所以 Duckula 要自己按类型分流：
+
+```raku
+my Str $t = ($v.type // '').Str.uc;
+if $t.starts-with('LIST') || $t.starts-with('ARRAY')
+   || $t.starts-with('STRUCT') || $t.starts-with('MAP')
+   || $t.starts-with('UNION') || $t.starts-with('ENUM') {
+    return $v.to-list(:typed).List;
+}
+```
+
+三个连带改动：
+
+1. **`RowsView` 的嵌套列不能逐格解码** —— `at($i)` 只会给文本（或者更糟，
+   半个 JSON）。所以嵌套列标成 kind=3，在 `!materialize-typed` 里**整列**调
+   `to-list(:typed)` 缓存到 `@!typed-cols`；单行 `row-at` 遇到 kind=3 时按需
+   触发一次全列解码。
+2. **`Frame.columns-typed`** —— 每列一个完整数组，值已经是真值。这是给
+   Rakuish 的 `table-from-frame` 用的列式接口，省掉"先 `rows` 再转置"的中间
+   步骤（那一步对嵌套列等于把真值再编码成文本再解析回来）。
+3. **`!ensure-views`** 抽成统一入口 —— `rows` / `!materialize` 都要拿
+   column-views，缓存只能有一处。
+
+回归：`t/19-reshape` 的 explode 断言从文本改成 `List` 真值；`t/20-arrow-cache`
+的嵌套 LIST 断言同步。教训：**库边界上的类型必须是真的 Raku 类型**，文本渲染
+只能出现在 `gist` / `to-csv` 这种"人要看"的出口。
+
+---
+
+### 8.46 一份解码器：`Duckula::Decode`（v0.39.0）
+
+到 0.38.0 为止，类型还原逻辑有三份，而且互相不一致：
+
+| 位置 | 行为 |
+|---|---|
+| `Frame.!decode-column` | DECIMAL→Rat、HUGEINT→Int、嵌套→真值 |
+| `RowsView.!decode-val` | 同上，但按列预扫描 kind，逐元素转换 |
+| `Series.to-list` | **直接透传** `ColumnView.to-list` —— DECIMAL 出来是字符串 |
+
+于是同一个 `$f.column('d').to-list` 和 `$f.rows` 对同一列给出不同类型。这类
+"三份实现慢慢漂移"的病只有一个治法：抽公共模块，三处都调它。
+
+```raku
+sub type-decode-kind(Str $t --> Int) is export  # 0=原样 1=Int 2=Rat 3=嵌套
+sub val-decode($raw, Int $kind) is export       # 单值还原
+sub column-decode($view --> List) is export     # 整列批量
+```
+
+两个实现细节值得记：
+
+- **`column-decode` 不要多调一次 `.List`**：DB::DuckDB 的 `ColumnView.to-list`
+  已经返回 `List`，再 `.List` 会得到 `Seq.List`，`.raku` 输出带 `$`，和原始
+  `Series.to-list` 的返回形状不一致（测试会以"看起来一样但 raku 不同"的方式挂）。
+- **`val-decode` 只对 `Str` 下手**：BIGINT 的 `at()` 本来就返回 `Int`，对
+  原生值做 `.Int` 是白开销；用正则确认是合法十进制再转，避免把 `"abc"` 变成 0。
+
+回归：`t/21-series-api`（`round(1)` / `abs` 从字符串改 Rat）、`t/25-accessors`
+（`str.split` 的 LIST 列）、`t/30-timeseries`（`rolling-sum` / `expanding-sum`
+从字符串改 Int）、`t/44-column-projection`（DECIMAL 的 `Series.to-list` 改 Rat）。
+
+教训：**修类型 bug 时顺手删掉重复路径**，否则修好的只是其中一条。
+
+> 订正：§8.44 末尾说"DB::DuckDB 1.3.1 起 `ColumnView.to-list` 直接返回
+> Rat/Int，`!decode-column` 已变成冗余安全网"—— 这个结论在本机（DB::DuckDB
+> 1.4.1）**不成立**，实测仍是字符串，见 §8.55。
+
+---
+
+### 8.47 入口只该执行一次（v0.40.0）
+
+`Session.sql()` 的语义是"执行一条 SQL 并包成 Frame"：它 `query` 一次
+`relation-sql`，把 `Result` 存进 `Frame.$!result`，后续操作都该复用它。
+但 0.37.0 给 `rows()` 做惰性化时，作者在方法里硬写了一段新的 query：
+
+```raku
+if @!views.elems == 0 {
+    my $res = $!session.conn.query($!relation-sql);   # ← 第二次执行
+    $!result = $res;
+    @!names = $res.names.List;
+    @!views = $res.column-views.List;
+}
+```
+
+`!ensure-views` 早就在做同一件事。后果是 `.sql('SELECT * FROM t').rows`
+把整条查询跑两遍 —— 对 1 GB CSV（`read_csv` 的扫描）或亿级 Parquet，这是
+几十秒级的白跑，而且**不报错、不体现在任何计数里**。
+
+修法是把"拿 views"收敛到唯一入口，按依赖顺序拆成三层：
+
+```raku
+method !ensure-result() { ... }   # 最底层：$!result 没有才 query
+method !ensure-names()  { ... }   # 元数据（names），不消耗 Result
+method !ensure-views()  { ... }   # Result 的第一个 reader，消耗一次后缓存
+```
+
+`rows()` 改成先 `!ensure-names` 再 `!ensure-views`；`column()` 不再总是发
+单列查询，而是**优先从已缓存的整表 views 按列名索引取**：
+
+```raku
+self!ensure-names;
+my Int $idx = @!names.first(* eq $name, :k);
+if $idx.defined && !$!materialized {
+    self!ensure-views;
+    return Duckula::Series.new(view => @!views[$idx], ...);
+}
+```
+
+只有物化过（`$!result` 已经 `Nil`）或 views 不可用时才退回
+`SELECT "name" FROM (rel)`。
+
+效果：`.sql(...).rows`、`.column('x')`、`.column('x').rows` 三条常见路径
+都只执行一次 `relation-sql`。
+
+教训：**缓存层要有唯一入口**。惰性化/性能改造最容易犯的错就是"在需要的地方
+再查一次"，而不是"把已有的结果接过来"。改完要能回答"这条 SQL 执行了几次"。
+
+---
+
+### 8.48 LIMIT / OFFSET 也是计划屏障（v0.41.0）
+
+`LazyFrame` 的 `Query` 把子句存成扁平结构（`from / where / group / select /
+order / limit / offset`），渲染时按 SQL 的固定顺序拼。这个设计靠 `locked()`
+判断"这一层还能不能再塞 WHERE"：
+
+```raku
+method locked(--> Bool) {
+    @($!select).elems > 0 || @($!group).elems > 0
+}
+```
+
+问题：SQL 的执行顺序是 `FROM → WHERE → GROUP BY → ORDER BY → LIMIT`，
+**LIMIT 之后的 WHERE 会被拼到 LIMIT 同一层，语义就变成"先筛全表再取 N 行"**。
+表现：
+
+```raku
+$d.lazy.read-csv($p).head(5).filter('v > 0')
+```
+
+| 路径 | 生成的 SQL | 结果 |
+|---|---|---|
+| eager `head(5).filter` | `SELECT * FROM (… LIMIT 5) WHERE v > 0` | 前 5 行里的 3 行 ✅ |
+| lazy（修前） | `SELECT * FROM (…) WHERE v > 0 LIMIT 5` | 全表筛完取 5 行 ❌ |
+
+修法只有一处：把 `limit` / `offset` 加进 `locked()`。所有 `plan-query`
+子函数都只看 `locked`，自动受益；`Aggregate` 里原来手写的
+`$q.limit.defined || $q.offset.defined` 判断随之删掉（它已经是 `locked`
+的一部分，留着反而是两套真相）。
+
+教训：**扁平化计划器的屏障集合必须完备**。"排序 / 截断之后不能塞 WHERE"
+这件事不是某个节点的局部知识，而是 SQL 语义的全局约束 —— 让每个节点各自
+判断，早晚漏一个（这里漏的正是 Filter / Project）。
+
+---
+
+### 8.49 跨关系的 Series 条件：行号只在同一关系里有意义（v0.42.0）
+
+`where($cond)` / `mask($cond)` 接受一个布尔 `Series` 时，实现是：
+
+```sql
+SELECT self.* FROM (self) AS s
+JOIN (SELECT row_number() OVER () AS rn, cond FROM (cf)) AS c ON s.rn = c.rn
+```
+
+`row_number() OVER ()` 没有 `ORDER BY` —— 它的值只对**同一个关系、同一次扫描**
+有意义。而 `$cf` 往往由 `self` 派生（`$df{'v'}.gt(15)`）。只要派生过程保持
+行数不变（`with-column`），两边的扫描序一致，JOIN 就能对上。
+
+但 `filter` / `group-by` / `head` / `tail` 会改变行数：
+
+| self 行号 | self 的值 | cf 行号（filter 后） | cf 的值 | JOIN 结果 |
+|---|---|---|---|---|
+| 1 | 10 | 1 | 原第 1 行 | 正确 |
+| 2 | 20 | 2 | 原第 3 行 | **静默错位** |
+| 3 | 30 | — | — | 无 |
+
+修法是在 Series 分支加一条前置检查：
+
+```raku
+die Duckula::X::Frame.new(
+    reason => 'condition Series must have the same row count as this Frame …'
+) unless $cf.elems == self.elems;
+```
+
+行数相同不等于扫描序相同（理论上 `ORDER BY` 后的关系也能同数不同序），但对
+`with-column` 这类纯列添加的派生，两者都成立。真正需要跨关系筛选时，正确做法
+是把条件写成 `Expr` 或 SQL 字符串，让两边合并进同一条 SQL —— 而不是靠
+`row_number` 猜。
+
+教训：**位置对齐是有前提的，前提要写成运行时检查**。这类 bug 不崩、不报错，
+只是结果悄悄错位，比崩溃危险得多。
+
+---
+
+### 8.50 聚合下推：做过，又撤了（v0.43.0 → v0.45.0）
+
+0.43.0 把 `Series.sum / min / max / mean / count` 改成走 SQL：
+
+```raku
+method sum(--> Mu) { self!scalar('SUM(' ~ col($!name).render ~ ')') }
+# !scalar → SELECT agg(col) FROM (relation)  ← 一行一列
+```
+
+动机很直接：`ColumnView.sum` 要求**先把整列解码进 Raku 内存**再逐值遍历，
+而 DuckDB 是矢量化 + 并行的。20 万行 × 36 列实测：取整列 0.317 s / 486 MB，
+DuckDB 内部算 0.05 s / 2 MB。
+
+0.45.0 又撤回了这五个方法，提交说明给的理由是"**类型正确 + 不触发物化**比那点
+延迟更重要"。具体地：
+
+- `ColumnView.sum` / `mean` / `count` 返回的是驱动已经还原好的 Raku 类型
+  （整数列 `Int`、浮点列 `Num`、DECIMAL 列 `Rat`），而且 `count` 的 NULL
+  语义直接由驱动保证；
+- `!scalar` 走的是 `Frame.rows` → `RowsView` 那条路，**会重新发一条查询**
+  并经过 Raku 侧解码，类型要再还原一次；DECIMAL 的 `SUM`、空结果集的
+  `sum`（`Any` vs 0）、全 NULL 的 `count` 这些边角都得逐个对齐；
+- `Series.elems` 本来就是 `ColumnView.elems`（元数据，零成本），不能为了
+  统一风格把它也拖进 SQL。
+
+保留现状：`sum / min / max / mean / count` 走 `ColumnView`；`median / std /
+skew / kurt / quantile / nunique / product / mode / any / all` 走 `!scalar`
+—— 后者 ColumnView 压根没有对应方法，走 SQL 是唯一选择。
+
+这是一次**明确的取舍，不是回退 bug**。判断规则：下推的前提是"不搬数据 +
+返回类型语义完全一致"；只要有一条不满足，宁可留在类型更可信的原生路径上。
+教训：**性能对比不能只掐表，还要比对返回值的类型、空值、精度**。
+
+---
+
+### 8.51 每列一次，而不是每格一次（v0.44.0）
+
+`RowsView.Array` / `.List` 需要全量解码。此前的实现是逐格 `at()`：
+
+```raku
+gather for ^$!n -> $i { take self!decode-val($v.at($i), $kind) }
+```
+
+每格一次 NativeCall 边界跨越 + 边界检查 + 指针计算。20 万行 × 36 列 =
+**720 万次** `at()`，REPL 里一按就是 10 秒级。5 万行 × 5 列 `rows.Array`
+实测 3.2 s。
+
+但标量列根本不需要逐格取 —— `ColumnView.to-list` 一次就给整列：
+
+```raku
+my $raw = column-decode($v);              # 整列一次
+$raw.map({ val-decode($_, $kind) }).List; # Raku 侧 map 还原类型
+```
+
+`column-decode` 内部已按 kind 分流（0 原样、1/2 逐值还原、3 嵌套 `:typed`），
+所以这里可以统一调用，不用再在 `RowsView` 里重复类型判断。
+
+惰性路径不受影响：`rows[12345]` 仍然只解那一行（1000 次 0.13 s）。全量
+`Array` 期间列缓存与行数组同时存在，峰值内存高于逐格路径 —— 这是"一次性
+物化"本来就该付的代价，且只发生在用户显式要整个 `Array` 时。
+
+教训：**FFI 的代价在"次数"，不在"字节数"**。能整列拿就别逐格拿；
+`ColumnView` 提供的批量接口就是为这个存在的。
+
+---
+
+### 8.52 安全网关要每个入口都过一遍；临时视图要知道谁还在用（v0.46.0）
+
+一次评审收出两类问题，都是"主路径做了、旁路径漏了"。
+
+#### 安全网关的对称性
+
+| 入口 | 修前 | 修后 |
+|---|---|---|
+| `read-excel` | 有沙箱检查 | — |
+| `read-arrow` / `describe-arrow` | **没有** | 补 `$!sandboxed` 检查 |
+| `create-table(Str)` / `to-sql(Str)` | **原样拼 SQL** | 过 `check-sql(:params(0), :strict(False))` |
+| `create-table(Frame/LazyFrame)` | 自家渲染 | 仍然信任 |
+
+Str 源是外部 SQL 字符串的注入口（比如用户上传的 `.sql` 文件）；Frame /
+LazyFrame 源来自 Duckula 自己的渲染，再过网关只是浪费。`:strict(False)` 因为
+`create-table` 语义就是写，但**单语句 + 参数绑定校验仍然有效**。
+
+#### 临时视图的生命周期
+
+`LazyFrame.sql` 会把 `self` 替换成 `__duckula_view_N` 临时视图，Frame 的
+`relation-sql` 里就留着这个引用。`Session.drop-views` 原来无条件 DROP 所有
+自己建过的视图 —— 如果还有活 Frame 引用着，DROP 之后它再 `rows()` /
+`column()` 就报 `Table does not exist`。
+
+修法是让 Frame 自己申报引用并在 Session 登记：
+
+```raku
+# Frame.BUILD
+@!view-refs = $!relation-sql.match(/"__duckula_view_" \d+/, :global)
+                            .map({ .Str }).unique.List;
+$!session.register-frame(self);
+# Frame.DESTROY
+$!session.unregister-frame(self);
+# Session.drop-views
+my Set $protected = $force ?? Set.new() !! @!frames.map({ |.view-refs }).Set;
+next if $v ∈ $protected;
+```
+
+默认安全（跳过被引用的），`:force` 才是"我确定全清"。`t/04-sql-entry` 里
+"清空全部临时视图"那条断言相应改成 `drop-views(:force)`。
+
+教训：**安全与生命周期都没有"主路径"**。每加一个能碰文件 / 拼 SQL 的入口，
+就要问一句"这条路径过网关了吗"；每加一个能 DROP 的资源，就要问"谁还在用它"。
+
+---
+
+### 8.53 Arrow IPC 交给 C++ 出（v0.47.0）
+
+Raku 侧 `Duckula::ArrowIPC` 是自写 FlatBuffers 编码器（0.11.0 起），正确但慢：
+5 万行 × 3 列 0.075 s，全在 Raku 循环里。DB::DuckDB 的 `to-arrow-ipc($view)`
+是 C++ 侧直接产出 IPC 字节，同样数据 0.009 s —— **8×**，且类型由 DuckDB 自己
+保证（不会因为 Raku 侧类型映射漏掉某个类型而写出坏文件）。
+
+所以 `write-ipc` / `ipc-buf` 改成"能力探测 + 原生优先"：
+
+```raku
+if $!session.conn.arrow-available {
+    my $viewname = "__duckula_ipc_$vn";
+    $!session.conn.execute("CREATE TEMP VIEW $viewname AS ($!relation-sql)");
+    try { $buf = $!session.conn.to-arrow-ipc($viewname) }
+    $!session.conn.execute("DROP VIEW IF EXISTS $viewname");
+    return $buf if $buf.defined;
+}
+# 兜底：Raku 编码路径
+```
+
+三个注意点：
+
+1. **`arrow-available` 是能力探测，不是版本探测** —— libduckdb 可以不带
+   `arrow` 扩展编出来。本机就是 `False`，所以原生路径**没在本机验证过**，
+   只有兜底路径被测试覆盖（因此兜底必须留着、且必须继续测）。
+2. **VIEW 名要消毒**：DuckDB 标识符只允许 `[A-Za-z0-9_]`，用 Session 的
+   `WHICH` 取字母数字再截断，避免会话对象内部表示带特殊字符。
+3. **`format` 参数只对兜底生效**：原生总是 file 格式 IPC。API 文档必须写清，
+   否则 `write-ipc(:format<stream>)` 在有 arrow 扩展的机器上会静默变 file。
+
+教训：**可选的原生加速要放在能力开关后面，并且保留一条默认被测试的退路**。
+快路径不能变成唯一路径。
+
+---
+
+### 8.54 一次 Appender 灌完（v0.48.0 / v0.48.1）
+
+`read-arrow` 把 IPC 解码成列数组之后，要灌进 DuckDB 临时表。原来按 4096 行
+一批调 `Session.insert`：
+
+```raku
+for 0, $chunk ...^ $rows -> $start {
+    $session.insert($table, @slice);
+}
+```
+
+但 `@cols` 本来就已经全部常驻内存（来自解码缓存），分 chunk 没有任何流式收益，
+只多出：每批一个事务、每批开关一次 Appender handle、每批一次 Raku → C++ 的
+行数组转换。改成一次灌完：
+
+```raku
+my $ap = $session.conn.appender($table);
+LEAVE try { $ap.free };      # free 时 flush + commit，整批原子
+$ap.append-rows(@all-rows);
+```
+
+0.48.0 先写成 `DB::DuckDB::Appender.open($session.conn, $table)`，并
+`use DB::DuckDB::Appender` —— 在 `Session.conn` 的返回类型收窄成
+`DB::DuckDB` 之后，这样拿到的 native handle 类型不对，0.48.1 改回
+`conn.appender($table)`（由驱动自己开 handle），并去掉直接 `use`。
+
+教训：**收窄返回类型时要复查每一处原生句柄的获取方式**。构造器
+（`Appender.open`）和驱动方法（`conn.appender`）不是可以互换的两个入口，
+它们的参数校验和 handle 类型由驱动实现决定。
+
+---
+
+### 8.55 文档欠账，以及 §8.44 的一条错结论（v0.48.2）
+
+0.38.0 到 0.48.1 共 11 个版本，每次都同步了 `META6.json` 与
+`Duckula.rakumod` 的版本号，**但 README「状态」段和 ARCHITECTURE §8.x
+一次都没写**。后果是接手的人（或下一轮会话）能看到的最近记录停在
+0.37.0 / §8.46 之前，中间 11 个决策只能去翻 commit message —— 而
+message 里的实测数字、被否决的方案、踩过的坑，本来就是这些文档存在的理由。
+
+补齐的办法是逐版本 `git show` 读 diff，还原"当时为什么这么改"，实测数字
+沿用 commit 里记录的，不重新编造。这次补的是 §8.45–§8.54。
+
+补齐过程中发现 §8.44 末尾有一条**错误结论**：
+
+> DB::DuckDB 1.3.1 的 `ColumnView.to-list` 现在对 DECIMAL / HUGEINT 直接返回
+> Rat / Int，`!decode-column` 已变成"多余的安全网"。
+
+本机实测（DB::DuckDB 1.4.1，Duckula 0.48.1）：
+
+```
+col0 type=HUGEINT  at0="-1"       to-list0="-1"
+col1 type=DECIMAL  at0="-0.0001"  to-list0="-0.0001"
+col2 type=BIGINT   at0=42         to-list0=42
+```
+
+128 位整数列与 DECIMAL 列**仍然返回十进制字符串**，只有普通 BIGINT 返回 `Int`。
+所以 `Duckula::Decode` 不是冗余兜底 —— 删掉它，`rows` 与 `Series.to-list`
+立刻退回字符串。§8.44 的结论作废，以本节为准。
+
+顺带修的文档债：
+
+- README「依赖」段还写着 `DB::DuckDB >= 1.0.1` / `Alien::Libduckdb >= 1.1.0`，
+  和 `META6.json`（`1.3.1+` / `1.2.1+`）对不上，已补齐 `Arrow::IPC` /
+  `Compress::Zlib::Raw` / `DB` 并说明 arrow 扩展是可选的；
+- README 末尾"`LazyFrame` 与写入仍待实现"是 0.9.0 之前的话，删掉；
+- `HANDOFF.md` 按 0.48.x 的现状重写（原文档停在 0.36.2）。
+
+教训：**版本号 + 文档条目是一次提交的两半**。只升版本不写小节，等于把
+"为什么"丢在 commit message 里；而 commit message 不会出现在读者的默认视角。
+另外，**"上游已经修好了"这种结论必须现场复验** —— 驱动版本一升，行为可能
+又变回去，而基于旧结论删掉的解码层会立刻变成生产事故。
+
 ---
 
 ## 9. SQL 入口与混合查询
