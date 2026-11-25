@@ -46,7 +46,7 @@ class Duckula::Session {
         }
     }
 
-    method conn(--> Mu) { $!conn }
+    method conn(--> DB::DuckDB) { $!conn }
 
     #| 让 DuckDB 的解析器看一眼这条 SQL 是什么。自查用，不执行、不校验。
     #|

@@ -1,6 +1,7 @@
 use v6.d;
 need Arrow::IPC::Read;
 need Arrow::IPC::Format;
+use DB::DuckDB::Appender;
 use Duckula::SQL;
 use Duckula::X::Frame;
 use Duckula::Frame;
@@ -312,14 +313,15 @@ our sub read-arrow($session, Str:D $path, Str :$name,
 
     my Int $rows = @cols.elems ?? @cols[0].elems !! 0;
     if $rows {
-        my Int $chunk = 4096;
-        for 0, $chunk ...^ $rows -> int $start {
-            my Int $stop = min($start + $chunk, $rows);
-            my @slice = ($start ..^ $stop).map: -> int $r {
-                [ (^@names.elems).map({ cell(@cols[$_][$r]) }) ]
-            };
-            $session.insert($table, @slice);
-        }
+        # 一次 Appender 灌完。分 chunk 在这里没意义 —— @cols 已经全部常驻内存
+        # （来自解码缓存），chunk 反而引入多事务 + 多次 handle 开/关的开销。
+        # Appender.open 自带事务，free 时 flush + commit，整批原子。
+        my $ap = DB::DuckDB::Appender.open($session.conn, $table);
+        LEAVE try { $ap.free };
+        my @all-rows = (^$rows).map: -> int $r {
+            [ (^@names.elems).map({ cell(@cols[$_][$r]) }) ]
+        };
+        $ap.append-rows(@all-rows);
     }
 
     Duckula::Frame.new(
