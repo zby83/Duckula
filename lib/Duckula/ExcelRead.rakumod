@@ -18,6 +18,34 @@ unit module Duckula::ExcelRead;
 
 my Int $TABLE-SEQ = 0;
 
+#| 文件指纹：绝对路径 + 字节数 + mtime。
+#|
+#| 与 `Duckula::ArrowRead` 的判据一致（那边是私有实现）；这里不复用它，
+#| 是为了让 ExcelRead 保持不依赖 Arrow 读侧。
+sub file-fingerprint(Str:D $path --> Str) {
+    my $io = $path.IO;
+    $io.absolute ~ '\0' ~ $io.s ~ '\0' ~ $io.modified.Str;
+}
+
+#| 指纹 + 读法参数 -> 临时表名。
+#|
+#| 同一个 sheet、同样的 `:header` / `:all-varchar` 重复读时复用同一个
+#| 表名、`CREATE OR REPLACE` 重写，避免「读一次多一张临时表」在会话里
+#| 累积。读法（python 快路径 vs 纯 Raku）也进键：两条路的类型推断并不
+#| 完全一致，不能共用一张表。
+my %INPUT-TABLE-NAMES;
+
+sub input-table-name(Str:D $key --> Str) {
+    %INPUT-TABLE-NAMES{$key} //= ('__duckula_xlsx_' ~ (++$TABLE-SEQ));
+}
+
+sub xlsx-read-key(Str:D $path, Str:D $reader,
+                  Str :$sheet, Bool :$header, Bool :$all-varchar --> Str) {
+    'excel:' ~ $reader ~ ':' ~ file-fingerprint($path)
+        ~ '|' ~ ($sheet // '') ~ '|' ~ ($header ?? 'h' !! 'n')
+        ~ '|' ~ ($all-varchar ?? 'v' !! 't');
+}
+
 #| 解压上限：xlsx 是 zip，条目头里的 `usize` 完全由文件决定，恶意文件可以
 #| 声明一个 4 GB 的条目让 `Buf.allocate` 直接吃掉内存（zip bomb）。
 #| 正常工作簿远低于这两个值（Excel 单表上限约 100 万行）。
@@ -482,7 +510,9 @@ our sub read-excel(
         my $csv = python-csv-cache($path, :$sheet, :$all-varchar);
         if $csv.defined {
             $LAST-READER = 'python-csv';
-            my Str $tbl = "__duckula_xlsx_{$*PID}_{++$TABLE-SEQ}";
+            my Str $tbl = input-table-name(
+                xlsx-read-key($path, 'python', :$sheet, :$header, :$all-varchar)
+            );
             $session.execute(
                 "CREATE OR REPLACE TEMP TABLE {quote-ident($tbl)} AS "
                 ~ "SELECT * FROM read_csv({sql-literal($csv)}, all_varchar={$all-varchar ?? 'true' !! 'false'}, header={$header ?? 'true' !! 'false'})"
@@ -499,7 +529,9 @@ our sub read-excel(
     # ---- 单遍流式：第一行拿表头 -> 立刻建表 -> 每行分批灌入 ----
     # all-varchar 时用全 VARCHAR 表（快路径，不做类型推断第二遍）；
     # 否则先流式推断列类型再建表。整个过程中不保留任何完整行数组。
-    my Str $table = "__duckula_xlsx_{$*PID}_{++$TABLE-SEQ}";
+    my Str $table = input-table-name(
+        xlsx-read-key($path, 'raku', :$sheet, :$header, :$all-varchar)
+    );
     my Int $batch-size = 5000;
     my @batch;
     my @headers;

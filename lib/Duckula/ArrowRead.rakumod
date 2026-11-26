@@ -163,6 +163,17 @@ sub cell($v --> Mu) {
 #| 就覆盖了第一次的表。
 my Int $arrow-seq = 0;
 
+#| 指纹 -> 临时表名。
+#|
+#| 同一个文件重复读时复用同一个表名（`CREATE OR REPLACE` 重写同一张表），
+#| 否则长会话里「读 N 次」就攒 N 张表。名字是进程级的：临时表本来就按
+#| 连接隔离，另一个连接上的同名表互不影响。
+my %INPUT-TABLE-NAMES;
+
+sub input-table-name(Str:D $key --> Str) {
+    %INPUT-TABLE-NAMES{$key} //= ('__duckula_arrow_' ~ (++$arrow-seq));
+}
+
 # ============================================================
 # 解码缓存
 # ============================================================
@@ -262,7 +273,14 @@ our sub read-arrow($session, Str:D $path, Str :$name,
     die Duckula::X::Frame.new(reason => "read-arrow: no such file '$path'")
         unless $path.IO.f;
 
-    my Str $table = $name // ('__duckula_arrow_' ~ (++$arrow-seq));
+    # 引擎也进表名：native 与纯 Raku 的类型映射不完全一样（例如 INTERVAL
+    # 在 native 侧是原生类型、兜底侧落成 VARCHAR），两次读不该共用一张表，
+    # 否则「native 与兜底逐行对比」之类的检查会拿同一张表和自己比。
+    my Bool $try-native = $native && !raku-engine-forced() && native-available($session);
+    my Str $engine = $try-native ?? 'native' !! 'raku';
+    my Str $table = $name // input-table-name(
+        'arrow:' ~ $engine ~ ':' ~ file-fingerprint($path)
+    );
 
     # ---- native：DuckDB 自己读 ----
     # 一条 CTAS 就完事，Raku 侧不碰任何单元格；类型也由 DuckDB 从 Arrow
@@ -271,7 +289,7 @@ our sub read-arrow($session, Str:D $path, Str :$name,
     # 失败就退回纯 Raku，而不是直接抛：nanoarrow 对「零 record batch 的
     # 合法空文件」会报 `Expected continuation token (0xFFFFFFFF) but got
     # 16`（pyarrow 认为文件没问题），这类输入本来就该按空表读出来。
-    if $native && !raku-engine-forced() && native-available($session) {
+    if $try-native {
         my Str $sql = 'CREATE OR REPLACE TEMP TABLE ' ~ quote-ident($table)
                     ~ ' AS SELECT * FROM read_arrow(?)';
         my Bool $ok = False;

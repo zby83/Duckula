@@ -1,0 +1,48 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::ExcelRead;
+
+# 输入的临时表复用：同一个文件（同读者参数）重复读时复用同一张表名，
+# 而不是每读一次就多一张表。表名由「指纹 + 读者参数」决定：
+#   - 同一文件、同参数：`CREATE OR REPLACE` 重写同一张表；
+#   - 文件改写（size/mtime 变）：指纹变，换新表，旧 Frame 仍指向旧表；
+#   - Excel 的 python 快路径与纯 Raku 兜底各用各的表（类型推断不完全一致）。
+
+my $d = duckula;
+my $dir = $*TMPDIR.add("duckula-input-{$*PID}");
+$dir.mkdir;
+END { $dir.dir>>.unlink; $dir.rmdir }
+
+plan 8;
+
+sub table-count(Str:D $pattern --> Int) {
+    $d.sql(
+        'select count(*) as n from duckdb_tables() where table_name like ' ~ $pattern
+    ).rows[0][0].Int;
+}
+
+my Str $p = ($dir.add('in.arrow')).Str;
+$d.sql(q{select * from (values (1, 'a'), (2, 'b'), (3, 'c')) as t(id, g)})
+  .write-ipc($p, :format<file>);
+
+my $a = $d.read-arrow($p);
+my $b = $d.read-arrow($p);
+is $a.relation-sql, $b.relation-sql, '同一 Arrow 文件重复读复用同一张临时表';
+is-deeply $b.rows.List, $a.rows.List, '复用同一张表：数据一致';
+is table-count("'__duckula_arrow_%'"), 1, 'Arrow 临时表不随重复读累积';
+
+# 文件改写 -> 指纹变 -> 新表；旧表与旧 Frame 不受影响
+$d.sql(q{select * from (values (9, 'z')) as t(id, g)}).write-ipc($p, :format<file>);
+my $c = $d.read-arrow($p);
+isnt $c.relation-sql, $a.relation-sql, '文件改写后换新表（旧 Frame 仍可读）';
+is-deeply $a.rows.List, [[1, 'a'], [2, 'b'], [3, 'c']].List, '旧 Frame 仍读到旧内容';
+is table-count("'__duckula_arrow_%'"), 2, '两个版本各一张表';
+
+# Excel：直接走纯 Raku 兜底读（Windows 的 excel 扩展时有时无，测试固定走兜底）
+my Str $x = ($dir.add('in.xlsx')).Str;
+$d.sql(q{select * from (values (1, 'a'), (2, 'b')) as t(id, g)}).to-excel($x);
+my $e1 = Duckula::ExcelRead::read-excel($d, $x);
+my $e2 = Duckula::ExcelRead::read-excel($d, $x);
+is $e1.relation-sql, $e2.relation-sql, '同一 xlsx 重复读复用同一张临时表';
+is-deeply $e2.rows.List, $e1.rows.List, 'xlsx 复用：数据一致';

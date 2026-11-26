@@ -173,8 +173,8 @@ is type-list($empty-back.relation-sql), 'a=BIGINT,b=VARCHAR',
 # ---------- 临时表命名 ----------
 my $first  = read-arrow($s, $file-path);
 my $second = read-arrow($s, $file-path);
-isnt $first.relation-sql, $second.relation-sql,
-     '每读一次就换一张临时表，两次导入互不覆盖';
+is $first.relation-sql, $second.relation-sql,
+     '同一文件重复读复用同一张临时表（0.51.3 起按指纹命名）';
 is read-arrow($s, $file-path, :name<my_import>).relation-sql,
    'SELECT * FROM "my_import"', ':$name 指定表名';
 

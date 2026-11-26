@@ -6,7 +6,8 @@ use Duckula::ArrowRead;
 # read-arrow 的解码缓存。
 #
 # 缓存的是**纯解码产物**（列名 / 类型 / 列值），不含 Buf 窗口、连接或临时表：
-#   - 命中：同一文件第二次读不重解码，仍各自建表 + Appender（表属于连接）；
+#   - 命中：同一文件第二次读不重解码，表名由指纹派生、复用同一张临时表
+#     （`CREATE OR REPLACE` 重写，不会每读一次多一张表）；
 #   - 失效：文件 size / mtime 变了就重解；
 #   - 共享：进程级缓存，跨 session 命中也安全；
 #   - 隔离：不同指纹、不同 :name 互不串味。
@@ -55,8 +56,8 @@ my $b = $d.read-arrow($p);
 is-deeply $d.arrow-cache-stats, %(hits => 1, misses => 1, entries => 1),
     '第二次读同一文件：hit +1，miss 不变';
 is rows($b), rows($a), '缓存命中：数据与首次完全一致';
-ok $a.relation-sql ne $b.relation-sql,
-    '缓存命中：两次仍指向各自的临时表（表不缓存）';
+ok $a.relation-sql eq $b.relation-sql,
+    '缓存命中：同一文件复用同一张临时表（表名由指纹派生）';
 is $b.names.Array, <id g v>.Array, '缓存命中：列名正常';
 
 my $c = $d.read-arrow($p, :name<named>);

@@ -424,6 +424,14 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.51.3**：输入文件（Arrow IPC / xlsx）读入的**临时表改为按指纹命名并复用**
+  —— 表名由「绝对路径 + 大小 + mtime」派生（Excel 再加 sheet/表头/类型选项，
+  Arrow 把 native / 纯 Raku 引擎也编进键），同一个文件重复读会对同名表
+  `CREATE OR REPLACE`，不再每读一次攒一张表；文件被改写则换新表，旧 `Frame`
+  仍读到旧内容（快照语义）。新增 `t/49-input-tables.rakutest`（8 项）与
+  `tools/run-tests.raku`（逐文件跑测试并汇总，Windows/WSL 同一条命令）。
+  `t/17` / `t/20` 里"每读一次换表"的断言相应改为"同一文件复用一张表"。
+  ARCHITECTURE 增 §8.60，全套 50 文件 **1725 项**。
 - **v0.51.2**：原生 IPC 路径的临时视图改为**按调用自增命名**（以前按
   Session 生成，同一会话并发写会撞 `CREATE TEMP VIEW`，异常残留视图会让
   下一次直接失败）；`t/48` 增 3 项锁"调用前后无残留视图、连续两次
@@ -902,7 +910,8 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 - Raku 6.d
 - `DB::DuckDB` >= 1.3.1（1.3.0 及以前会把负的 128 位 DECIMAL / HUGEINT 读成天文数字）
 - `Alien::Libduckdb` >= 1.2.1
-- `Arrow::IPC` >= 0.1.2（IPC 读写的 Raku 侧编解码与兜底）
+- `Arrow::IPC` >= 0.1.3（IPC 读写的 Raku 侧编解码与兜底；0.1.3 修了可空
+  BOOLEAN 的写出）
 - `Compress::Zlib::Raw` >= 1.0.1（xlsx 的 crc32 / inflate，和 ExcelWrite 共用同一份 zlib）
 - `DB` >= 0.5（`DB::DuckDB` 的接口层）
 
@@ -913,7 +922,8 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ```bash
 raku -Ilib -e 'use Duckula; say $Duckula::VERSION'          # 注意 sigil：$Duckula::VERSION
-for f in t/*.rakutest; do raku -Ilib "$f"; done            # 全部回归
+raku tools/run-tests.raku                                   # 全部回归（逐文件汇总）
+for f in t/*.rakutest; do raku -Ilib "$f"; done             # 不用脚本时
 ```
 
 安装：

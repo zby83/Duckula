@@ -1,35 +1,38 @@
-# Duckula 交接说明（2026-11-26，v0.51.2）
+# Duckula 交接说明（2026-11-26，v0.51.3）
 
 接手对象：继续做 Duckula（Raku 的 DataFrame 库，DuckDB 做执行引擎）的同学。
-本文描述 **0.51.2 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
+本文描述 **0.51.3 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
 
 ---
 
 ## 0. 一句话现状
 
-`C:\Users\Administrator\duckula` 在 **v0.51.2**，工作区干净、与
-`origin/master` 一致，全套测试 **49 文件 1717 项 0 失败**。
+`C:\Users\Administrator\duckula` 在 **v0.51.3**，工作区干净、与
+`origin/master` 一致，全套测试 **50 文件 1725 项 0 失败**。
 0.49.0 修完 P0（十组静默错误），0.50.0 修完 P1（生命周期 / 沙箱 / join /
 IPC 写失败的原子性），0.51.0 修完 P2（排序合并、辅助列名、复合聚合、空集
 sum、Excel 自闭合标签与 zip bomb），0.51.1 补上了**原生 IPC 路径的验证**
 （本机 arrow 扩展已可用），0.51.2 修掉原生 IPC 临时视图的**命名冲突**并记录
-xlsx 的两条格式边界。剩余主要是 WSL 上的段错误复现与两个设计取舍
-（Series 聚合下推、Arrow::IPC 边界），见 §3。
+xlsx 的两条格式边界，0.51.3 把读入的临时表改成**按输入指纹命名并复用**
+（同一个文件重复读不再攒表），并加了 `tools/run-tests.raku` 测试脚本。
+WSL 已恢复（FedoraLinux-45 / moar-2026.11），`t/40` 跑通 6/6，**旧的段错误
+未能复现**。剩余是 WSL 全量复跑、两个设计取舍（Series 聚合下推、Arrow::IPC
+边界）与 CI 接线，见 §3。
 
 | 项 | 值 |
 |---|---|
 | 仓库 | `C:\Users\Administrator\duckula`（git bash 里 `~/duckula`） |
 | 远端 | `https://gitee.com/skyter10086/duckula.git`，分支 `master` |
 | HEAD | 见 `git log --oneline -1` |
-| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 49 个文件、1717 项断言 |
-| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 → 0.51.2 IPC 临时视图命名 |
+| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 50 个文件、1725 项断言 |
+| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 → 0.51.2 IPC 临时视图命名 → 0.51.3 输入临时表复用 + 测试脚本 |
 
 ### 约定（作者明确要求，别破）
 
 1. 每次改动**同时**递增 `META6.json` 与 `lib/Duckula.rakumod` 的 `$VERSION`
    —— 漏一个就会出现"装的还是老版本"。
 2. README 的「状态」段加一条（按版本倒序）；`ARCHITECTURE.md` 加一节
-   （现有最后一节是 §8.56，接着编 §8.57）。
+   （现有最后一节是 §8.60，接着编 §8.61）。
 3. 中文 commit message，标题带 `feat(...)` / `fix(...)` / `perf(...)` /
    `refactor(...)` / `docs(...)` 前缀和版本号。
 4. 推送后单独核对 `git rev-parse HEAD` 与 `git rev-parse origin/master`。
@@ -40,21 +43,16 @@ xlsx 的两条格式边界。剩余主要是 WSL 上的段错误复现与两个�
 
 本机是 Windows，Raku 在 `C:\rakudo\bin\raku.exe`，**没有** `raku` 在 PATH。
 
+一条命令跑全套（推荐，0.51.3 起）：
+
 ```powershell
 cd C:\Users\Administrator\duckula
-$pass=0; $fail=0; $bad=@()
-Get-ChildItem t -Filter *.rakutest | ForEach-Object {
-  $out = & C:\rakudo\bin\raku.exe -Ilib $_.FullName 2>&1 | Out-String
-  $p = ([regex]::Matches($out, '(?m)^ok ')).Count
-  $q = ([regex]::Matches($out, '(?m)^not ok ')).Count
-  $pass += $p; $fail += $q
-  if ($q -gt 0 -or $p -eq 0) { $bad += "$($_.Name)(ok=$p,not=$q)" }
-}
-"TOTAL ok=$pass not_ok=$fail"; "BAD: $($bad -join ' ')"
-# 期望：TOTAL ok=1717 not_ok=0 / BAD: （空）
+C:\rakudo\bin\raku.exe tools\run-tests.raku
+# 期望结尾：TOTAL ok=1725 not_ok=0
 ```
 
-单个文件：`C:\rakudo\bin\raku.exe -Ilib t\00-load.rakutest`
+也可以只跑几个文件：`C:\rakudo\bin\raku.exe tools\run-tests.raku t/17-arrow-read.rakutest t/49-input-tables.rakutest`。
+单个文件直接：`C:\rakudo\bin\raku.exe -Ilib t\17-arrow-read.rakutest`。
 
 ### 本机环境快照（2026-11-25）
 
@@ -74,8 +72,17 @@ Get-ChildItem t -Filter *.rakutest | ForEach-Object {
   就能用；0.51.1 已用它做过原生写读往返验证（`t/48` 有 3 项，无扩展时 skip）。
   离线/无扩展的构建仍会回退到 Raku 的 `Arrow::IPC`，所以兜底路径的回归也一直
   在跑（`t/46` 的 IPC 布尔用例固定走 Raku 编码）。
-- **WSL 在本会话不可用**（`wsl -l -q` 返回 `E_ACCESSDENIED`）。HANDOFF 旧版里
-  "WSL 镜像 `~/duckula`、moar-2026.11 基准"那些命令，等 WSL 恢复后再用。
+- **WSL 2026-11-26 已恢复**：发行版是 `FedoraLinux-45`（不是旧文档里的
+  Ubuntu），内核 6.18.58.1-microsoft-standard-WSL2，`HOME=/home/zby`。Raku
+  在 `~/.rakubrew/versions/moar-2026.11/bin/raku`（Rakudo/MoarVM 2026.11），
+  zef 在同版本 `share/perl6/site/bin/zef`。依赖已装齐（Alien::Libduckdb
+  1.2.2、DB::DuckDB 1.4.1、Arrow::IPC 0.1.3、Compress::Zlib::Raw 2.0.0、
+  DB 0.5）。本地 checkout：`~/duckula` 停在 8eac01b（v0.51.1，尚未同步到
+  0.51.3）、`~/Alien-Libduckdb`、`~/DB-DuckDB`、`~/arrow-ipc`。
+  `t/40-ipc-bounds.rakutest` 在该环境 **6/6 通过，旧的段错误未复现**。
+- 用 `wsl -e bash -lc '...'` 传多行 bash 时，PowerShell 5.1 会重写 `$` 与
+  引号（症状：变量变空、`for` 语法错误）。多行脚本先写成 `.sh`，再
+  `wsl -d FedoraLinux-45 -e bash /mnt/c/...` 执行。
 
 ### 关于"模块加载失败 / Failed to spawn process"
 
@@ -110,6 +117,7 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 | 0.51.0 | P2 边界（§8.58） | 多键稳定排序、tail/iloc 辅助列避让、transform 拒绝复合聚合、空集 sum=0、Excel 自闭合标签、zip bomb 上限 |
 | 0.51.1 | 原生 IPC 路径验证 | arrow 扩展可用后，`to-arrow-ipc` 写读往返与 `rows` 一致；Raku 解码器能读原生文件 |
 | 0.51.2 | IPC 临时视图命名 + 文档 | 原生 IPC 路径的临时视图按调用自增命名（同会话并发/残留视图不再撞名）；记录 xlsx 数值精度与尾部空行的格式边界，订正"DB::DuckDB 缓存 Result"的误判 |
+| 0.51.3 | 输入临时表按指纹复用（§8.60） | 同一文件重复读复用同一张临时表（表名由路径+大小+mtime 派生，引擎/reader 进键），会话内不再累积表；新增 `tools/run-tests.raku` 与 `t/49` |
 
 更早的 0.1.0–0.37.0 见 README「状态」段。**明确不要动的**：
 
@@ -122,18 +130,26 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 
 ## 3. 待办（建议顺序）
 
-### P1：WSL moar-2026.11 的 `t/40-ipc-bounds` 段错误（未复验）
+### P1：WSL moar-2026.11 的 `t/40-ipc-bounds` 段错误（已关闭：未复现）
 
-旧交接记录：WSL 上 moar-2026.09 全绿、moar-2026.11 段错误，怀疑
-Arrow::IPC 与新版 MoarVM 的 CArray 边界处理冲突，**没验证**。
-WSL 修好后先复现：
+2026-11-26 在 FedoraLinux-45 / moar-2026.11 / v0.51.1 上跑 `t/40`：**6/6 全
+ok**，进程正常退出，旧的段错误没能复现。当时记录的两个可能（越界读被新版
+抓出 / MoarVM 回归）都无从验证；**不要再盲改代码**。要做的是：每次发版在
+WSL 里把全套跑一遍，哪次复现了再按现场查。
+
+WSL 里同步并复跑（`~/duckula` 目前停在 8eac01b，需要的话先
+`git -C ~/duckula fetch && git -C ~/duckula reset --hard origin/master`）：
 
 ```bash
-wsl -d Ubuntu -e bash -lc 'cd ~/duckula && ~/.rakubrew/versions/moar-2026.11/bin/raku -Ilib t/40-ipc-bounds.rakutest'
+wsl -d FedoraLinux-45 -e bash -lc 'cd ~/duckula && ~/.rakubrew/versions/moar-2026.11/bin/raku tools/run-tests.raku'
 ```
 
-是"越界读被新版抓出来"（改测试）还是"MoarVM 回归"（报上游并在 README
-后端要求里注明）。
+### P1.5：CI 接线
+
+仓库里已有 `.github/workflows/ci.yml`（镜像用）。Gitee 的流水线要在 Gitee Go
+界面里配置，读的是仓库根的 `.workflow/` 目录；当前只提供可执行的
+`tools/run-tests.raku`，**Gitee Go 配置尚未提交**，接的时候照 `.github` 那份
+改路径即可。
 
 ### P2：两个设计取舍（不是 bug）
 
@@ -178,6 +194,14 @@ Raku 解码器读原生文件（可空布尔/LIST）—— 都在 `t/48` 最后�
 - **原生 IPC 的临时视图名不能按 Session 生成**：0.51.2 起用进程级自增
   `__duckula_ipc_<n>`（`Frame.rakumod` 的 `$IPC-VIEW-SEQ`）。按 Session 命名时
   同一会话连续/并发调用会撞 `CREATE TEMP VIEW`，崩溃残留也会挡住下一次。
+- **输入临时表名由「指纹」派生，不是每读一次自增**（0.51.3 起）。`read-arrow`
+  的键是 `arrow:<engine>:<绝对路径|大小|mtime>`，`read-excel` 还带
+  `sheet|header|all-varchar` 和 `python`/`raku` reader。同一文件重复读是
+  `CREATE OR REPLACE` 同一张表（旧 Frame 仍能读旧内容，因为它的 SQL 早生成了）；
+  文件被改写则指纹变、换新表。映射表在模块级 `%INPUT-TABLE-NAMES`，赋值必须用
+  `//=` —— 写成 `%h{$k} // $expr` 是"取值"，不会写回，症状是每次读都建新表。
+  引擎也进键是故意的：native 与纯 Raku 的 INTERVAL 类型映射不同，混用会掩盖
+  差异（`t/17` 的 native vs 兜底对比要的是两张表）。
 - **`drop-views` 默认保护活对象引用的视图**，要全清得 `:force`。保护靠视图名
   引用计数，而计数在 `DESTROY` 里归还 —— Rakudo 普通对象常常到进程退出才
   finalize，所以默认保护可能"多保护一段时间"，这是有意为之（见 §8.57）。
@@ -211,13 +235,16 @@ lib/Duckula/Decode.rakumod       统一解码器（type-decode-kind / val-decode
                                  column-decode）—— 改类型还原只改这里
 lib/Duckula/Series.rakumod       列包装：to-list / 聚合 / add
 lib/Duckula/Plan.rakumod         惰性计划树与 Query（locked 决定能否合并子句）
-lib/Duckula/Session.rakumod      会话：SQL 网关、临时视图、register/unregister-frame
+lib/Duckula/Session.rakumod      会话：SQL 网关、临时视图、视图引用计数
 lib/Duckula/Arrow.rakumod        Arrow 出口与生命周期（独立 Result + free）
 lib/Duckula/ArrowIPC.rakumod     Raku 侧 IPC 编码（原生路径的兜底）
 lib/Duckula/ArrowRead.rakumod    IPC 读（默认交给 DuckDB 读，纯 Raku 解码兜底）
+lib/Duckula/ExcelRead.rakumod    xlsx 读（python→CSV 快路径 + 纯 Raku 解析兜底）
 lib/Duckula/ExcelWrite.rakumod   xlsx 写出，crc32 走 Compress::Zlib::Raw
 lib/Duckula/Write.rakumod        parquet/csv 落盘
 lib/Duckula/SQL.rakumod          quote-ident / 转义 / 只读判定
+tools/run-tests.raku             逐文件跑 t/*.rakutest 并汇总（Windows/WSL 通用）
+t/49-input-tables.rakutest       输入临时表复用（同文件/文件改写/表数量）
 ARCHITECTURE.md                  设计档案，§8.x 每节一个决策 + 实测数字
 README.md                        面向用户；「状态」段按版本倒序累积
 ```
@@ -227,11 +254,11 @@ README.md                        面向用户；「状态」段按版本倒序�
 ## 6. 基准脚本
 
 基准脚本在仓库根、**已进 `.gitignore`（`/bench-*.raku`）**，不随包发布。
-WSL 可用时的命令见旧版交接（本会话 WSL 不可用，未复跑）：
+WSL 可用（FedoraLinux-45）时的命令：
 
 ```bash
 # 行式物化 vs Arrow vs SQL 聚合
-wsl -d Ubuntu -e bash -lc 'cd ~/duckula && for m in elems sqlsum arrowsum arrowall rows writeipc; do
+wsl -d FedoraLinux-45 -e bash -lc 'cd ~/duckula && for m in elems sqlsum arrowsum arrowall rows writeipc; do
   /usr/bin/time -f "   %e s peak %M KB" ~/.rakubrew/versions/moar-2026.11/bin/raku \
     -Ilib /mnt/c/Users/Administrator/duckula/bench-arrow.raku 200000 $m; done'
 ```

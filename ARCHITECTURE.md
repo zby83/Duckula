@@ -3179,6 +3179,56 @@ Duckula 的私有实现细节，而是**两个项目的公共底层**：Rakuish 
 
 ---
 
+### 8.60 输入临时表按指纹命名与复用（v0.51.3）
+
+`read-arrow` / `Duckula::ExcelRead::read-excel` 都要先把文件内容落到一张临时
+表（§8.18 的 Arrow 解码路径、§8.23 的 Excel 路径）。旧实现用"进程级自增序号"
+命名（`__duckula_arrow_<n>`、`__duckula_xlsx_<pid>_<n>`），于是**同一个文件读
+N 次就攒 N 张表**：临时表只能随连接关闭消失，`drop-views` 也不认识它们，长
+会话里会稳定增长。
+
+0.51.3 起表名由「输入指纹」派生：
+
+| 入口 | 键 | 表名前缀 |
+|---|---|---|
+| `read-arrow` | `arrow:<engine>:<绝对路径\|大小\|mtime>` | `__duckula_arrow_` |
+| `read-excel` | `excel:<reader>:<绝对路径\|大小\|mtime>\|sheet\|header\|all-varchar` | `__duckula_xlsx_` |
+
+- `engine` 是 `native` / `raku`：原生 `read_arrow` 与纯 Raku 解码器的类型映射
+  并不完全一样（例如 INTERVAL：native 侧是原生类型，兜底侧落成 VARCHAR）；
+  两张表混用会让 `t/17` 的"native vs 兜底逐行对比"变成同一张表和自己比。
+- `reader` 是 `python`（大文件 CSV 快路径）/ `raku`（纯 Raku 解析）：两条路的
+  类型推断规则不同，同样不能共用表。
+- 指纹 -> 名字的映射放在模块级 `%INPUT-TABLE-NAMES`（两个模块各一份），同一
+  指纹复用同一个名字；第二次读对同名表做 `CREATE OR REPLACE TEMP TABLE`。
+- 文件被改写（size/mtime 变）则指纹变、换一张新表；旧 `Frame` 的 SQL 已经生
+  成，仍指向旧表、读到旧内容（这是想要的语义：Frame 是快照）。
+- `:name` 显式命名保持原样，不登记进映射。
+
+不"命中就跳过建表"的原因：解码缓存（§8.18）和临时表是两层，跳过建表会让
+`arrow-cache-stats` 的命中计数失真；重写同名表的代价很小，而"名字不增长"
+已经消掉了会话内累积。映射是进程级的，共用 `:conn` 的两个 Session 读到同一
+文件会共用同一个表名 —— 内容由同一份文件决定，语义上等价。
+
+测试：`t/49-input-tables.rakutest` 8 项（同文件复用、行数据一致、表数量不累
+积、文件改写换表、旧 Frame 仍读旧内容、xlsx 复用）。`t/17` / `t/20` 里原
+"每读一次换一张表"的断言相应改为"同一文件复用同一张表"。
+
+#### 测试脚本与 CI
+
+`tools/run-tests.raku`：逐文件跑 `t/*.rakutest`（可传文件列表），按
+`ok ` / `not ok` 统计，崩溃时打 stderr 尾部，有失败退出码 1。Windows 与 WSL
+用同一条命令：
+
+    raku tools/run-tests.raku
+
+仓库根的 `.github/workflows/ci.yml` 是镜像用的流水线（Rakudo + 依赖 +
+`tools/run-tests.raku`）。Gitee 侧的流水线要在 Gitee Go 界面里接，读的是
+`.workflow/` 目录，当前**没有**提交 Gitee Go 配置，接的时候照 `.github` 那份
+改路径。
+
+---
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /
