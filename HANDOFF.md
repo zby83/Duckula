@@ -1,25 +1,26 @@
-# Duckula 交接说明（2026-11-25，v0.50.0）
+# Duckula 交接说明（2026-11-26，v0.51.0）
 
 接手对象：继续做 Duckula（Raku 的 DataFrame 库，DuckDB 做执行引擎）的同学。
-本文描述 **0.50.0 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
+本文描述 **0.51.0 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
 
 ---
 
 ## 0. 一句话现状
 
-`C:\Users\Administrator\duckula` 在 **v0.50.0**，工作区干净、与
-`origin/master` 一致，全套测试 **48 文件 1701 项 0 失败**。
+`C:\Users\Administrator\duckula` 在 **v0.51.0**，工作区干净、与
+`origin/master` 一致，全套测试 **49 文件 1711 项 0 失败**。
 0.49.0 修完 P0（十组静默错误），0.50.0 修完 P1（生命周期 / 沙箱 / join /
-IPC 写失败的原子性）。**下一批 P1 是有 arrow 扩展环境下的原生 IPC 验证**，
-本机 `arrow-available=False` 做不了（详见 §3）。
+IPC 写失败的原子性），0.51.0 修完 P2（排序合并、辅助列名、复合聚合、空集
+sum、Excel 自闭合标签与 zip bomb）。**下一批 P1 是有 arrow 扩展环境下的
+原生 IPC 验证**，本机 `arrow-available=False` 做不了（详见 §3）。
 
 | 项 | 值 |
 |---|---|
 | 仓库 | `C:\Users\Administrator\duckula`（git bash 里 `~/duckula`） |
 | 远端 | `https://gitee.com/skyter10086/duckula.git`，分支 `master` |
 | HEAD | 见 `git log --oneline -1` |
-| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 48 个文件、1701 项断言 |
-| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 |
+| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 49 个文件、1711 项断言 |
+| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 |
 
 ### 约定（作者明确要求，别破）
 
@@ -103,6 +104,7 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 | 0.48.2 | 文档补齐 + §8.44 订正 | 0.38–0.48 的决策可追溯 |
 | 0.49.0 | P0 隐患十组（§8.56） | 串会话视图、lazy 排序键、Expr 元数据、Rat 精度、写后抛错、close 状态、ARRAY/UNION、Excel 读/写、IPC 布尔 |
 | 0.50.0 | P1 生命周期 + 沙箱（§8.57） | 不再强引用 Frame（1701 项、3000 Frame 0.12 s）、活视图保护、沙箱写口、join 空后缀、IPC 写原子性 |
+| 0.51.0 | P2 边界（§8.58） | 多键稳定排序、tail/iloc 辅助列避让、transform 拒绝复合聚合、空集 sum=0、Excel 自闭合标签、zip bomb 上限 |
 
 更早的 0.1.0–0.37.0 见 README「状态」段。**明确不要动的**：
 
@@ -127,16 +129,14 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
    但没人测过）；
 4. 顺带确认临时 VIEW `__duckula_ipc_*` 在异常路径上也被 DROP。
 
-### P2：P2 级边界（0.49.0 排查已确认，未修）
+### P2：还剩两个方向（都不是 bug）
 
-- `sort-values` 叠 `sort-values` 丢内层排序（稳定排序次键丢失）；
-- `tail` / `iloc` 的辅助列名避让不完整（用户列叫 `__duckula_rn_n` 时 tail
-  返回空；叫 `__duckula_n` 时 iloc 多一列）；
-- `group-by(...).transform()` 接受复合聚合，生成 `(sum/count) OVER ()` 后
-  由 DuckDB 报 Parser Error（应提前友好拒绝）；
-- 空表 `agg(sum)` 返回 NULL，pandas/polars 返回 0（需产品决策）；
-- Excel 解析不认自闭合 `<row/>` / `<si/>`；解压无上限（zip bomb）；
-- `Series` 聚合是否重新下推（§8.50 的取舍）。
+- `Series` 聚合是否重新下推（§8.50 的取舍：要重做需先对齐 DECIMAL、空值、
+  额外查询三件事）；
+- `Arrow::IPC` 的长期边界（§8.58 末节）：目前保留为独立包，理由是本机
+  `arrow-available=False`、Rakuish 也直接依赖它、且它零依赖。若哪天 Windows
+  也能装 arrow 扩展，可以重新评估，但不要并回 Duckula（会让 Rakuish 反向
+  依赖 Duckula）。
 
 ### P3：WSL moar-2026.11 的 `t/40-ipc-bounds` 段错误（未复验）
 

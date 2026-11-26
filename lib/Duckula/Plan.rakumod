@@ -294,15 +294,25 @@ multi sub plan-query(Duckula::Plan::Aggregate $p --> Duckula::Plan::Query) {
 
 multi sub plan-query(Duckula::Plan::Sort $p --> Duckula::Plan::Query) {
     my $q = plan-query($p.input);
-    $q = materialize($q) if $q.limit.defined || $q.offset.defined;
+    my @inner = @($q.order).List;
 
-    # 外层排序直接覆盖内层：同一层只能有一个 ORDER BY。
+    # 同一层只能有一个 ORDER BY，但这不代表要丢掉内层排序键：
+    # `sort(g).sort(v)` 的语义是"主键 v、次键 g"（稳定排序）。把内层键
+    # 接在外层后面即可；前提是两层在同一层（没有被投影/分组/截断隔开）。
+    # 隔开时必须物化，否则内层的列名在外层可能已经不存在。
+    my Bool $same-layer = !$q.locked;
+    # LIMIT/OFFSET 必须物化（否则排序会作用到截断之前的全表）；
+    # 有内层排序键且被投影/分组隔开时也要物化，保证列名可见。
+    $q = materialize($q)
+        if $q.locked && ($q.limit.defined || $q.offset.defined || @inner.elems);
+    my @order = $same-layer ?? (|$p.order.List, |@inner) !! $p.order.List;
+
     Duckula::Plan::Query.new(
         from   => $q.from,
         select => $q.select.List,
         where  => $q.where.List,
         group  => $q.group.List,
-        order  => $p.order.List,
+        order  => @order,
         params => $q.params.List,
     );
 }

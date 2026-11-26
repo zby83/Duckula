@@ -105,8 +105,13 @@ my sub iloc-order($rows, Str:D $name, Str:D $nq --> Str) {
 
 #| 按行号取子集。外层补一个 count(*) OVER () 只为支持负数下标；
 #| 这个辅助列随后被 EXCLUDE，不会漏到结果里。
-our sub iloc-sql(Str:D $sql, Str:D $name, $rows --> Str) is export {
+#|
+#| `@names` 是源表的列名：辅助列名必须先避让，否则用户恰好有一列叫
+#| `__duckula_n` 时，辅助列会把它盖掉、EXCLUDE 掉真实数据。
+our sub iloc-sql(Str:D $sql, Str:D $name, $rows, @names = () --> Str) is export {
+    my Set $known = @names.Set;
     my Str $n  = '__duckula_n';
+    $n ~= '_' while $n ∈ $known;
     my Str $nq = quote-ident($n);
     my Str $pred = iloc-predicate($rows, $name, $nq);
     my Str $order = iloc-order($rows, $name, $nq);

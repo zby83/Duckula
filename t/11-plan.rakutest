@@ -64,8 +64,8 @@ is n(plan-limit(plan-limit($src, 10, 2), 5, 1)),
     '相邻 limit 的 offset 相加、limit 取交集';
 
 is n(plan-sort(plan-sort($src, order => ('"a"',)), order => ('"b"',))),
-    'SELECT * FROM (select * from t) AS __q ORDER BY "b"',
-    'sort 套 sort：外层覆盖内层，不多一层子查询';
+    'SELECT * FROM (select * from t) AS __q ORDER BY "b", "a"',
+    'sort 套 sort：合并成多键（主键外层、次键内层，稳定排序语义）';
 
 is n(plan-aggregate(plan-sort($src, order => ('"a"',)),
                     items => ('count(*) AS "n"',))),

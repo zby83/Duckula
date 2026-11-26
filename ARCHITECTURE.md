@@ -3012,6 +3012,123 @@ format"，传 `:format<feather>` 会把已有文件清成 0 字节。Duckula 侧
 
 ---
 
+### 8.58 P2 边界：排序合并、辅助列名、空集聚合、Excel 解析（v0.51.0）
+
+#### 1. 叠两次 sort 应该是"多键稳定排序"
+
+`plan-query(Sort)` 原来的注释是"外层排序直接覆盖内层：同一层只能有一个
+ORDER BY"。但 SQL 只能有一个 ORDER BY 不等于要丢掉内层键 ——
+`sort(g).sort(v)` 的语义是**主键 v、次键 g**：
+
+| 路径 | 修前 | 修后 |
+|---|---|---|
+| lazy | `ORDER BY "v"`（只按 v） | `ORDER BY "v", "g"` |
+| eager | 两层嵌套，主键 v、次键 g | 同左 |
+
+修法：同层（`!locked`）时把内层键接在外层后面。被投影/分组隔开时必须物化
+（内层列名在外层可能已经不存在）；LIMIT/OFFSET 仍然无条件物化（否则排序
+作用在截断前的全表）。
+
+`t/11` 原来那条 "外层覆盖内层，不多一层子查询" 的断言锁的是错误行为，
+已改成多键断言。
+
+#### 2. 辅助列名要逐个避让，不是避让一个
+
+`tail` 里 `$rn = '__duckula_rn'` 做了避让，但 `$cnt = $rn ~ '_n'` 没有；
+`iloc-sql` 干脆把 `__duckula_n` 写死。用户列恰好叫这些名字时：
+
+- `tail(1)` 生成 `EXCLUDE("__duckula_rn", "__duckula_rn_n")`，把自己算行数
+  用的 count 列和用户列一起排除，结果为空；
+- `iloc` 的 `count(*) OVER () AS "__duckula_n"` 覆盖用户列，`EXCLUDE` 再把它
+  摘掉 —— 用户数据静默消失，列数还对不上。
+
+现在 `$cnt` 也循环避让，`iloc-sql` 增加 `@names` 参数（调用方传 `self.names`）。
+这类"隐藏辅助列"的惯用法：**先拿全部已知列名，再循环加后缀直到不冲突**。
+
+#### 3. `transform()` 只接裸聚合
+
+`transform` 的实现是"给聚合补 `.over(keys)` 再写回同名列"。`OVER` 只能跟在
+**一个函数调用**后面，而 `(sum(v) / count(*))` 是复合表达式：
+
+```sql
+(sum("v") / count(*)) OVER (PARTITION BY "g")   -- Parser Error
+```
+
+修前校验只看 `is-aggregate`（复合表达式也是 True），于是把语法错误甩给
+DuckDB。现在额外要求 `bare-agg`，并提示正确写法：
+
+```
+put .over() on each aggregate and combine the window expressions instead,
+e.g. (col('v').sum.over(...) / len().over(...))
+```
+
+#### 4. 空集 `SUM` = 0（单位元），其余聚合保持 NULL
+
+SQL 的 `SUM` 在零行时返回 NULL；pandas/polars 返回 0（`sum` 的单位元）。
+`count` 本来就是 0，`mean`/`min`/`max` 返回 NULL/NaN 也可接受 —— 只有 sum
+这一格不一致。
+
+修法：`Expr` 记录裸聚合的函数名（`$.agg-fn`），`GroupBy.spec` 在生成投影时
+对 `bare-agg && agg-fn eq 'sum'` 包一层 `coalesce(..., 0)`。这样：
+
+- 零行全表聚合 → `0`；
+- 全 NULL 的分组 → `0`（与 polars 的 sum 语义一致）；
+- `mean`/`min`/`max` 不动。
+
+只包**裸 sum**，复合表达式（`sum/count` 之类）不改写，避免改变用户显式写出的
+语义。
+
+#### 5. Excel：自闭合标签与 zip bomb
+
+两个手写解析器的边界：
+
+- `<row r="2"/>` 没有 `</row>`，原实现会去找**下一个** `</row>`，把后面一整行
+  当成自己的 body 吞掉（行数少一、之后整体上移）。现在看到标签以 `/>` 结尾
+  就按空行处理；
+- `<si/>`（空的共享字符串项）原来只匹配 `<si>`，这种项被跳过，导致它之后
+  所有共享字符串索引错位（文本整体串一位）。现在 `<si` 后判断是否自闭合，
+  是就 push 空串；
+- ZIP 条目的 `usize` 完全由文件决定，`Buf.allocate($usize)` 之前没有任何上限，
+  一个声明 4 GB 的条目就能吃光内存。现在单条目上限 256 MB、总解压上限 1 GB，
+  超了直接 `Duckula::X::Frame` 报错。
+
+#### 6. 依赖取舍：Arrow::IPC 为什么保留
+
+问题：既然 DuckDB 自己就能 `to-arrow-ipc` / `read_arrow`，独立维护一个
+纯 Raku 的 Arrow IPC 包还有必要吗？
+
+事实（2026-11-26 核对）：
+
+| 项 | 结论 |
+|---|---|
+| 本机 `conn.arrow-available` | **False**（libduckdb 构建不带 arrow 扩展） |
+| 没扩展时写 `.arrow` | 只能走 `Arrow::IPC::Write` 的 Raku 编码 |
+| 没扩展时读 `.arrow` | 只能走 `Arrow::IPC::Read` 的 Raku 解码 |
+| 谁依赖它 | Duckula、Rakuish（`Rakuish::Data::Arrow`，独立依赖，不经过 Duckula） |
+| 它自身的依赖 | **零**（只 `use NativeCall`） |
+| 代码量 | 6 个模块，FlatBuffers 读写 + IPC 格式 + C data |
+
+所以它不是 Duckula 的私有实现细节，而是**两个项目的公共底层**：Rakuish 的
+`.arrow` 快照/数据交换也直接用；而在没有 arrow 扩展的平台上（本机就是），
+它是唯一能读写的路径。删掉它等于把 Duckula 的 Arrow 能力绑死在"必须装
+arrow 扩展"上，而 Windows 的 mingw 构建恰好装不上。
+
+代价是维护面（0.1.3 刚修了可空布尔写出的 bug），收益是平台无关 + 可被复用。
+判断：**保留**。真要考虑收敛，也应该是"把 FlatBuffers 编解码抽成更底层的
+包"，而不是把 IPC 并回 Duckula —— 那只会让 Rakuish 反向依赖 Duckula。
+
+#### 教训
+
+1. **"只能有一个 ORDER BY" 是语法限制，不是语义限制**。合并键比覆盖键更接近
+   稳定排序的定义。
+2. **辅助列名是注入面的一种**：固定名字迟早撞上用户列，必须按已知列名避让。
+3. **聚合的单位元要逐个对**：sum/count 有单位元，mean/min/max 没有；统一处理
+   反而会错。
+4. **手写 XML/ZIP 解析器要按"标签"而不是按"固定字符串"匹配**，自闭合形式是
+   合法且常见的；解压前必须有大小上限。
+
+---
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /

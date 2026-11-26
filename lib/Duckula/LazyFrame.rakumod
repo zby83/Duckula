@@ -277,7 +277,7 @@ class Duckula::LazyFrame {
             !! self.with-row-index(:$name);
         check-index-column($name, $src.names, 'iloc');
         my ($sql, $params) = $src!compiled;
-        $src!derive(plan-source(iloc-sql($sql, $name, $rows), |$params));
+        $src!derive(plan-source(iloc-sql($sql, $name, $rows, $src.names.List), |$params));
     }
 
     multi method loc(Str:D $col, $value --> Duckula::LazyFrame) {

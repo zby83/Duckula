@@ -77,6 +77,10 @@ class Duckula::Expr {
     #| 函数调用后面。所以复合情形要让用户自己给每个聚合加 `.over()`。
     has Bool $.bare-agg = False;
 
+    #| 裸聚合的函数名（`sum` / `avg` / `min` / `max` / `count`），非聚合为 Str。
+    #| 聚合下推/空集语义需要知道"这是不是 sum"（空表 sum 要补 0）。
+    has Str $.agg-fn;
+
     #| 给表达式起别名，供 `with-column` / `select` 使用。
     method alias(Str:D $name --> Duckula::Expr) {
         Duckula::Expr.new(
@@ -87,6 +91,7 @@ class Duckula::Expr {
             is-aggregate => $!is-aggregate,
             window       => $!window,
             bare-agg     => $!bare-agg,
+            agg-fn       => $!agg-fn,
         );
     }
 
@@ -534,6 +539,7 @@ class Duckula::Expr {
             label        => $base.defined ?? "{$base}_{%AGG-SUFFIX{$fn}}" !! Str,
             is-aggregate => True,
             bare-agg     => True,
+            agg-fn       => $fn,
         );
     }
 
@@ -560,6 +566,7 @@ sub len(--> Duckula::Expr) is export {
         label        => 'len',
         is-aggregate => True,
         bare-agg     => True,
+        agg-fn       => 'count',
     );
 }
 

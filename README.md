@@ -424,6 +424,21 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.51.0**：P2 边界修复：
+  - **`sort-values` 叠 `sort-values` 合并成多键**（`ORDER BY 外层键, 内层键`），
+    不再丢掉内层排序 —— 这样才等于 pandas/polars 的稳定排序；
+  - **`tail` / `iloc` 的辅助列都避让用户列名**（以前用户列叫
+    `__duckula_rn_n` 时 `tail(1)` 返回空、叫 `__duckula_n` 时 `iloc` 会把
+    真实列 EXCLUDE 掉）；
+  - **`group-by(...).transform()` 拒绝复合聚合**（`(sum/count) OVER ()` 是
+    语法错误），提前给出"给每个聚合分别 `.over()`"的提示；
+  - **空集 `SUM` 返回 0**（与 pandas/polars 一致，`mean`/`min`/`max` 仍为
+    NULL）：只对裸 `sum` 包 `coalesce(..., 0)`；
+  - **Excel 解析**支持自闭合 `<row/>` 与 `<si/>`（以前分别会吞掉下一行、
+    让共享字符串索引整体错位），并给 ZIP 解压加**单条目 256 MB / 总计 1 GB**
+    上限（zip bomb）；
+  - ARCHITECTURE 增 §8.58，并记录 **Arrow::IPC 为什么保留为独立包**。
+  新增 `t/48-p2-hardening`（10 项），全套 49 文件 **1711 项**。
 - **v0.50.0**：P1 生命周期与沙箱修复：
   - **Session 不再强引用 Frame**。以前 `@!frames` 从活的 Session 出发可达，
     Frame 与它的 `Result` 永远不回收；`register-frame` 还是 O(n) 去重，建

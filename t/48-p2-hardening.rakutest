@@ -1,0 +1,96 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+# P2 边界回归（ARCHITECTURE §8.58）
+plan 10;
+
+my $tmp = $*TMPDIR.add("duckula-p2-{$*PID}");
+$tmp.mkdir unless $tmp.e;
+LEAVE { $tmp.dir.grep(*.f).map(*.unlink); $tmp.rmdir if $tmp.e }
+
+my $d = Duckula::Session.new;
+
+# ---------- 1. 叠两次 sort = 稳定排序（主键外层、次键内层） ----------
+{
+    my $e = $d.sql(q{select * from (values ('b',1),('a',2),('a',1),('b',2)) as t(g,v)});
+    is-deeply $e.lazy.sort-values('g').sort-values('v').collect.rows.List,
+        $e.sort-values('g').sort-values('v').rows.List,
+        'lazy 两次 sort 与 eager 一致（内层次键不再丢失）';
+}
+
+# ---------- 2. tail 的两个辅助列都避让用户列名 ----------
+{
+    my $t = $d.sql(q{select 1 as id, 2 as "__duckula_rn_n" union all select 3, 4});
+    my $r = $t.tail(1);
+    is-deeply $r.rows.List, ([3, 4],), 'tail(1) 与用户列 __duckula_rn_n 不撞名';
+}
+
+# ---------- 3. iloc 的辅助列避让用户列名 ----------
+{
+    my $t = $d.sql(q{select 1 as id, 2 as "__duckula_n", 0 as index union all select 3, 4, 1});
+    my $r = $t.iloc(0..0);
+    is-deeply $r.rows.List, ([1, 2, 0],), 'iloc 不覆盖用户列 __duckula_n';
+}
+
+# ---------- 4. transform 拒绝复合聚合（不能补 OVER） ----------
+{
+    my $g = $d.sql(q{select 'a' as g, 1 as v union all select 'a', 3});
+    dies-ok { $g.group-by('g').transform((col('v').sum / len()).alias('share')) },
+        '复合聚合给出友好错误，而不是 DuckDB Parser Error';
+    is-deeply $g.group-by('g').transform(col('v').sum.alias('s')).rows.List,
+        (['a', 1, 4], ['a', 3, 4]), '裸聚合仍可广播';
+}
+
+# ---------- 5. 空集 SUM = 0（与 pandas/polars 一致），mean 仍为 NULL ----------
+{
+    my $e = $d.sql('select * from (values (1),(2)) as t(v)').filter('v > 9999');
+    my $r = $e.agg(col('v').sum.alias('s'), col('v').mean.alias('m')).rows.List;
+    is $r[0][0], 0, '空表 sum 返回 0';
+    nok $r[0][1].defined, '空表 mean 仍是 NULL';
+}
+
+# ---------- 6. Excel：自闭合 <row/> 与 <si/> ----------
+{
+    my $xlsx = $tmp.add('edge.xlsx').Str;
+    my $py = $tmp.add('mk.py').Str;
+    my Bool $have-py = False;
+    try {
+        $have-py = run('python', '-c', 'import zipfile', :out, :err).exitcode == 0;
+        CATCH { default { $have-py = False } }
+    }
+    if $have-py {
+        $py.IO.spurt(Q:to/PY/);
+import sys, zipfile
+sheet = '''<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c></row>
+<row r="2"/>
+<row r="3"><c r="A3"><v>10</v></c><c r="B3" t="s"><v>0</v></c></row>
+<row r="4"><c r="A4"><v>30</v></c><c r="B4" t="s"><v>1</v></c></row>
+</sheetData></worksheet>'''
+ss = '''<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si/><si><t>first</t></si></sst>'''
+parts = {
+ 'xl/worksheets/sheet1.xml': sheet,
+ 'xl/sharedStrings.xml': ss,
+ 'xl/workbook.xml': '''<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>''',
+ 'xl/_rels/workbook.xml.rels': '''<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>''',
+ '_rels/.rels': '''<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>''',
+ '[Content_Types].xml': '''<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/></Types>''',
+}
+z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED)
+for n, d in parts.items(): z.writestr(n, d)
+z.close()
+PY
+        run('python', $py, $xlsx, :out, :err);
+        my $r = Duckula::ExcelRead::read-excel($d, $xlsx);
+        is $r.rows.elems, 3, '自闭合 <row/> 不再吞掉下一行';
+        is-deeply $r.rows.List[0], [Any, Any], '空行保留为 NULL 行';
+        is-deeply $r.rows.List.map({ $_[1] }).List, (Any, '', 'first'), '<si/> 不打乱共享字符串索引';
+    }
+    else {
+        skip 'python not available', 3;
+    }
+}

@@ -292,10 +292,13 @@ class Duckula::Frame {
         return self.head(0) if $n == 0;
 
         # 辅助列名要保证不撞上用户列名，撞了会静默覆盖掉一列真实数据。
+        # 两个名字都要各自避让：只避让 $rn 的话，用户列恰好叫
+        # `__duckula_rn_n` 时 $cnt 会撞上它。
         my Set $known = self.names.Set;
         my Str $rn = '__duckula_rn';
         $rn ~= '_' while $rn ∈ $known;
         my Str $cnt = $rn ~ '_n';
+        $cnt ~= '_' while $cnt ∈ $known;
 
         self.derived('SELECT * EXCLUDE (' ~ quote-ident($rn) ~ ', ' ~ quote-ident($cnt) ~ ') '
               ~ 'FROM (SELECT *, row_number() OVER () AS ' ~ quote-ident($rn)
@@ -633,7 +636,7 @@ class Duckula::Frame {
             ?? self
             !! self.with-row-index(:$name);
         check-index-column($name, $src.names, 'iloc');
-        $src.derived(iloc-sql($src.relation-sql, $name, $rows));
+        $src.derived(iloc-sql($src.relation-sql, $name, $rows, $src.names.List));
     }
 
     #| 按列值定位（pandas `.loc` 的单列形态）。多条件可链式。

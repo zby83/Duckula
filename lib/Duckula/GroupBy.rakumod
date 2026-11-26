@@ -107,7 +107,12 @@ class Duckula::GroupBy {
             ) unless defined $n && $n ne '';
 
             @out-names.push: $n.Str;
-            @out-sql.push: $e.render ~ ' AS ' ~ quote-ident($n.Str);
+            # SUM 的空集语义：SQL 返回 NULL，pandas/polars 返回 0（sum 的单位元）。
+            # 只对**裸 sum** 包 coalesce：复合表达式补不了 OVER、也不该改语义。
+            my Str $item = ($e.agg-fn.defined && $e.agg-fn eq 'sum' && $e.bare-agg)
+                ?? 'coalesce(' ~ $e.render ~ ', 0)'
+                !! $e.render;
+            @out-sql.push: $item ~ ' AS ' ~ quote-ident($n.Str);
         }
 
         self!check-duplicate(@out-names, 'output column');
@@ -179,6 +184,15 @@ class Duckula::GroupBy {
                 reason => "transform() needs an aggregate to broadcast, but "
                         ~ "'{$e.render}' has none; try col('x').mean / .sum / .count"
             ) unless $e.is-aggregate;
+            # OVER 只能跟在**一个**函数调用后面。`(sum(v)/count(*))` 这种
+            # 复合聚合补在末尾会变成 `(...) OVER (...)` —— DuckDB 语法错误。
+            # 必须在这里拦下来，提示用户给每个聚合分别 `.over()` 再组合。
+            die Duckula::X::Frame.new(
+                reason => "transform() cannot broadcast the composite aggregate "
+                        ~ "'{$e.render}'; put .over() on each aggregate and combine "
+                        ~ 'the window expressions instead, e.g. '
+                        ~ "(col('v').sum.over(...) / len().over(...))"
+            ) unless $e.bare-agg;
 
             my $n = $e.out-name;
             die Duckula::X::Frame.new(

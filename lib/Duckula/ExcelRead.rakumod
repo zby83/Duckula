@@ -18,6 +18,12 @@ unit module Duckula::ExcelRead;
 
 my Int $TABLE-SEQ = 0;
 
+#| 解压上限：xlsx 是 zip，条目头里的 `usize` 完全由文件决定，恶意文件可以
+#| 声明一个 4 GB 的条目让 `Buf.allocate` 直接吃掉内存（zip bomb）。
+#| 正常工作簿远低于这两个值（Excel 单表上限约 100 万行）。
+my constant MAX-ENTRY-BYTES = 256 * 1024 * 1024;
+my constant MAX-TOTAL-BYTES = 1024 * 1024 * 1024;
+
 sub fail(Str:D $reason --> Nil) {
     die Duckula::X::Frame.new(:$reason);
 }
@@ -56,6 +62,7 @@ sub zip-entries(Buf:D $data --> Hash) {
     my Int $count = u16($data, $eocd + 10);
     my Int $off   = u32($data, $eocd + 16);
     my %entries;
+    my Int $total = 0;
 
     for ^$count -> $i {
         fail("xlsx: bad central directory at entry $i")
@@ -69,6 +76,13 @@ sub zip-entries(Buf:D $data --> Hash) {
         my Int $clen   = u16($data, $off + 32);
         my Int $lho    = u32($data, $off + 42);
         my Str $name   = $data.subbuf($off + 46, $nlen).decode('utf8');
+
+        fail("xlsx: ZIP entry '$name' declares {$usize} bytes, "
+             ~ "over the " ~ MAX-ENTRY-BYTES ~ "-byte limit")
+            if $usize > MAX-ENTRY-BYTES;
+        $total += $usize;
+        fail("xlsx: total uncompressed size exceeds " ~ MAX-TOTAL-BYTES ~ ' bytes')
+            if $total > MAX-TOTAL-BYTES;
 
         fail("xlsx: bad local header for $name")
             unless $lho + 30 <= $data.elems && u32($data, $lho) == 0x04034b50;
@@ -160,11 +174,20 @@ sub shared-strings(%entries --> Array) {
     my Int $pos = 0;
     my Int $len = $xml.chars;
     loop {
-        my Int $s = $xml.index('<si>', $pos);
+        my Int $s = $xml.index('<si', $pos);
         last unless $s.defined;
-        my Int $e = $xml.index('</si>', $s + 4);
+        # 自闭合空字符串项 `<si/>`：以前只认 `<si>`，这种项会被跳过，
+        # 导致后续所有共享字符串的索引整体错位。
+        my Int $gt = $xml.index('>', $s + 3);
+        last unless $gt.defined;
+        if $xml.substr($gt - 1, 1) eq '/' {
+            @out.push('');
+            $pos = $gt + 1;
+            next;
+        }
+        my Int $e = $xml.index('</si>', $gt + 1);
         last unless $e.defined;
-        my Str $body = $xml.substr($s + 4, $e - $s - 4);
+        my Str $body = $xml.substr($gt + 1, $e - $gt - 1);
 
         # 顺次取所有 <t...>...</t>（富文本会拆成多个 run）
         my Str $text = '';
@@ -257,6 +280,16 @@ sub each-row(Str:D $xml, @shared, &sink --> Nil) {
 
         my Int $gt = $xml.index('>', $s + 4);
         last unless $gt.defined;
+
+        # 自闭合空行 `<row r="2"/>`：没有 </row>，直接当作一行空行。
+        # 以前会去找下一个 </row>，把后面一整行吞掉（行数少一、整体上移）。
+        if $gt > 0 && $xml.substr($gt - 1, 1) eq '/' {
+            sink($ri, ());
+            $ri++;
+            $pos = $gt + 1;
+            next;
+        }
+
         my Int $e = $xml.index('</row>', $gt + 1);
         last unless $e.defined;
 
