@@ -424,6 +424,12 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.51.1**：补上原生 IPC 路径的验证 —— 本机 DuckDB 的 arrow 扩展已可用
+  （`DB::DuckDB.arrow-available` 会 `INSTALL`+`LOAD`），`write-ipc` 走的是
+  C++ 侧 `to-arrow-ipc`。实测：带可空布尔 / DOUBLE / 列表的 3 行数据，
+  原生写 + 原生读与 `rows` 逐值一致；`Arrow::IPC` 的纯 Raku 解码器也能正确
+  读 DuckDB 产的文件（含可空布尔与 LIST），两条路径的文件大小一致。
+  `t/48` 增 3 项（没有 arrow 扩展的环境自动 skip）。
 - **v0.51.0**：P2 边界修复：
   - **`sort-values` 叠 `sort-values` 合并成多键**（`ORDER BY 外层键, 内层键`），
     不再丢掉内层排序 —— 这样才等于 pandas/polars 的稳定排序；

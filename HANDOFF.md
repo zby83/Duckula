@@ -1,26 +1,27 @@
-# Duckula 交接说明（2026-11-26，v0.51.0）
+# Duckula 交接说明（2026-11-26，v0.51.1）
 
 接手对象：继续做 Duckula（Raku 的 DataFrame 库，DuckDB 做执行引擎）的同学。
-本文描述 **0.51.0 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
+本文描述 **0.51.1 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
 
 ---
 
 ## 0. 一句话现状
 
-`C:\Users\Administrator\duckula` 在 **v0.51.0**，工作区干净、与
-`origin/master` 一致，全套测试 **49 文件 1711 项 0 失败**。
+`C:\Users\Administrator\duckula` 在 **v0.51.1**，工作区干净、与
+`origin/master` 一致，全套测试 **49 文件 1714 项 0 失败**。
 0.49.0 修完 P0（十组静默错误），0.50.0 修完 P1（生命周期 / 沙箱 / join /
 IPC 写失败的原子性），0.51.0 修完 P2（排序合并、辅助列名、复合聚合、空集
-sum、Excel 自闭合标签与 zip bomb）。**下一批 P1 是有 arrow 扩展环境下的
-原生 IPC 验证**，本机 `arrow-available=False` 做不了（详见 §3）。
+sum、Excel 自闭合标签与 zip bomb），0.51.1 补上了**原生 IPC 路径的验证**
+（本机 arrow 扩展已可用）。剩余主要是 WSL 上的段错误复现与两个设计取舍
+（Series 聚合下推、Arrow::IPC 边界），见 §3。
 
 | 项 | 值 |
 |---|---|
 | 仓库 | `C:\Users\Administrator\duckula`（git bash 里 `~/duckula`） |
 | 远端 | `https://gitee.com/skyter10086/duckula.git`，分支 `master` |
 | HEAD | 见 `git log --oneline -1` |
-| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 49 个文件、1711 项断言 |
-| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 |
+| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 49 个文件、1714 项断言 |
+| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 |
 
 ### 约定（作者明确要求，别破）
 
@@ -65,12 +66,13 @@ Get-ChildItem t -Filter *.rakutest | ForEach-Object {
 | Compress::Zlib::Raw | 2.0.0（META6 要求 `1.0.1+`） |
 | DB | 0.5 |
 
-两个环境限制，接手时先知道：
+环境事实（2026-11-26 核对）：
 
-- **`conn.arrow-available` 在本机是 `False`**（libduckdb 没带 `arrow` 扩展）。
-  所以 `write-ipc` / `ipc-buf` 的 **0.47.0 原生路径在本机跑不到**，测试覆盖的
-  是 Raku 兜底路径。要验证原生路径得换一个带 arrow 扩展的 libduckdb，或在
-  WSL 里跑。
+- **`conn.arrow-available` 现在是 `True`**。`DB::DuckDB.arrow-available` 会
+  `INSTALL`+`LOAD`（要联网），扩展装好后原生 `to-arrow-ipc` / `read_arrow`
+  就能用；0.51.1 已用它做过原生写读往返验证（`t/48` 有 3 项，无扩展时 skip）。
+  离线/无扩展的构建仍会回退到 Raku 的 `Arrow::IPC`，所以兜底路径的回归也一直
+  在跑（`t/46` 的 IPC 布尔用例固定走 Raku 编码）。
 - **WSL 在本会话不可用**（`wsl -l -q` 返回 `E_ACCESSDENIED`）。HANDOFF 旧版里
   "WSL 镜像 `~/duckula`、moar-2026.11 基准"那些命令，等 WSL 恢复后再用。
 
@@ -105,6 +107,7 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 | 0.49.0 | P0 隐患十组（§8.56） | 串会话视图、lazy 排序键、Expr 元数据、Rat 精度、写后抛错、close 状态、ARRAY/UNION、Excel 读/写、IPC 布尔 |
 | 0.50.0 | P1 生命周期 + 沙箱（§8.57） | 不再强引用 Frame（1701 项、3000 Frame 0.12 s）、活视图保护、沙箱写口、join 空后缀、IPC 写原子性 |
 | 0.51.0 | P2 边界（§8.58） | 多键稳定排序、tail/iloc 辅助列避让、transform 拒绝复合聚合、空集 sum=0、Excel 自闭合标签、zip bomb 上限 |
+| 0.51.1 | 原生 IPC 路径验证 | arrow 扩展可用后，`to-arrow-ipc` 写读往返与 `rows` 一致；Raku 解码器能读原生文件 |
 
 更早的 0.1.0–0.37.0 见 README「状态」段。**明确不要动的**：
 
@@ -117,28 +120,7 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 
 ## 3. 待办（建议顺序）
 
-### P1：在有 arrow 扩展的环境验证原生 IPC 路径
-
-0.47.0 的 `write-ipc` / `ipc-buf` 原生分支（`conn.to-arrow-ipc`）在本机
-`arrow-available=False`，**一次都没真正跑过**。需要：
-
-1. 找一个带 arrow 扩展的 libduckdb（或 WSL 环境）；
-2. 验证 `$df.write-ipc('x.arrow')` 产物能被 pyarrow / DuckDB 自己读回，
-   列类型与 `$df.rows` 一致；
-3. 验证 `write-ipc(:format<stream>)` 在原生路径下确实是 file 格式（文档已写明，
-   但没人测过）；
-4. 顺带确认临时 VIEW `__duckula_ipc_*` 在异常路径上也被 DROP。
-
-### P2：还剩两个方向（都不是 bug）
-
-- `Series` 聚合是否重新下推（§8.50 的取舍：要重做需先对齐 DECIMAL、空值、
-  额外查询三件事）；
-- `Arrow::IPC` 的长期边界（§8.58 末节）：目前保留为独立包，理由是本机
-  `arrow-available=False`、Rakuish 也直接依赖它、且它零依赖。若哪天 Windows
-  也能装 arrow 扩展，可以重新评估，但不要并回 Duckula（会让 Rakuish 反向
-  依赖 Duckula）。
-
-### P3：WSL moar-2026.11 的 `t/40-ipc-bounds` 段错误（未复验）
+### P1：WSL moar-2026.11 的 `t/40-ipc-bounds` 段错误（未复验）
 
 旧交接记录：WSL 上 moar-2026.09 全绿、moar-2026.11 段错误，怀疑
 Arrow::IPC 与新版 MoarVM 的 CArray 边界处理冲突，**没验证**。
@@ -150,6 +132,20 @@ wsl -d Ubuntu -e bash -lc 'cd ~/duckula && ~/.rakubrew/versions/moar-2026.11/bin
 
 是"越界读被新版抓出来"（改测试）还是"MoarVM 回归"（报上游并在 README
 后端要求里注明）。
+
+### P2：两个设计取舍（不是 bug）
+
+- `Series` 聚合是否重新下推（§8.50 的取舍：要重做需先对齐 DECIMAL、空值、
+  额外查询三件事）；
+- `Arrow::IPC` 的长期边界（§8.58 末节）：目前保留为独立包 —— 离线/无 arrow
+  扩展时是唯一读写路径，Rakuish 也直接依赖它，且它零依赖。即便本机现在
+  arrow 扩展可用，也不建议并回 Duckula（会让 Rakuish 反向依赖 Duckula）。
+
+### 已完成的验证（0.51.1）
+
+原生 `to-arrow-ipc` 写读往返、`write-ipc(:format<stream>)` 的格式语义、
+Raku 解码器读原生文件（可空布尔/LIST）—— 都在 `t/48` 最后三条，无扩展时
+自动 skip。
 
 ---
 

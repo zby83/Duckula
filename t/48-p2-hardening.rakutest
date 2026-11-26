@@ -2,9 +2,10 @@ use v6.d;
 use Test;
 use Duckula;
 use Duckula::Expr;
+use Arrow::IPC;
 
 # P2 边界回归（ARCHITECTURE §8.58）
-plan 10;
+plan 13;
 
 my $tmp = $*TMPDIR.add("duckula-p2-{$*PID}");
 $tmp.mkdir unless $tmp.e;
@@ -92,5 +93,26 @@ PY
     }
     else {
         skip 'python not available', 3;
+    }
+}
+
+# ---------- 7. 原生 IPC 路径（只有 arrow 扩展可用时） ----------
+{
+    if $d.conn.arrow-available {
+        my $p = $tmp.add('native.arrow').Str;
+        my $f = $d.sql(q{select * from (values
+            (1::BIGINT, true,  1.5::DOUBLE, 'a',  [1,2]::INTEGER[]),
+            (2::BIGINT, false, 2.5::DOUBLE, 'bb', [3]::INTEGER[]),
+            (3::BIGINT, NULL,  NULL,        NULL, NULL)) t(id,b,x,s,lst)});
+        $f.write-ipc($p);
+        is-deeply $d.read-arrow($p).rows.List, $f.rows.List,
+            '原生 to-arrow-ipc：写读往返一致';
+        my %k = Arrow::IPC::decode-ipc($p);
+        is-deeply %k<names>.List, $f.names.List, 'Raku 解码器认得原生文件的 schema';
+        is-deeply %k<cols>[1].List, (True, False, Any),
+            'Raku 解码器读原生文件：可空 BOOLEAN 正确';
+    }
+    else {
+        skip 'arrow extension not available', 3;
     }
 }

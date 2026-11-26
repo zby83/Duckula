@@ -3101,17 +3101,20 @@ SQL 的 `SUM` 在零行时返回 NULL；pandas/polars 返回 0（`sum` 的单位
 
 | 项 | 结论 |
 |---|---|
-| 本机 `conn.arrow-available` | **False**（libduckdb 构建不带 arrow 扩展） |
+| 本机 `conn.arrow-available` | **True**（2026-11-26：`arrow-available` 会 `INSTALL`+`LOAD`，扩展装好后即可用；离线/无扩展构建仍是 False） |
+| 有扩展时写 `.arrow` | DuckDB 原生 `to-arrow-ipc`（C++，0.47.0 起优先走这条） |
 | 没扩展时写 `.arrow` | 只能走 `Arrow::IPC::Write` 的 Raku 编码 |
 | 没扩展时读 `.arrow` | 只能走 `Arrow::IPC::Read` 的 Raku 解码 |
 | 谁依赖它 | Duckula、Rakuish（`Rakuish::Data::Arrow`，独立依赖，不经过 Duckula） |
 | 它自身的依赖 | **零**（只 `use NativeCall`） |
-| 代码量 | 6 个模块，FlatBuffers 读写 + IPC 格式 + C data |
+| 代码量 | 6 个模块、约 1900 行（FlatBuffers 读写 + IPC 格式 + C data） |
 
-所以它不是 Duckula 的私有实现细节，而是**两个项目的公共底层**：Rakuish 的
-`.arrow` 快照/数据交换也直接用；而在没有 arrow 扩展的平台上（本机就是），
-它是唯一能读写的路径。删掉它等于把 Duckula 的 Arrow 能力绑死在"必须装
-arrow 扩展"上，而 Windows 的 mingw 构建恰好装不上。
+两条路径都实测过（2026-11-26）：原生 `to-arrow-ipc` 写出的文件，DuckDB 原生
+`read_arrow` 与 `Arrow::IPC` 的纯 Raku 解码器读出来逐值一致（含可空 BOOLEAN
+与 `LIST<INT>`），同数据下原生与 Raku 编码的 IPC 字节数一致。所以它不是
+Duckula 的私有实现细节，而是**两个项目的公共底层**：Rakuish 的 `.arrow`
+快照/数据交换也直接用；离线或没有 arrow 扩展的平台上，它是唯一能读写的路径。
+`t/48` 在 `arrow-available` 为真时锁住原生路径，为假时 skip。
 
 代价是维护面（0.1.3 刚修了可空布尔写出的 bug），收益是平台无关 + 可被复用。
 判断：**保留**。真要考虑收敛，也应该是"把 FlatBuffers 编解码抽成更底层的
