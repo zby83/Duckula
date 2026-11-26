@@ -3182,7 +3182,7 @@ Duckula 的私有实现细节，而是**两个项目的公共底层**：Rakuish 
 ### 8.60 输入临时表按指纹命名与复用（v0.51.3）
 
 `read-arrow` / `Duckula::ExcelRead::read-excel` 都要先把文件内容落到一张临时
-表（§8.18 的 Arrow 解码路径、§8.23 的 Excel 路径）。旧实现用"进程级自增序号"
+表（§8.18 的 Arrow 解码路径、§8.24 的 Excel 读入）。旧实现用"进程级自增序号"
 命名（`__duckula_arrow_<n>`、`__duckula_xlsx_<pid>_<n>`），于是**同一个文件读
 N 次就攒 N 张表**：临时表只能随连接关闭消失，`drop-views` 也不认识它们，长
 会话里会稳定增长。
