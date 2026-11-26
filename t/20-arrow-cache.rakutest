@@ -106,7 +106,7 @@ $d.clear-arrow-cache;
 my $n1 = $d.read-arrow($np);
 my $n2 = $d.read-arrow($np);
 is $d.arrow-cache-stats<hits>, 1, '嵌套类型（List / Map）也命中缓存';
-is rows($n2), rows($n1), '嵌套类型：缓存命中后容器值渲染一致';
+is-deeply rows($n2), rows($n1), '嵌套类型：缓存命中后容器值渲染一致';
 ok rows($n1)[0][1] ~~ Positional, '嵌套类型：LIST 是 List 真值（不是文本）';
 
 # ---------- describe 不受影响 ----------

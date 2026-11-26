@@ -33,6 +33,14 @@ my sub looks-typed-numeric(Str:D $t --> Bool) {
     so $t ~~ /^ [ 'HUGEINT' | 'UHUGEINT' | 'BIGNUM' | 'DECIMAL' ]/;
 }
 
+#| 原生 Arrow IPC 路径用的临时视图序号（进程级）。
+#|
+#| 早先按 `$!session.WHICH` 生成名字：同一 Session 的每次调用都得到同一个
+#| 名字，于是并发写（两个 Async 任务）或者上一次中途崩溃留下的视图会让
+#| `CREATE TEMP VIEW` 直接撞名失败；共用 `:conn` 的 Session 更会互相覆盖。
+#| 进程级自增保证一次调用一个名字，视图形状只在本方法内可见。
+my $IPC-VIEW-SEQ = 0;
+
 #| 一张表视图：**真相是 $.relation-sql 这条 SELECT，不是那堆数据**。
 #|
 #| 这样做的原因（ARCHITECTURE.md §9.7）：
@@ -379,8 +387,7 @@ class Duckula::Frame {
         # Raku 侧 Arrow::IPC 编码快一个数量级。建临时 VIEW 包装
         # relation-sql → 取 IPC Buf → 写文件 → DROP VIEW。
         if $!session.conn.arrow-available {
-            my $vn = ($!session.WHICH.gist.comb(/<[A..Z a..z 0..9 _]>/)).join.substr(0, 16);
-            my $viewname = "__duckula_ipc_$vn";
+            my $viewname = '__duckula_ipc_' ~ (++$IPC-VIEW-SEQ);
             $!session.conn.execute("CREATE TEMP VIEW $viewname AS ($!relation-sql)");
             # 临时文件 + 改名：编码中途失败不会留下半截文件，也不会毁掉旧文件。
             my Str $tmp = "$path.tmp-{$*PID}";
@@ -421,8 +428,7 @@ class Duckula::Frame {
         ) unless $format eq 'file' || $format eq 'stream';
         # VIEW 名字不能有特殊字符 —— DuckDB 标识符只允许 [A-Za-z0-9_]
         if $!session.conn.arrow-available {
-            my $vn = ($!session.WHICH.gist.comb(/<[A..Z a..z 0..9 _]>/)).join.substr(0, 16);
-            my $viewname = "__duckula_ipc_$vn";
+            my $viewname = '__duckula_ipc_' ~ (++$IPC-VIEW-SEQ);
             $!session.conn.execute("CREATE TEMP VIEW $viewname AS ($!relation-sql)");
             my Buf $result;
             try {

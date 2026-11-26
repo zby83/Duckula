@@ -1,18 +1,19 @@
-# Duckula 交接说明（2026-11-26，v0.51.1）
+# Duckula 交接说明（2026-11-26，v0.51.2）
 
 接手对象：继续做 Duckula（Raku 的 DataFrame 库，DuckDB 做执行引擎）的同学。
-本文描述 **0.51.1 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
+本文描述 **0.51.2 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
 
 ---
 
 ## 0. 一句话现状
 
-`C:\Users\Administrator\duckula` 在 **v0.51.1**，工作区干净、与
-`origin/master` 一致，全套测试 **49 文件 1714 项 0 失败**。
+`C:\Users\Administrator\duckula` 在 **v0.51.2**，工作区干净、与
+`origin/master` 一致，全套测试 **49 文件 1717 项 0 失败**。
 0.49.0 修完 P0（十组静默错误），0.50.0 修完 P1（生命周期 / 沙箱 / join /
 IPC 写失败的原子性），0.51.0 修完 P2（排序合并、辅助列名、复合聚合、空集
 sum、Excel 自闭合标签与 zip bomb），0.51.1 补上了**原生 IPC 路径的验证**
-（本机 arrow 扩展已可用）。剩余主要是 WSL 上的段错误复现与两个设计取舍
+（本机 arrow 扩展已可用），0.51.2 修掉原生 IPC 临时视图的**命名冲突**并记录
+xlsx 的两条格式边界。剩余主要是 WSL 上的段错误复现与两个设计取舍
 （Series 聚合下推、Arrow::IPC 边界），见 §3。
 
 | 项 | 值 |
@@ -20,8 +21,8 @@ sum、Excel 自闭合标签与 zip bomb），0.51.1 补上了**原生 IPC 路径
 | 仓库 | `C:\Users\Administrator\duckula`（git bash 里 `~/duckula`） |
 | 远端 | `https://gitee.com/skyter10086/duckula.git`，分支 `master` |
 | HEAD | 见 `git log --oneline -1` |
-| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 49 个文件、1714 项断言 |
-| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 |
+| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 49 个文件、1717 项断言 |
+| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 → 0.51.2 IPC 临时视图命名 |
 
 ### 约定（作者明确要求，别破）
 
@@ -50,7 +51,7 @@ Get-ChildItem t -Filter *.rakutest | ForEach-Object {
   if ($q -gt 0 -or $p -eq 0) { $bad += "$($_.Name)(ok=$p,not=$q)" }
 }
 "TOTAL ok=$pass not_ok=$fail"; "BAD: $($bad -join ' ')"
-# 期望：TOTAL ok=1649 not_ok=0 / BAD: （空）
+# 期望：TOTAL ok=1717 not_ok=0 / BAD: （空）
 ```
 
 单个文件：`C:\rakudo\bin\raku.exe -Ilib t\00-load.rakutest`
@@ -108,6 +109,7 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 | 0.50.0 | P1 生命周期 + 沙箱（§8.57） | 不再强引用 Frame（1701 项、3000 Frame 0.12 s）、活视图保护、沙箱写口、join 空后缀、IPC 写原子性 |
 | 0.51.0 | P2 边界（§8.58） | 多键稳定排序、tail/iloc 辅助列避让、transform 拒绝复合聚合、空集 sum=0、Excel 自闭合标签、zip bomb 上限 |
 | 0.51.1 | 原生 IPC 路径验证 | arrow 扩展可用后，`to-arrow-ipc` 写读往返与 `rows` 一致；Raku 解码器能读原生文件 |
+| 0.51.2 | IPC 临时视图命名 + 文档 | 原生 IPC 路径的临时视图按调用自增命名（同会话并发/残留视图不再撞名）；记录 xlsx 数值精度与尾部空行的格式边界，订正"DB::DuckDB 缓存 Result"的误判 |
 
 更早的 0.1.0–0.37.0 见 README「状态」段。**明确不要动的**：
 
@@ -144,8 +146,16 @@ wsl -d Ubuntu -e bash -lc 'cd ~/duckula && ~/.rakubrew/versions/moar-2026.11/bin
 ### 已完成的验证（0.51.1）
 
 原生 `to-arrow-ipc` 写读往返、`write-ipc(:format<stream>)` 的格式语义、
-Raku 解码器读原生文件（可空布尔/LIST）—— 都在 `t/48` 最后三条，无扩展时
-自动 skip。
+Raku 解码器读原生文件（可空布尔/LIST）—— 都在 `t/48` 最后几条，无扩展时
+自动 skip。原生 IPC 的临时视图命名回归在 `t/48` 末尾 3 项（0.51.2）。
+
+### 已记录、但决定不"修"的格式限制（§8.59）
+
+- xlsx 数值单元格是 IEEE double：`9007199254740993::BIGINT` 两种写入路径
+  读回都是 `9007199254740992`，这是文件格式决定的，要保真只能写文本。
+- 尾部全 NULL 行在 xlsx 里按"数据结束"处理，两种写、两种读都会少这一行。
+- 这两条再遇到时**不要再当 bug 修**，要么改文档、要么另立 `:as-text` 选项
+  （会改变列类型，需要单独设计）。
 
 ---
 
@@ -160,11 +170,17 @@ Raku 解码器读原生文件（可空布尔/LIST）—— 都在 `t/48` 最后�
   `$res.arrays`（大量 bug 只在某一条路径上出现时，先查这个环境变量）。
 - **`Frame` 的 Result 不能和 `Arrow` 共享**：`Arrow.free` 会释放它，共享会让
   Frame 悬空（0.45.0 试过，`t/13` 第 74 行立刻挂）。
+- **别把"读旧数据"归因于驱动缓存**。0.51.2 用 `Session.sql` 复验过：同一条
+  SQL 在 `insert` 前后、视图 `CREATE OR REPLACE` 前后都会重新执行，`DROP VIEW`
+  后直接报 `Catalog Error`；`Session.sql` 没有 Result 缓存。看到旧结果先查是不是
+  还有活的 `Frame` / `DB::DuckDB::Result` 绑着旧计划（他们本来就该持有当时的
+  计划）。验证视图是否删掉用 `duckdb_views()`，别靠重复 SQL。
+- **原生 IPC 的临时视图名不能按 Session 生成**：0.51.2 起用进程级自增
+  `__duckula_ipc_<n>`（`Frame.rakumod` 的 `$IPC-VIEW-SEQ`）。按 Session 命名时
+  同一会话连续/并发调用会撞 `CREATE TEMP VIEW`，崩溃残留也会挡住下一次。
 - **`drop-views` 默认保护活对象引用的视图**，要全清得 `:force`。保护靠视图名
   引用计数，而计数在 `DESTROY` 里归还 —— Rakudo 普通对象常常到进程退出才
   finalize，所以默认保护可能"多保护一段时间"，这是有意为之（见 §8.57）。
-- **`DB::DuckDB` 会按 SQL 文本缓存 Result**：`drop-views` 之后执行**同一条**
-  SQL 仍会命中旧结果。验证"视图已删"要换一条 SQL 或直接查 `duckdb_views()`。
 - **`LEAVE` 是块级 phaser**：方法前面提前 `die` 时，LEAVE 里引用的变量可能还是
   `Any`（如 `LEAVE $a.free`），会顶掉真正的错误。释放动作要加 `.defined` 守卫。
 - **`submethod DESTROY` 不保证运行期触发**：Rakudo 普通对象通常在进程退出时

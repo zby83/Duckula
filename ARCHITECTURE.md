@@ -3132,6 +3132,53 @@ Duckula 的私有实现细节，而是**两个项目的公共底层**：Rakuish 
 
 ---
 
+### 8.59 IPC 临时视图命名、xlsx 数值边界，以及一条订正（v0.51.2）
+
+#### 1. 原生 IPC 路径的临时视图名要按"调用"而不是按"会话"
+
+`Frame.write-ipc` / `Frame.ipc-buf` 的原生路径要先把 `relation-sql` 包成
+`CREATE TEMP VIEW`，再把视图名交给 `to-arrow-ipc`。旧实现用
+`$!session.WHICH` 的字母数字前缀拼名字，于是**同一个 Session 的每次调用
+都得到同一个视图名**：
+
+- 并发调用（两个 `start` 任务同时写）会撞 `CREATE TEMP VIEW`；
+- 上一次若在 `CREATE` 与 `DROP` 之间异常终止，残留视图会让下一次直接失败；
+- 共用 `:conn` 的两个 Session 名字前缀不同，但同进程内仍可能重复。
+
+改为**进程级自增序号** `__duckula_ipc_<n>`（Frame.rakumod 的
+`$IPC-VIEW-SEQ`）。视图是连接级的临时对象、用完即 `DROP`，名字只在本方法
+内可见，所以全局序号不泄露状态，也天然覆盖共用连接的情形。`t/48` 增 3 项：
+调用前后 `duckdb_views()` 里都没有 `__duckula_ipc_%` 残留，连续两次
+`ipc-buf` 都成功。
+
+#### 2. xlsx 的两条固有边界（不是写入 bug，写进文档而不是"修"）
+
+2026-11-26 实测（原生 / Raku 两条写入路径表现一致）：
+
+| 输入 | 写出后再读回 | 说明 |
+|---|---|---|
+| `9007199254740993::BIGINT` | `9007199254740992e0`（DOUBLE） | xlsx 数值单元格是 IEEE double，超过 2^53 的整数**在文件格式里就存不下**；Excel 自己也会这样舍入。要原样保留只能写文本（列类型随之变 VARCHAR），当前不做 |
+| 尾部全 NULL 行 | 行数少 1，全 NULL 行消失 | xlsx 以"没有非空单元格"作为数据结束；两种写入与两种读取都如此，属格式语义 |
+
+这两条都是"格式限制"而非实现缺陷；要知道就查这一节，不要当成精度 bug 再修
+一遍。
+
+#### 3. 订正：DB::DuckDB 并不按 SQL 文本缓存 Result
+
+0.50 的排查笔记里写过"DuckDB 按 SQL 缓存结果，drop 视图后同一条 SQL 仍返回
+旧结果"。2026-11-26 用 `Session.sql` 逐项复验，**不成立**：
+
+- 同一张表，`insert` 前后执行同一条 `select count(*)`，得到 0 → 1；
+- 同一条 `select i from v order by i`，视图定义被 `CREATE OR REPLACE` 改成
+  另一个过滤条件后，立刻返回新结果；
+- `DROP VIEW` 后同一条 SQL 报 `Catalog Error: Table with name v does not exist`。
+
+`Session.sql` 每次都 `prepare` + 执行，没有 Result 缓存。之前看到的"旧结果"
+来自仍然持活的 `Frame` / `DB::DuckDB::Result` 对象（它们本来就绑着当时的
+计划），不是驱动缓存。以后遇到"读旧数据"先查是不是对象被留住了。
+
+---
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /

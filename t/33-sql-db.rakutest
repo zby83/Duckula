@@ -21,7 +21,7 @@ my $dir = '/tmp/duckula-sql-db-' ~ $*PID;
 $dir.IO.mkdir;
 my $db  = "$dir/warehouse.duckdb";
 my $alt = "$dir/o'brien.duckdb";
-END { try { run 'rm', '-rf', $dir } }
+END { try { $dir.IO.dir>>.unlink; $dir.IO.rmdir } }
 
 my $d = duckula;
 

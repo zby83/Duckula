@@ -424,6 +424,13 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.51.2**：原生 IPC 路径的临时视图改为**按调用自增命名**（以前按
+  Session 生成，同一会话并发写会撞 `CREATE TEMP VIEW`，异常残留视图会让
+  下一次直接失败）；`t/48` 增 3 项锁"调用前后无残留视图、连续两次
+  `ipc-buf` 成功"。同时记录两条 xlsx 固有边界（数值单元格是 IEEE double，
+  `>2^53` 的整数两种写法都失精度；尾部全 NULL 行按格式语义消失），并**订正**
+  0.50 的一条误判：DB::DuckDB 不按 SQL 缓存 Result，之前看到的"旧结果"来自
+  仍持活的 Frame/Result 对象。ARCHITECTURE 增 §8.59，全套 49 文件 **1717 项**。
 - **v0.51.1**：补上原生 IPC 路径的验证 —— 本机 DuckDB 的 arrow 扩展已可用
   （`DB::DuckDB.arrow-available` 会 `INSTALL`+`LOAD`），`write-ipc` 走的是
   C++ 侧 `to-arrow-ipc`。实测：带可空布尔 / DOUBLE / 列表的 3 行数据，

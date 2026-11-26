@@ -5,7 +5,7 @@ use Duckula::Expr;
 use Arrow::IPC;
 
 # P2 边界回归（ARCHITECTURE §8.58）
-plan 13;
+plan 16;
 
 my $tmp = $*TMPDIR.add("duckula-p2-{$*PID}");
 $tmp.mkdir unless $tmp.e;
@@ -111,6 +111,24 @@ PY
         is-deeply %k<names>.List, $f.names.List, 'Raku 解码器认得原生文件的 schema';
         is-deeply %k<cols>[1].List, (True, False, Any),
             'Raku 解码器读原生文件：可空 BOOLEAN 正确';
+    }
+    else {
+        skip 'arrow extension not available', 3;
+    }
+}
+
+# ---------- 8. 原生 IPC 的临时视图：每次调用独立命名、用完即删 ----------
+{
+    if $d.conn.arrow-available {
+        my $f = $d.sql('select 1 as a union all select 2');
+        my $view-sql = q{select count(*) as n from duckdb_views()
+                          where view_name like '__duckula_ipc_%'};
+        is $d.sql($view-sql).rows[0][0], 0, '调用前没有残留 IPC 临时视图';
+        my $b1 = $f.ipc-buf;
+        my $b2 = $f.ipc-buf;
+        $f.write-ipc($tmp.add('seq.arrow').Str);
+        is $d.sql($view-sql).rows[0][0], 0, 'ipc-buf / write-ipc 之后不残留临时视图';
+        is $b1.elems, $b2.elems, '连续两次 ipc-buf 都成功（临时视图名不撞）';
     }
     else {
         skip 'arrow extension not available', 3;
