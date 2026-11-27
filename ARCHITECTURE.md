@@ -2528,6 +2528,9 @@ die Duckula::X::Frame.new(
 
 ### 8.50 聚合下推：做过，又撤了（v0.43.0 → v0.45.0）
 
+> 现状（v0.53.0）：这条取舍**已被推翻**，五个聚合又下推回 SQL —— 撤它的
+> 前提"ColumnView 聚合类型正确"是错的，见 §8.62。本节保留作历史记录。
+
 0.43.0 把 `Series.sum / min / max / mean / count` 改成走 SQL：
 
 ```raku
