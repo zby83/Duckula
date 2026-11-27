@@ -20,8 +20,10 @@ my $df = $d.read-csv($csv);
 is $df.names.join(','), 'city,amount', 'read-csv 推断出列名';
 is $df.shape.join('x'), '3x2', 'read-csv 行数与列数';
 is $df.rows.elems, 3, 'rows';
-is $df.relation-sql, "SELECT * FROM read_csv_auto('$csv')",
-    '路径以绑定参数传入，再固化成自包含 SQL';
+like $df.relation-sql, /^ 'SELECT * FROM "__duckula_input_' \d+ '"' $/,
+    '读进来的文件落到临时表，派生查询不再重扫';
+is $d.read-csv($csv).relation-sql, $df.relation-sql,
+    '同一文件重复读复用同一张临时表';
 
 # ============ 取列 -> Series ============
 my $amount = $df{'amount'};

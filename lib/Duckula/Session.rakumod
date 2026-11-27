@@ -16,6 +16,36 @@ use Duckula::X::Frame;
 #| append-arrow 内部临时表的自增序号（同一次会话里读多个文件互不撞名）。
 my $APPEND-ARROW-SEQ = 0;
 
+# ============================================================
+# 输入文件 -> 连接级临时表（v0.55.0，issue IKYJSY）
+# ============================================================
+#
+# 以前 `read-csv` / `read-parquet` / `read-json` / `read-excel`（原生路径）
+# 直接返回 `SELECT * FROM read_*(?)` 的 Frame。`Session.sql` 会先把这条
+# SQL 执行一遍（所以 `rows` 立即可用），但之后任何派生查询（`to-table`、
+# `filter`、`with-column`）都拿 `relation-sql` 重新执行 —— 于是同一个文件
+# 被反复全量扫盘。148 MB 的 xlsx 因此从「读一次」变成「读一次 + 每步再扫」。
+#
+# 现在统一物化：扫描结果落到一张 TEMP TABLE，Frame 指向那张表。表名由
+# 「文件指纹」决定，同一文件重复读复用同一张表；文件改写（size/mtime 变）
+# 指纹变，换新表，旧 Frame 继续读旧内容（快照语义）。
+my Int $INPUT-SEQ = 0;
+my %INPUT-NAMES;
+
+#| 文件指纹：绝对路径 + 字节数 + mtime。
+#|
+#| 与 `Duckula::ArrowRead` / `Duckula::ExcelRead` 的判据保持一致（那两处
+#| 是各自的私有实现；这里是为 `read-*` 原生路径准备的）。
+sub input-fingerprint(Str:D $path --> Str) {
+    my $io = $path.IO;
+    $io.absolute ~ "\0" ~ $io.s ~ "\0" ~ $io.modified.Str;
+}
+
+#| 指纹（+ 读法参数）-> 临时表名。同一个键只分配一次，重复读才会撞到同一张表。
+sub input-table-name(Str:D $key --> Str) {
+    %INPUT-NAMES{$key} //= ('__duckula_input_' ~ (++$INPUT-SEQ));
+}
+
 #| 对一张临时视图的「活引用」。
 #|
 #| 放进 `Plan::Source`：一份计划树可能被多个派生 LazyFrame 共享，持有者只要
@@ -163,17 +193,44 @@ class Duckula::Session {
         Duckula::Frame.new(session => self, relation-sql => $relation, result => $res);
     }
 
-    #| 读 CSV/TSV。列名与类型交给 DuckDB 自动推断（sniffing）。
+    #| 扫一次文件，落到连接级临时表，返回指向该表的 Frame。
     #|
-    #| 路径作为**绑定参数**传入，不拼进 SQL 文本 —— 文件名里带单引号也安全
-    #| （已实测 `tmp-o'rders.csv`）。
-    method read-csv(Str:D $path --> Duckula::Frame) {
-        self.sql('SELECT * FROM read_csv_auto(?)', $path);
+    #| `$key` 里要带上「读法参数」（sheet、format……）：同一个文件用不同参数
+    #| 读出来的列并不一样，不能共用一张表。文件指纹相同则复用表、不再扫盘。
+    #|
+    #| 之所以物化：`Frame` 的真相是 `relation-sql`，派生查询（`to-table`、
+    #| `filter`……）都重新执行它。直接挂 `read_csv_auto(...)` 的话每个算子是
+    #| 一次全量扫盘（issue IKYJSY）。物化后扫描只发生一次，代价是数据进内存
+    #| —— 和 `pandas.read_csv` 一样，超大文件请用 `scan-*` 或磁盘库。
+    method !read-file(Str:D $key, Str:D $source-sql --> Duckula::Frame) {
+        my Str $table = input-table-name($key);
+        my $res = self.conn.query(
+            'SELECT count(*) FROM duckdb_tables() WHERE table_name = ?', $table
+        );
+        my Int $exists = $res.arrays[0][0].Int;
+        self.execute(
+            'CREATE TEMP TABLE ' ~ quote-ident($table) ~ ' AS ' ~ $source-sql
+        ) unless $exists;
+        self.sql('SELECT * FROM ' ~ quote-ident($table));
     }
 
-    #| 读 Parquet。
+    #| 读 CSV/TSV。列名与类型交给 DuckDB 自动推断（sniffing）。
+    #|
+    #| 路径走 sql-literal（文件名里带单引号也安全，已实测 `tmp-o'rders.csv`）。
+    #| 文件只扫一次，内容落到临时表；同一文件重复读复用那张表。
+    method read-csv(Str:D $path --> Duckula::Frame) {
+        self!read-file(
+            'csv:' ~ input-fingerprint($path),
+            'SELECT * FROM read_csv_auto(' ~ sql-literal($path) ~ ')'
+        );
+    }
+
+    #| 读 Parquet。与 `read-csv` 一样只扫一次、结果进临时表。
     method read-parquet(Str:D $path --> Duckula::Frame) {
-        self.sql('SELECT * FROM read_parquet(?)', $path);
+        self!read-file(
+            'parquet:' ~ input-fingerprint($path),
+            'SELECT * FROM read_parquet(' ~ sql-literal($path) ~ ')'
+        );
     }
 
     # ============================================================
@@ -283,11 +340,14 @@ class Duckula::Session {
         Bool :$ignore-errors,
         --> Duckula::Frame
     ) {
-        self.sql(
-            Duckula::IO::json-source-sql(
-                :$format, :$records, :$maximum-depth, :$ignore-errors
-            ),
-            $path
+        my Str $src = Duckula::IO::json-source-sql(
+            :$format, :$records, :$maximum-depth, :$ignore-errors
+        );
+        self!read-file(
+            'json:' ~ input-fingerprint($path)
+                ~ '|' ~ ($format // '') ~ '|' ~ ($records // '')
+                ~ '|' ~ ($maximum-depth // '') ~ '|' ~ ($ignore-errors ?? 'e' !! ''),
+            render-bindings($src, ($path,))
         );
     }
 
@@ -337,9 +397,15 @@ class Duckula::Session {
         # 这条兜底路径本来就更宽松，不该让整次读取失败。
         if Duckula::IO::excel-available(self) {
             my $frame = try {
-                self.sql(
-                    Duckula::IO::excel-source-sql(:$sheet, :$header, :$all-varchar),
-                    $path
+                self!read-file(
+                    'excel-native:' ~ input-fingerprint($path)
+                        ~ '|' ~ ($sheet // '')
+                        ~ '|' ~ ($header ?? 'h' !! 'n')
+                        ~ '|' ~ ($all-varchar ?? 'v' !! 't'),
+                    render-bindings(
+                        Duckula::IO::excel-source-sql(:$sheet, :$header, :$all-varchar),
+                        ($path,)
+                    )
                 )
             };
             return $frame if $frame.defined;

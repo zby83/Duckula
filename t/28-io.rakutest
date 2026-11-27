@@ -43,8 +43,10 @@ spurt $quoted, '[{"a":7}]';
     is-deeply $f.names, ('city', 'amount'), 'read-json 推断列名';
     is-deeply $f.rows.map(*[0]).List, ('bj', 'sh'), 'read-json 数组值';
     is $f.rows.map(*[1]).sum, 300, 'read-json 数值列';
-    ok $f.relation-sql.starts-with("SELECT * FROM read_json_auto('"),
-        '路径固化进 relation-sql，但执行时是绑定参数';
+    ok $f.relation-sql.starts-with('SELECT * FROM "__duckula_input_'),
+        '读进来落到临时表：路径固化一次，派生查询不重扫';
+    is $d.read-json($json).relation-sql, $f.relation-sql,
+        '同一 JSON 重复读复用同一张临时表';
 
     my $n = $d.read-json($ndjson, :format<newline_delimited>);
     is-deeply $n.rows.map(*[0]).List, ('bj', 'sh'), 'NDJSON + format 选项';

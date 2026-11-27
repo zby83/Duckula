@@ -97,9 +97,12 @@ $csv.spurt("id,city,amount\n1,北京,100\n2,上海,250\n3,北京,80\n");
 
 my $lf = $d.scan-csv($csv.Str);
 is-deeply $lf.names.Array, <id city amount>.Array, 'scan-csv：只问 schema 就知道列名';
-is-deeply lrows($lf.filter(col('amount') > 90).group-by('city').agg(col('amount').sum.alias('t'))),
+# group-by 的行序不保证，按城市排序后比较
+is-deeply
+    lrows($lf.filter(col('amount') > 90).group-by('city')
+             .agg(col('amount').sum.alias('t'))).sort(*.[0]),
     rows($d.read-csv($csv.Str).filter(col('amount') > 90)
-            .group-by('city').agg(col('amount').sum.alias('t'))),
+            .group-by('city').agg(col('amount').sum.alias('t'))).sort(*.[0]),
     'scan-csv：结果与 read-csv 一致';
 
 # ---------------------------------------------------------------- sql 边界

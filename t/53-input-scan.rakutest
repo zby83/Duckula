@@ -1,0 +1,87 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::IO;
+
+# 输入文件只扫一次（issue IKYJSY）：
+#   - `read-csv` / `read-parquet` / `read-json` / `read-excel`（原生路径）
+#
+#   读进来先落一张连接级 TEMP TABLE，Frame 指向那张表。
+#   于是 `rows` 可用之后，`to-table` / `filter` / `with-column` 这些派生查询
+#   查的是表，不再把文件重新全量扫一遍。
+#
+# 不变量：
+#   1. relation-sql 里不再出现 `read_*(...)`，也不含输入路径；
+#   2. 同一文件（指纹相同）重复读复用同一张表，表数不累积；
+#   3. 文件改写（size/mtime 变）指纹变 -> 换新表，旧 Frame 仍读到旧内容；
+#   4. 文件被移走/改名后，已读到的 Frame 派生查询照常工作；
+#   5. `scan-*` 保持惰性（计划里仍是 read_*，一行不读）。
+
+my $d = duckula;
+my $dir = $*TMPDIR.add("duckula-input-scan-{$*PID}");
+$dir.mkdir;
+END { $dir.dir>>.unlink; $dir.rmdir }
+
+plan 18;
+
+sub table-count(Str:D $pattern --> Int) {
+    $d.sql(
+        'select count(*) as n from duckdb_tables() where table_name like ' ~ $pattern
+    ).rows[0][0].Int;
+}
+
+# ============ read-csv：落到临时表 ============
+my Str $csv = ($dir.add('scan.csv')).Str;
+spurt $csv, "id,city,amount\n1,北京,100\n2,上海,250\n3,北京,80\n";
+
+my $df = $d.read-csv($csv);
+is $df.rows.elems, 3, 'read-csv 读到 3 行';
+ok !$df.relation-sql.contains('read_csv_auto'),
+    'read-csv 的 relation-sql 不再直接扫文件';
+ok !$df.relation-sql.contains($csv),
+    'relation-sql 里没有输入路径';
+is table-count("'__duckula_input_%'"), 1, 'read-csv 建了一张输入表';
+
+my $again = $d.read-csv($csv);
+is $again.relation-sql, $df.relation-sql, '同一文件重复读复用同一张表';
+is table-count("'__duckula_input_%'"), 1, '重复读不累积输入表';
+
+# ============ 文件移走后派生查询照常工作 ============
+my Str $moved = ($dir.add('moved.csv')).Str;
+$csv.IO.rename($moved);
+is $df.to-table('scan_t'), 3, '文件移走后 to-table 仍成功（用临时表，不重扫）';
+is $d.sql('select count(*) as n from scan_t').rows[0][0].Int, 3,
+    'to-table 写进去的是完整 3 行';
+is-deeply
+    $df.filter(col('city') == '北京').rows.map(*[0]).List, (1, 3),
+    '文件移走后 filter 仍能算（派生查询不碰文件）';
+
+# ============ 文件改写：指纹变 -> 新表，旧 Frame 保持旧内容 ============
+spurt $moved, "id,city,amount\n9,广州,60\n";
+my $newer = $d.read-csv($moved);
+isnt $newer.relation-sql, $df.relation-sql, '文件改写后换新表';
+is-deeply $newer.rows.map(*[0]).List, (9,), '新表读的是新内容';
+is-deeply $df.rows.map(*[0]).List, (1, 2, 3), '旧 Frame 仍读到旧内容（快照）';
+
+# ============ read-parquet / read-json 同一条路径 ============
+my Str $pq = ($dir.add('scan.parquet')).Str;
+$d.sql(
+    "COPY (SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(id, g)) "
+    ~ "TO '" ~ $pq ~ "' (FORMAT PARQUET)",
+    :unsafe
+);
+my $pf = $d.read-parquet($pq);
+ok !$pf.relation-sql.contains('read_parquet'), 'read-parquet 也落到临时表';
+is-deeply $pf.rows.map(*[0]).List, (1, 2), 'read-parquet 数据正确';
+
+my Str $js = ($dir.add('scan.json')).Str;
+spurt $js, '[{"a":1},{"a":2}]';
+my $jf = $d.read-json($js);
+ok !$jf.relation-sql.contains('read_json_auto'), 'read-json 也落到临时表';
+is $jf.rows.elems, 2, 'read-json 数据正确';
+
+# ============ scan-* 保持惰性 ============
+my $lazy = $d.scan-csv($moved);
+ok $lazy.explain.contains('read_csv_auto'), 'scan-csv 的计划里仍是 read_csv_auto（惰性）';
+is table-count("'__duckula_input_%'"), 4, '惰性计划不额外建输入表';
