@@ -16,9 +16,10 @@ sum、Excel 自闭合标签与 zip bomb），0.51.1 补上了**原生 IPC 路径
 xlsx 的两条格式边界，0.51.3 把读入的临时表改成**按输入指纹命名并复用**
 （同一个文件重复读不再攒表），并加了 `tools/run-tests.raku` 测试脚本。0.52.0 把一批"静默出错"改成当场报错（§8.61：iloc 行号、unpivot NULL 行、asof 毫秒容差、sql-literal 微秒、read-arrow `:name` 撞名、缓存指纹 ctime、Excel 原生兜底、未知命名参数）。0.53.0 是两条设计取舍的收口：`Series` 五个聚合**重新下推**到 SQL（1M 行 0.80–5.37 s → 0.006–0.061 s，HUGEINT 从错值变正确、DECIMAL 从 `Num` 变精确 `Rat`），为此修掉 `DB::DuckDB` 1.4.3 里 `ColumnView.!agg` 的三个 bug；`Arrow::IPC` 维持独立包边界，只补了两条使用约定（§8.62）。
 WSL 已恢复（FedoraLinux-45 / moar-2026.11），`t/40` 跑通 6/6，**旧的段错误
-未能复现**；v0.52.1 在 WSL 里同步 `origin/master` 跑了**全套**：
-51 文件 1769 项 0 失败、57.6s，与 Windows 本机一致。剩余只有 CI 接线与
-版本对齐，见 §3。
+未能复现**；v0.52.1 与 v0.53.0 都在 WSL 里同步 `origin/master` 跑了**全套**：
+v0.52.1 是 51 文件 1769 项 0 失败（57.6s），v0.53.0 是 52 文件 1811 项 0 失败
+（64.5s），与 Windows 本机一致（WSL 的 DB::DuckDB 已装到 1.4.3）。剩余只有
+CI 接线，见 §3。
 
 | 项 | 值 |
 |---|---|
@@ -142,12 +143,18 @@ ok**，进程正常退出，旧的段错误没能复现。当时记录的两个�
 抓出 / MoarVM 回归）都无从验证；**不要再盲改代码**。要做的是：每次发版在
 WSL 里把全套跑一遍，哪次复现了再按现场查。
 
-WSL 里同步并复跑（`~/duckula` 目前停在 8eac01b，需要的话先
-`git -C ~/duckula fetch && git -C ~/duckula reset --hard origin/master`）：
+WSL 里同步并复跑（`~/duckula` 已在 v0.53.0 的提交上；同步步骤要先
+`git -C ~/duckula fetch && git -C ~/duckula reset --hard origin/master`，
+而 `~/DB-DuckDB` 同理 —— **v0.53.0 起 WSL 里也要装 1.4.3**，否则驱动侧
+的聚合修复不生效）：
 
 ```bash
 wsl -d FedoraLinux-45 -e bash -lc 'cd ~/duckula && ~/.rakubrew/versions/moar-2026.11/bin/raku tools/run-tests.raku'
 ```
+
+**WSL 的 gitee 拉取会间歇性卡死**（实测 19 分钟无进展）：给 `git fetch`
+套 `timeout 90` + `http.lowSpeedLimit/lowSpeedTime`，失败就重试，别让脚本
+无限等；拉不到就跳过 WSL 复跑，别把 Windows 的结果当成两边都绿。
 
 ### P1.5：CI 接线
 
@@ -291,6 +298,7 @@ lib/Duckula/Write.rakumod        parquet/csv 落盘
 lib/Duckula/SQL.rakumod          quote-ident / 转义 / 只读判定
 tools/run-tests.raku             逐文件跑 t/*.rakutest 并汇总（Windows/WSL 通用）
 t/49-input-tables.rakutest       输入临时表复用（同文件/文件改写/表数量）
+t/51-v0530-aggregates.rakutest     Series 五个聚合的语义与类型契约（42 项）
 ARCHITECTURE.md                  设计档案，§8.x 每节一个决策 + 实测数字
 README.md                        面向用户；「状态」段按版本倒序累积
 ```
