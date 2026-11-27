@@ -13,6 +13,7 @@ use Duckula;
 use Duckula::Expr;
 
 my $d = duckula;                                      # 默认会话；隔离用 Duckula::Session.new
+say version();                                         # v0.54.1 —— 判断「装的够不够新」用它
 
 # 1. 读文件（路径走参数绑定）
 my $df = $d.read-csv('orders.csv');
@@ -427,6 +428,15 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
    SQL 直写走网关（**DuckDB 解析器判定语句类型** / 写动词扫描 / `enable_external_access=false`）
 
 ## 状态
+
+- **v0.54.1**：给下游一个能问的版本入口 ——
+  - 新导出 `version()`（`our sub version(--> Version)`）：`use Duckula` 后
+    直接 `version() >= v0.54.0` 就能做版本门槛，不用再靠
+    `Duckula::<$VERSION>` 这种 WHO 查找，也不用在代码里写死字符串（
+    `Duckula.^ver` 是 `Mu`，模块 HOW 不带 versioning）；
+  - `t/00-load.rakutest` 从 2 项扩到 7 项，最后一项把 `META6.json` 声明的
+    版本与 `$VERSION` 对比，防止"两个版本文件漏改一个"的老事故；
+  - 设计说明见 ARCHITECTURE §8.64。
 
 - **v0.54.0**：Rakuish ⟷ Duckula 边界的五件契约（ADR-0069 §8）在 Duckula 侧
   收口 ——

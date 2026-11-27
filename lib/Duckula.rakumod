@@ -57,7 +57,16 @@ use Duckula::Session;
 #|   Arrow::IPC 0.1.1+：修 timestamptz 的 ipc-buf 非法 FlatBuffers（v0.35.1，issue IKXKJW）
 unit module Duckula;
 
-our $VERSION = '0.54.0';
+our $VERSION = '0.54.1';
+
+#| 本模块的版本，作为 `Version` 对象返回（`v0.54.1` 这种形态）。
+#|
+#| 这是给下游做版本门槛用的**契约**：`Duckula::version()` 是公开 API，
+#| 而 `Duckula::<$VERSION>` 只是 WHO 查找，不保证一直存在；`Duckula.version`
+#| 这种点调用不成立（`unit module` 是包不是类，没有方法）。
+#| 用法：`use Duckula; die "需要 0.54.0+，已装 {version().Str}"
+#|         unless version() >= v0.54.0;`
+our sub version(--> Version) is export { Version.new($VERSION) }
 
 my Duckula::Session $default;
 

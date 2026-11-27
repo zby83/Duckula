@@ -101,12 +101,14 @@ zef install Duckula
 **关键点**
 
 - DuckDB 引擎由 `Alien::Libduckdb` 提供，不需要你另外装 `duckdb` 命令行。
-- 校验版本：`raku -Ilib -e 'use Duckula; say Duckula.^ver'`。
+- 校验版本用导出的 `version()`：`raku -Ilib -e 'use Duckula; say version()'`（返回 `Version`，可以直接 `>=` 比较）。`Duckula.^ver` 是 `Mu`，别指望它；`Duckula::<$VERSION>` 能读但不是契约。
 
 ### 1.2 最短路径：一行拿到会话
 
 ```raku
 use Duckula;
+
+say version();                          # v0.54.1 —— 做版本门槛用它
 
 my $d  = duckula;                       # 一个内存 DuckDB 会话
 my $df = $d.read-csv('orders.csv');

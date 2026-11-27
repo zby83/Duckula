@@ -3560,7 +3560,41 @@ DuckDB 的类型名，`Series` 的类型契约（§8.62）按它分派。
 `read-arrow` 的签名（`Str:D $path, Str :$name, Bool :$native = True -->
 Frame`）也一并冻结：不加新的位置参数，新能力走命名参数。
 
-测试：`t/52-rakuish-boundary.rakutest` 44 项，全套 53 文件 **1855 项**。
+测试：`t/52-rakuish-boundary.rakutest` 44 项，全套 53 文件 **1860 项**（含 0.54.1 的 `version()`）。
+
+---
+
+### 8.64 version()：下游做版本门槛的契约（v0.54.1）
+
+问题：Rakuish 想知道"用户装的 Duckula 够不够新"，却没有一个能问的入口。
+`Duckula.^ver` 返回 `Mu`——模块 HOW 不带 versioning；`Duckula::<$VERSION>` 能
+读出当前版本号，但那是 WHO 查找，不是 API 契约，随时可能因为重构消失。于是
+下游只能在代码里写死字符串，报错也只能说"需要 Duckula"，说不出"已装 X"。
+
+做法：`unit module Duckula` 里加一个导出的 sub。
+
+```raku
+our sub version(--> Version) is export { Version.new($VERSION) }
+```
+
+三条性质都是刻意的：
+
+| 性质 | 为什么 |
+|---|---|
+| 返回 `Version` 而不是 `Str` | 下游可以直接 `>=` 比较，不用自己拆字符串（`version >= v0.54.0`） |
+| 与 `$VERSION` 同源 | 只有一个版本事实，不会出现"函数说 A、META 说 B" |
+| 走 `is export` | `use Duckula;` 后直接 `version()`；不依赖 WHO 查找 |
+
+调用形态有两种：`version()`（导出符号，`use Duckula` 后直接用）与
+`Duckula::version()`（完全限定）。**不能写 `Duckula.version`**——那是方法调用，
+而 `unit module` 是包不是类，没有方法挂上去（实测
+`No such method 'version' for invocant of type 'Duckula'`）。
+
+`t/00-load.rakutest` 从 2 项扩到 7 项，其中最后一项直接把 `META6.json` 里声明的
+版本与 `$VERSION` 对比——**两个版本文件漏改一个是本项目的经典事故**
+（"装的还是老版本"）。这条断言让 drift 在测试阶段就暴露，而不是等用户来报。
+
+测试：`t/00-load.rakutest` 7 项，全套 53 文件 **1860 项**。
 
 ---
 
