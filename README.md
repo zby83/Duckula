@@ -424,6 +424,20 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.52.1**：v0.52.0 的两处收尾 ——
+  - **`*@` slurpy 入口补齐 `reject-named`**：`Session.sql` / `Session.execute`、
+    `LazyFrame.sql`、`resample().agg`，以及 `Expr` 的 `over` / `cum-sum` /
+    `cum-max` / `cum-min` / `cum-count` / `shift` / `diff` / `rank` /
+    `rolling-sum` / `rolling-mean`（共 14 处）以前照样静默吞掉 `:bogus<1>`；
+    现在统一报 `Duckula::X::Frame`（`Duckula::TimeSeries` 随之显式
+    `use Duckula::Clean`，因为 import 不传递导出符号）；
+  - **`read-excel` 的原生兜底有了回归测试**：用 `write-xlsx` 现场造一张
+    "`code` 列前三行数字、第五行蹦出字符串 `oops`"的表，先确认原生
+    `read_xlsx` 真会报 `Could not convert string 'oops' to DOUBLE`，再断言
+    `read-excel` 捕获后退回纯 Raku 解析、4 行一行不少（`code` 整列成
+    VARCHAR）。
+  `t/50` 从 26 项扩到 40 项，ARCHITECTURE §8.61 补第 9 小节，全套 51 文件
+  **1769 项**。
 - **v0.52.0**：一轮"静默出错"收口 —— 每一条以前会悄悄给出另一种语义，现在
   要么算对、要么当场 `Duckula::X::Frame` 报错：
   - **`iloc` 不再把同名数据列当行号**：只有 `with-row-index` 标记过的列才

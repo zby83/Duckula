@@ -3331,8 +3331,34 @@ Raku 的 method 签名只收 `*@` 时，多余的命名参数会被 slurpy **静
 `isin`。Raku 的返回类型必须留在参数表末尾（`*%extra --> Duckula::Frame`），
 写成 `--> T, *%extra` 会报 `Malformed return value` —— 批量改签名时要盯住。
 
-测试：`t/50-v0520-hardening.rakutest` 26 项（unpivot 5 + asof 4 +
-sql-literal 5 + read-arrow 4 + reject-named 8），全套 51 文件 **1755 项**。
+#### 9. v0.52.1：补齐剩余 `*@` 入口，并给 Excel 兜底补回归
+
+v0.52.0 的 `reject-named` 只覆盖了算子层，收 `*@` slurpy 的入口还剩一批漏网的：
+`Session.sql` / `Session.execute`、`LazyFrame.sql`、`Duckula::Resample.agg`，
+以及 `Duckula::Expr` 的 `over` / `cum-sum` / `cum-max` / `cum-min` /
+`cum-count` / `shift` / `diff` / `rank` / `rolling-sum` / `rolling-mean`（都收
+`*@by`）。Raku 的 **method** 对未知命名参数是**静默丢弃**（`sub` 才报
+"Unexpected named argument"），所以 `col('v').sum.over(:bogus<1>)` 以前会
+一声不响地返回一个根本不带 `bogus` 的窗口表达式 —— 和"算子层漏参数"是同一
+类坑，只是入口更偏门。这批入口现在同样收 `*%extra` + `reject-named`；
+`Duckula::TimeSeries` 为此新增 `use Duckula::Clean;`（`use Duckula::Frame`
+只把 Frame 的导出符号拉进来，不会把 Clean 的 `reject-named` 传递过来）。
+
+`read-excel` 的原生兜底路径（`try { self.sql(excel-source-sql(...)) }` 失败后
+退回 `Duckula::ExcelRead::read-excel`）原先没有回归测试，原因是"能让
+`read_xlsx` 类型推断翻车"的 xlsx 不好造。现在用
+`Duckula::ExcelWrite::write-xlsx` 现场写一张：`code` 列前三行是数字、第五行
+蹦出字符串 `oops`，`read_xlsx` 把该列推断成 DOUBLE，读 A5 时抛
+`Invalid Input Error: read_xlsx: Failed to parse cell 'A5':
+Could not convert string 'oops' to DOUBLE`。`read-excel` 捕获后退回纯 Raku
+解析，返回 4 行、`code` 整列成 VARCHAR（`"1"` / `"2"` / `"3"` / `"oops"`）——
+兜底路径本来就更宽松，不该让整次读取失败。测试里先用 `dies-with`（匹配任意
+异常，而非只匹配 `Duckula::X::Frame` 的 `dies-frame`）确认夹具真的能让原生
+路径失败，再断言兜底结果，这样夹具与兜底行为各自都有锁。
+
+测试：`t/50-v0520-hardening.rakutest` 40 项（unpivot 5 + asof 4 +
+sql-literal 5 + read-arrow 4 + reject-named 18 + read-excel 4），全套 51 文件
+**1769 项**。
 
 ---
 

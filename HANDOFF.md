@@ -1,4 +1,4 @@
-# Duckula 交接说明（2026-11-27，v0.52.0）
+# Duckula 交接说明（2026-11-27，v0.52.1）
 
 接手对象：继续做 Duckula（Raku 的 DataFrame 库，DuckDB 做执行引擎）的同学。
 本文描述 **0.52.0 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
@@ -7,8 +7,8 @@
 
 ## 0. 一句话现状
 
-`C:\Users\Administrator\duckula` 在 **v0.52.0**，工作区干净、与
-`origin/master` 一致，全套测试 **51 文件 1755 项 0 失败**。
+`C:\Users\Administrator\duckula` 在 **v0.52.1**，工作区干净、与
+`origin/master` 一致，全套测试 **51 文件 1769 项 0 失败**。
 0.49.0 修完 P0（十组静默错误），0.50.0 修完 P1（生命周期 / 沙箱 / join /
 IPC 写失败的原子性），0.51.0 修完 P2（排序合并、辅助列名、复合聚合、空集
 sum、Excel 自闭合标签与 zip bomb），0.51.1 补上了**原生 IPC 路径的验证**
@@ -24,8 +24,8 @@ WSL 已恢复（FedoraLinux-45 / moar-2026.11），`t/40` 跑通 6/6，**旧的�
 | 仓库 | `C:\Users\Administrator\duckula`（git bash 里 `~/duckula`） |
 | 远端 | `https://gitee.com/skyter10086/duckula.git`，分支 `master` |
 | HEAD | 见 `git log --oneline -1` |
-| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 51 个文件、1755 项断言 |
-| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 → 0.51.2 IPC 临时视图命名 → 0.51.3 输入临时表复用 + 测试脚本 → 0.52.0 静默出错收口 |
+| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 51 个文件、1769 项断言 |
+| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 → 0.51.2 IPC 临时视图命名 → 0.51.3 输入临时表复用 + 测试脚本 → 0.52.0 静默出错收口 → 0.52.1 入口补齐 + Excel 兜底 |
 
 ### 约定（作者明确要求，别破）
 
@@ -48,7 +48,7 @@ WSL 已恢复（FedoraLinux-45 / moar-2026.11），`t/40` 跑通 6/6，**旧的�
 ```powershell
 cd C:\Users\Administrator\duckula
 C:\rakudo\bin\raku.exe tools\run-tests.raku
-# 期望结尾：files: 51  ok: 1755  not-ok: 0  failed files: 0
+# 期望结尾：files: 51  ok: 1769  not-ok: 0  failed files: 0
 ```
 
 也可以只跑几个文件：`C:\rakudo\bin\raku.exe tools\run-tests.raku t/17-arrow-read.rakutest t/49-input-tables.rakutest`。
@@ -119,6 +119,7 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 | 0.51.2 | IPC 临时视图命名 + 文档 | 原生 IPC 路径的临时视图按调用自增命名（同会话并发/残留视图不再撞名）；记录 xlsx 数值精度与尾部空行的格式边界，订正"DB::DuckDB 缓存 Result"的误判 |
 | 0.51.3 | 输入临时表按指纹复用（§8.60） | 同一文件重复读复用同一张临时表（表名由路径+大小+mtime 派生，引擎/reader 进键），会话内不再累积表；新增 `tools/run-tests.raku` 与 `t/49` |
 | 0.52.0 | 静默出错收口（§8.61） | iloc 不再把同名数据列当行号；unpivot 默认保留 NULL 行；asof 时间键容差改毫秒；sql-literal 保留微秒；read-arrow `:name` 撞名报错；缓存指纹加 ctime；Excel 原生失败兜底；未知命名参数报错 |
+| 0.52.1 | 入口补齐 + Excel 兜底回归（§8.61.9） | Session.sql / xecute、LazyFrame.sql、esample().agg、Expr 的 over / cum-* / shift / diff / ank / olling-* 共 14 处补 eject-named；ead-excel 兜底用 write-xlsx 造夹具锁住 |
 
 更早的 0.1.0–0.37.0 见 README「状态」段。**明确不要动的**：
 
