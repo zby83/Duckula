@@ -1,6 +1,7 @@
 use v6.d;
 use Duckula::Expr;
 use Duckula::SQL;
+use Duckula::Clean;
 use Duckula::X::Frame;
 
 #| 分组阶段的中间对象：持有来源 Frame 和分组键，等 `agg` 才拼 SQL。
@@ -63,7 +64,8 @@ class Duckula::GroupBy {
     #| 非聚合/窗口表达式的拒绝）：`Frame` 的字符串拼接，和 `LazyFrame`
     #| 的计划树节点。两套实现分叉的话，迟早会出现「eager 报错、lazy 不报」
     #| 这种最难查的不一致。
-    method spec(*@aggs --> Hash) {
+    method spec(*@aggs, *%extra --> Hash) {
+        reject-named(%extra, 'spec');
         my @flat = self!flatten(@aggs);
         die Duckula::X::Frame.new(reason => 'agg() needs at least one aggregate expression')
             unless @flat.elems;
@@ -125,7 +127,8 @@ class Duckula::GroupBy {
     #| 列名规则：显式 `.alias(...)` 优先，否则用 Expr 推出来的名字
     #| （`col('amount').sum` → `amount_sum`）。推不出来就当场报错，
     #| 不会让 DuckDB 给一个 `sum("amount")` 这样的怪列名。
-    multi method agg(*@aggs) {
+    multi method agg(*@aggs, *%extra) {
+        reject-named(%extra, 'agg');
         my %spec = self.spec(|@aggs);
         my $frame = $!frame;
 
@@ -164,7 +167,8 @@ class Duckula::GroupBy {
     #| 输入必须是**聚合**表达式；`Expr.over(keys)` 把它变成逐行的窗口值，
     #| 再交给 Frame.with-columns 写回同名列。行数和行序都不变。
     #| 这和手写 `col('salary').mean.over('dept')` 等价，只是 key 不用重复写。
-    multi method transform(*@exprs) {
+    multi method transform(*@exprs, *%extra) {
+        reject-named(%extra, 'transform');
         my @flat = self!flatten(@exprs);
         die Duckula::X::Frame.new(reason => 'transform() needs at least one expression')
             unless @flat.elems;

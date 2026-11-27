@@ -108,15 +108,22 @@ my sub iloc-order($rows, Str:D $name, Str:D $nq --> Str) {
 #|
 #| `@names` 是源表的列名：辅助列名必须先避让，否则用户恰好有一列叫
 #| `__duckula_n` 时，辅助列会把它盖掉、EXCLUDE 掉真实数据。
-our sub iloc-sql(Str:D $sql, Str:D $name, $rows, @names = () --> Str) is export {
+#|
+#| `:$drop` 额外排掉一列（v0.52.0）：用户数据里本来就有同名 `index`
+#| 列、又不是我们标记的行号时，`Frame.iloc` 会临时造一行号列做过滤，
+#| 过滤完必须把它扔掉 —— 否则结果会悄悄多出一列。
+our sub iloc-sql(Str:D $sql, Str:D $name, $rows, @names = (),
+                 :$drop --> Str) is export {
     my Set $known = @names.Set;
     my Str $n  = '__duckula_n';
     $n ~= '_' while $n ∈ $known;
     my Str $nq = quote-ident($n);
+    my Str $drop-sql = $nq;
+    $drop-sql ~= ', ' ~ quote-ident($drop) if $drop.defined && $drop ne $n;
     my Str $pred = iloc-predicate($rows, $name, $nq);
     my Str $order = iloc-order($rows, $name, $nq);
 
-    'SELECT * EXCLUDE (' ~ $nq ~ ') FROM ('
+    'SELECT * EXCLUDE (' ~ $drop-sql ~ ') FROM ('
       ~ 'SELECT *, count(*) OVER () AS ' ~ $nq
       ~ ' FROM (' ~ $sql ~ ') AS __duckula_iloc_base'
       ~ ') AS __duckula_iloc WHERE ' ~ $pred ~ $order;

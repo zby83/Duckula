@@ -39,7 +39,11 @@ my sub normalize-asof-keys($spec, @lnames, @rnames, Str:D $what --> List) {
     @out.List;
 }
 
-#| tolerance 的字面量。时间类型用 INTERVAL，数值直接走 sql-literal。
+#| tolerance 的字面量。时间类型换算成毫秒（与 `epoch_ms` 差值同单位），
+#| 数值直接走 sql-literal。
+#|
+#| 早先时间类型写成 `INTERVAL n seconds`，而 `abs(ts_l - ts_r)` 在 DuckDB 里
+#| 得到的是 INTERVAL —— `abs(INTERVAL)` 不存在，nearest/tolerance 直接挂。
 our sub asof-tolerance-sql($tolerance, $dtype --> Str) is export {
     die Duckula::X::Frame.new(
         reason => 'merge_asof tolerance must be a non-negative number'
@@ -48,7 +52,7 @@ our sub asof-tolerance-sql($tolerance, $dtype --> Str) is export {
     my Str $t = $dtype.defined ?? $dtype.sql-type.uc !! '';
     # DATE - DATE 在 DuckDB 里是「天数的整数」，不能跟 INTERVAL 比。
     ($t.starts-with('TIMESTAMP') || $t eq 'TIMESTAMPTZ')
-        ?? 'INTERVAL ' ~ sql-literal("{$tolerance.Int} seconds")
+        ?? sql-literal($tolerance * 1000)
         !! sql-literal($tolerance);
 }
 
@@ -100,7 +104,13 @@ our sub asof-layout(
     my Str $by-sql = @by.map({
         'l.' ~ quote-ident($_[0]) ~ ' = r.' ~ quote-ident($_[1])
     }).join(' AND ');
-    my Str $diff = 'abs(l.' ~ quote-ident($lk) ~ ' - r.' ~ quote-ident($rk) ~ ')';
+    # 时间键的「距离」用毫秒整数：TIMESTAMP - TIMESTAMP 是 INTERVAL，
+    # 而 `abs(INTERVAL)` 在 DuckDB 里没有实现（nearest/tolerance 会挂）。
+    my Str $t = $key-dtype.defined ?? $key-dtype.sql-type.uc !! '';
+    my Bool $is-time = $t.starts-with('TIMESTAMP') || $t eq 'TIMESTAMPTZ';
+    my Str $diff = $is-time
+        ?? 'abs(epoch_ms(l.' ~ quote-ident($lk) ~ ') - epoch_ms(r.' ~ quote-ident($rk) ~ '))'
+        !! 'abs(l.' ~ quote-ident($lk) ~ ' - r.' ~ quote-ident($rk) ~ ')';
     my Str $tol-sql = $tolerance.defined
         ?? asof-tolerance-sql($tolerance, $key-dtype)
         !! '';

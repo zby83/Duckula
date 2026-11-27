@@ -1,0 +1,160 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::ArrowRead;
+use Duckula::SQL;
+
+# v0.52.0 加固的回归清单（ARCHITECTURE §8.61）。
+#
+# 每条都对应一个"修之前静默出错、而且不容易在代码里看出来"的行为：
+#   - unpivot 以前默认丢 NULL 行（UNPIVOT 旧语句写法在 DuckDB 2.x 也不接受
+#     INCLUDE NULLS），与 pandas `melt` 不一致；
+#   - merge-asof 的时间键 tolerance 以前拼 `INTERVAL n seconds`，再套 abs()
+#     直接被 DuckDB 拒绝（abs(INTERVAL) 无候选函数）；
+#   - sql-literal(DateTime) 以前只到整秒，带微秒的条件在 filter 里 0 行；
+#   - read-arrow 显式 :name 以前静默 CREATE OR REPLACE，把用户已有的表/视图
+#     覆盖掉；
+#   - 公开算子的 `*@` slurpy 以前静默吞掉未知命名参数（:`bogus<1>` 不报错）。
+
+plan 26;
+
+my $d = duckula;
+my $tmp = $*TMPDIR.add("duckula-v0520-{$*PID}");
+$tmp.mkdir unless $tmp.e;
+END { $tmp.dir.grep(*.f)>>.unlink; $tmp.rmdir if $tmp.e }
+
+# 断言抛 Duckula::X::Frame 且消息含关键片段：既防"报错类型退化"，也防
+# "报错了但不是这句"。
+sub dies-frame(&code, Str:D $needle --> Bool) {
+    my Bool $hit = False;
+    {
+        code();
+        CATCH { default { $hit = ($_ ~~ Duckula::X::Frame) && .message.contains($needle) } }
+    }
+    $hit;
+}
+
+# ---------- 1. unpivot：默认保留 NULL 行 ----------
+{
+    my $wide = $d.sql(q{select 1 as id, 10 as a, NULL::INT as b});
+    my $u = $wide.unpivot('a', 'b', :index<id>);
+    is-deeply $u.rows.List, ([1, 'a', 10], [1, 'b', Any]),
+        'unpivot 默认保留 NULL 行（INCLUDE NULLS，对齐 pandas melt）';
+    is $u.names.List, <id variable value>,
+        'unpivot 默认列名：variable / value';
+
+    is-deeply $wide.unpivot('a', 'b', :index<id>, :!keep-nulls).rows.List,
+        ([1, 'a', 10],),
+        ':!keep-nulls 切回旧行为（丢 NULL 行）';
+
+    my $lazy = $wide.lazy.unpivot('a', 'b', :index<id>);
+    is-deeply $lazy.collect.rows.List, ([1, 'a', 10], [1, 'b', Any]),
+        'lazy unpivot 与 eager 一致（也保留 NULL 行）';
+    is-deeply $wide.lazy.unpivot('a', 'b', :index<id>, :!keep-nulls).collect.rows.List,
+        ([1, 'a', 10],),
+        'lazy unpivot :!keep-nulls 与 eager 一致';
+}
+
+# ---------- 2. merge-asof：时间键 + tolerance（毫秒差值） ----------
+{
+    my $left = $d.sql(q{select * from (values
+        (TIMESTAMP '2024-01-01 00:00:00', 'a'),
+        (TIMESTAMP '2024-01-01 00:00:05', 'b'),
+        (TIMESTAMP '2024-01-01 00:00:10', 'c')
+    ) as t(ts, sym)});
+    my $right = $d.sql(q{select * from (values
+        (TIMESTAMP '2024-01-01 00:00:00.500', 100),
+        (TIMESTAMP '2024-01-01 00:00:07', 200)
+    ) as t(ts, v)});
+
+    is-deeply $left.merge-asof($right, :on<ts>).rows.List,
+        (["2024-01-01 00:00:00", 'a', Any],
+         ["2024-01-01 00:00:05", 'b', 100],
+         ["2024-01-01 00:00:10", 'c', 200]),
+        'backward：时间键按 <= 匹配';
+
+    is-deeply $left.merge-asof($right, :on<ts>, :tolerance(1)).rows.List,
+        (["2024-01-01 00:00:00", 'a', Any],
+         ["2024-01-01 00:00:05", 'b', Any],
+         ["2024-01-01 00:00:10", 'c', Any]),
+        'backward + tolerance：超出容差的不匹配（不再拼 INTERVAL、abs 也能算）';
+
+    is-deeply $left.merge-asof($right, :on<ts>,
+        :direction<nearest>, :tolerance(3)).rows.List,
+        (["2024-01-01 00:00:00", 'a', 100],
+         ["2024-01-01 00:00:05", 'b', 200],
+         ["2024-01-01 00:00:10", 'c', 200]),
+        'nearest + tolerance：按时间距离（毫秒）取最近、且容差内';
+
+    is-deeply $left.lazy.merge-asof($right, :on<ts>,
+        :direction<nearest>, :tolerance(3)).collect.rows.List,
+        (["2024-01-01 00:00:00", 'a', 100],
+         ["2024-01-01 00:00:05", 'b', 200],
+         ["2024-01-01 00:00:10", 'c', 200]),
+        'lazy merge-asof（时间键 + tolerance）与 eager 一致';
+}
+
+# ---------- 3. sql-literal(DateTime)：保留微秒 ----------
+{
+    my $dt = DateTime.new(2024, 1, 1, 0, 0, 0.123456);
+    is sql-literal($dt), "TIMESTAMP '2024-01-01 00:00:00.123456'",
+        'sql-literal 保留微秒（不再截成整秒）';
+    is sql-literal(DateTime.new(2024, 1, 1, 0, 0, 0.5)),
+        "TIMESTAMP '2024-01-01 00:00:00.500000'",
+        'sql-literal 微秒补足 6 位（.5 写成 .500000）';
+    is sql-literal(DateTime.new(2024, 1, 1, 0, 0, 0)),
+        "TIMESTAMP '2024-01-01 00:00:00'",
+        '整秒时不写多余的小数点';
+
+    my $t = $d.sql(q{select TIMESTAMP '2024-01-01 00:00:00.123456' as ts});
+    is $t.filter(col('ts') == $dt).rows.elems, 1,
+        '带微秒的 DateTime 条件在 filter 里命中 1 行（以前是 0 行）';
+    is $t.filter(col('ts') == DateTime.new(2024, 1, 1, 0, 0, 0.123457)).rows.elems, 0,
+        '相差 1µs 的条件不跨匹配';
+}
+
+# ---------- 4. read-arrow：显式 :name 不再静默覆盖已有对象 ----------
+{
+    my Str $p = ($tmp.add('v0520.arrow')).Str;
+    $d.sql(q{select * from (values (1, 'a'), (2, 'b'), (3, 'a')) as t(id, g)})
+      .write-ipc($p, :format<file>);
+
+    $d.conn.query(q{CREATE TABLE "taken" AS SELECT 1 AS id});
+    ok dies-frame({ read-arrow($d, $p, :name<taken>) }, 'already exists'),
+        'read-arrow :name 撞上已有表：报 Duckula::X::Frame，提示换个名字';
+
+    $d.conn.query(q{CREATE VIEW "taken_view" AS SELECT 1 AS id});
+    ok dies-frame({ read-arrow($d, $p, :name<taken_view>) }, 'already exists'),
+        'read-arrow :name 撞上已有视图：同样拒绝';
+
+    is read-arrow($d, $p, :name<free_name>).rows.elems, 3,
+        '全新名字照常可读';
+    ok dies-frame({ read-arrow($d, $p, :name<free_name>) }, 'already exists'),
+        '同一个 :name 第二次读：仍然报错（不会静默替换）';
+}
+
+# ---------- 5. 未知命名参数不再被静默吞掉 ----------
+{
+    my $f = $d.sql(q{select * from (values (1, 'a', 10), (2, 'b', 20), (3, 'a', 30)) as t(id, g, v)});
+
+    ok dies-frame({ $f.select('id', :bogus(1)) }, 'bogus'),
+        'select 传未知命名参数：报错而不是静默丢弃';
+    ok dies-frame({ $f.drop('id', :bogus(1)) }, 'bogus'),
+        'drop 传未知命名参数：报错';
+    ok dies-frame({ $f.group-by('g', :bogus(1)) }, 'bogus'),
+        'group-by 传未知命名参数：报错';
+    ok dies-frame({ $f.group-by('g').agg(col('v').sum, :bogus(1)) }, 'bogus'),
+        'GroupBy.agg 传未知命名参数：报错';
+    ok dies-frame({ $f{'v'}.isin([10, 20], :bogus(1)) }, 'bogus'),
+        'Series.isin 传未知命名参数：报错';
+    ok dies-frame({ $f.lazy.select('id', :bogus(1)) }, 'bogus'),
+        'LazyFrame.select 传未知命名参数：报错';
+
+    is-deeply $f.group-by('g').agg(col('v').sum).rows.List.sort(*.[0]), (['a', 40], ['b', 20]),
+        '正常调用不受影响：group-by + agg 仍然工作';
+    is-deeply $f.select('id').rows.List, ([1], [2], [3]),
+        '正常调用不受影响：select 仍然工作';
+}
+
+$d.close;

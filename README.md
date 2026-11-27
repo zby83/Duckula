@@ -424,6 +424,28 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.52.0**：一轮"静默出错"收口 —— 每一条以前会悄悄给出另一种语义，现在
+  要么算对、要么当场 `Duckula::X::Frame` 报错：
+  - **`iloc` 不再把同名数据列当行号**：只有 `with-row-index` 标记过的列才
+    是稳定行号；数据列恰好叫 `index` 时用临时列过滤、`EXCLUDE` 掉，不泄漏
+    到输出（`Frame` / `LazyFrame` 新增 `$!row-index-col` 元数据沿计划树传递）；
+  - **`unpivot` 默认保留 NULL 行**（`INCLUDE NULLS`，对齐 pandas `melt`），
+    `:!keep-nulls` 回到旧行为；同时修掉旧 `UNPIVOT ... ON` 语句在 DuckDB
+    2.0.0 上的 `Parser Error`；
+  - **`merge-asof` 的时间键 `:tolerance` 可用**：距离改 `abs(epoch_ms(l) -
+    epoch_ms(r))`、容差写成毫秒字面量（旧 `abs(INTERVAL ...)` 会被 DuckDB
+    以 "no function matches" 拒绝）；
+  - **`sql-literal(DateTime)` 保留微秒**（`.123456` 不再截成整秒 —— 以前带
+    微秒的条件在 `filter` 里 0 行，`?` 绑定路径却能命中）；
+  - **`read-arrow` 的显式 `:name` 不再静默覆盖**同名表/视图，撞名即报错并
+    提示换名；
+  - **Arrow 缓存指纹加 ctime**：`rsync -t` / `Copy-Item` 保留 mtime 的覆盖
+    不再命中旧缓存；
+  - **`read-excel` 原生 `read_xlsx` 推断失败时退回纯 Raku 解析**；
+  - **未知命名参数不再被 `*@` slurpy 静默吞掉**：42 处公开算子统一收
+    `*%extra` 并调 `reject-named`，`:bogus<1>` 由静默变成报错。
+  新增 `t/50-v0520-hardening.rakutest`（26 项），ARCHITECTURE 增 §8.61，
+  全套 51 文件 **1755 项**。
 - **v0.51.3**：输入文件（Arrow IPC / xlsx）读入的**临时表改为按指纹命名并复用**
   —— 表名由「绝对路径 + 大小 + mtime」派生（Excel 再加 sheet/表头/类型选项，
   Arrow 把 native / 纯 Raku 引擎也编进键），同一个文件重复读会对同名表

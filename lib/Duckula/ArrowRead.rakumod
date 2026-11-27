@@ -191,17 +191,36 @@ my Int $CACHE-MISSES = 0;
 my @CACHE-ORDER;                 # FIFO 淘汰顺序
 my constant $CACHE-CAP = 8;      # 最多留几个文件的解码结果
 
-#| 文件指纹：绝对路径 + 字节数 + mtime。
+#| 文件指纹：绝对路径 + 字节数 + mtime + ctime。
 #|
 #| 为什么不用内容哈希：那要先 slurp 整个文件，而 slurp 正是缓存想省掉的一部分
 #| （虽然解码比 slurp 贵得多）。size + mtime 是标准的「文件变没变」判据，
 #| 对「写完立刻再读」也够用 —— 写文件必然更新这两者之一。
 #|
+#| 但 `rsync -t` / `Copy-Item` 这类工具会**保留 mtime**：同大小同 mtime 的
+#| 替换文件会命中旧缓存、读出旧内容（v0.52.0 修）。所以再把 ctime 也纳入
+#| 指纹 —— 改写内容（哪怕恢复 mtime）会刷新 ctime。极端情形（内容变了、
+#| size / mtime / ctime 三者全被恢复）仍可能误命中，这是不读内容的代价。
+#|
 #| 用绝对路径作键的一部分：相对路径从不同 cwd 指向同一个文件会被当成两个
 #| 键（浪费但不错误），反过来同名不同路径串味才是真问题。
 my sub file-fingerprint(Str:D $path --> Str) {
     my $io = $path.IO;
-    $io.absolute ~ '\0' ~ $io.s ~ '\0' ~ $io.modified.Str;
+    $io.absolute ~ '\0' ~ $io.s ~ '\0' ~ $io.modified.Str ~ '\0' ~ $io.changed.Str;
+}
+
+#| 这个名字是否已经是连接里的表或视图（持久或临时）。
+#|
+#| `read-arrow(:name)` 以前直接 `CREATE OR REPLACE TEMP TABLE`，会把同名持久表
+#| 静默遮住（`select * from main.t` 也读到导入数据），第二次同名读还会把
+#| 第一次读到的 Frame 内容换掉。现在先查目录，撞名直接报错。
+my sub object-exists($conn, Str:D $name --> Bool) {
+    my $res = $conn.query(
+        'SELECT (SELECT count(*) FROM duckdb_tables() WHERE table_name = ?)'
+        ~ ' + (SELECT count(*) FROM duckdb_views() WHERE view_name = ?) AS n',
+        $name, $name,
+    );
+    $res.arrays.List[0][0].Int > 0;
 }
 
 #| 查缓存，未命中记一次 miss。命中返回 Hash，否则返回 Nil。
@@ -281,6 +300,16 @@ our sub read-arrow($session, Str:D $path, Str :$name,
     my Str $table = $name // input-table-name(
         'arrow:' ~ $engine ~ ':' ~ file-fingerprint($path)
     );
+
+    # `CREATE OR REPLACE` 只该替换**我们自己**按指纹生成的临时表；显式
+    # `:name` 撞上已有表/视图时必须报错，否则会静默遮住持久表、或让前一次
+    # 读到的 Frame 悄悄换成新文件的内容。
+    if $name.defined && object-exists($session.conn, $name) {
+        die Duckula::X::Frame.new(
+            reason => "read-arrow: object '$name' already exists in this connection; "
+                    ~ "choose a different :name (read-arrow no longer silently replaces it)"
+        );
+    }
 
     # ---- native：DuckDB 自己读 ----
     # 一条 CTAS 就完事，Raku 侧不碰任何单元格；类型也由 DuckDB 从 Arrow

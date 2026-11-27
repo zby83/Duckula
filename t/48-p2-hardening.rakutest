@@ -5,7 +5,7 @@ use Duckula::Expr;
 use Arrow::IPC;
 
 # P2 边界回归（ARCHITECTURE §8.58）
-plan 16;
+plan 20;
 
 my $tmp = $*TMPDIR.add("duckula-p2-{$*PID}");
 $tmp.mkdir unless $tmp.e;
@@ -33,6 +33,18 @@ my $d = Duckula::Session.new;
     my $t = $d.sql(q{select 1 as id, 2 as "__duckula_n", 0 as index union all select 3, 4, 1});
     my $r = $t.iloc(0..0);
     is-deeply $r.rows.List, ([1, 2, 0],), 'iloc 不覆盖用户列 __duckula_n';
+
+    # 数据列恰好叫 index、又不是 with-row-index 标记出来的行号：按**位置**
+    # 取行，且那一列原样留在结果里（临时行号列过滤后 EXCLUDE，不外泄）。
+    my $s = $d.sql(q{select 1 as id, 9 as index union all select 2, 1});
+    is-deeply $s.iloc(0).rows.List, ([1, 9],),
+        'iloc 不把同名数据列当行号';
+    is-deeply $s.iloc([1, 0]).rows.List, ([2, 1], [1, 9],),
+        'iloc 同名数据列时仍按给定顺序取行';
+    is-deeply $s.lazy.iloc(0).collect.rows.List, ([1, 9],),
+        'lazy iloc 不把同名数据列当行号';
+    is-deeply $s.with-row-index(:name<rn>).iloc(0, :name<rn>).rows.List,
+        ([1, 9, 0],), 'with-row-index 标记后 iloc 复用它';
 }
 
 # ---------- 4. transform 拒绝复合聚合（不能补 OVER） ----------

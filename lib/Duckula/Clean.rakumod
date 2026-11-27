@@ -60,6 +60,20 @@ our sub flatten-args(@raw --> List) is export {
     @raw.List;
 }
 
+#| 拒绝未知命名参数。
+#|
+#| Raku 的 method 不带 `*%` 时，多余的命名参数会被 `*@` slurpy **静默吞掉**：
+#| `$df.select('a', :bogus<1>)` 以前会照常返回、什么都不报。这是最容易
+#| 积累成"参数写了没生效"的坑，所以每个收 `*@` 的公开算子都显式收 `*%extra`
+#| 再调这个助手。
+our sub reject-named(%extra, Str:D $where --> Nil) is export {
+    return unless %extra.elems;
+    my Str $list = %extra.keys.sort.join(', ');
+    die Duckula::X::Frame.new(
+        reason => "$where: unknown named argument(s): $list"
+    );
+}
+
 #| 列名白名单校验。
 our sub need-cols(@cols, @names, Str:D $op --> Nil) is export {
     my Set $known = @names.Set;

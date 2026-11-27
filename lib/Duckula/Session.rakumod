@@ -327,14 +327,21 @@ class Duckula::Session {
             reason => 'read-excel needs file-system access, but this session is sandboxed'
         ) if $!sandboxed;
 
-        Duckula::IO::excel-available(self)
-            ?? self.sql(
-                   Duckula::IO::excel-source-sql(:$sheet, :$header, :$all-varchar),
-                   $path
-               )
-            !! Duckula::ExcelRead::read-excel(
-                   self, $path, :$sheet, :$header, :$all-varchar
-               );
+        # native 失败（例如某列首格为空、后续是字符串，read_xlsx 的类型推断
+        # 报 `Could not convert string ... to DOUBLE`）时退回纯 Raku 解析：
+        # 这条兜底路径本来就更宽松，不该让整次读取失败。
+        if Duckula::IO::excel-available(self) {
+            my $frame = try {
+                self.sql(
+                    Duckula::IO::excel-source-sql(:$sheet, :$header, :$all-varchar),
+                    $path
+                )
+            };
+            return $frame if $frame.defined;
+        }
+        Duckula::ExcelRead::read-excel(
+            self, $path, :$sheet, :$header, :$all-varchar
+        );
     }
 
     #| 惰性读 Excel。和 `read-arrow` 一样需要先把内容解到临时表，所以

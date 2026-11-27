@@ -100,25 +100,34 @@ our sub project-sql(Str:D $rel, @items, Str:D $alias = '__duckula_rs' --> Str) i
 
 # ------------------------------------------------------------------ unpivot
 
-#| 宽转长：`UNPIVOT ... ON ... INTO NAME ... VALUE ...`。
+#| 宽转长，用 SQL 标准的表因子写法：
+#| `FROM rel UNPIVOT [INCLUDE NULLS] (value FOR name IN (...))`。
 #|
-#| `:$on` 是要展开的列（值列），`:$index` 是保持不动的列。两者都不能为空：
+#| 不用 DuckDB 的 `UNPIVOT ... ON ... INTO NAME ... VALUE ...` 语句形式：它
+#| 在 DuckDB 2.x 里不接受 `INCLUDE NULLS`（`Parser Error: syntax error at or
+#| near "NULLS"`），并且默认静默丢掉值为 NULL 的行，与 pandas `melt` 不一致。
+#| `:$keep-nulls` 默认 True（NULL 行保留），`:!keep-nulls` 切回丢 NULL。
+#|
+#| `:$on` 是要展开的列（值列），`:$index` 是保持不动的列。`on` 不能为空：
 #| 全展开没有锚列，得到的 `(name, value)` 行无法回溯到原行，通常不是想要的。
 our sub unpivot-sql(
     Str:D $rel,
     @on,
     @index,
     Str:D $var,
-    Str:D $val
+    Str:D $val,
+    Bool:D :$keep-nulls = True
     --> Str
 ) is export {
     die Duckula::X::Frame.new(reason => 'unpivot needs at least one column to unpivot')
         unless @on.elems;
 
-    my Str $body = 'UNPIVOT (' ~ $rel ~ ') ON ' ~ @on.map({ quote-ident($_) }).join(', ');
-    $body ~= ' INTO NAME ' ~ quote-ident($var) ~ ' VALUE ' ~ quote-ident($val);
-
-    'SELECT * FROM (' ~ $body ~ ') AS __duckula_up';
+    my Str $cols = @on.map({ quote-ident($_) }).join(', ');
+    my Str $nulls = $keep-nulls ?? 'INCLUDE NULLS ' !! '';
+    my Str $sql = 'SELECT * FROM (' ~ $rel ~ ') UNPIVOT ' ~ $nulls
+                ~ '(' ~ quote-ident($val) ~ ' FOR ' ~ quote-ident($var)
+                ~ ' IN (' ~ $cols ~ ')) AS __duckula_up';
+    $sql;
 }
 
 #| 校验 `on` 与 `index` 不重叠 —— UNPIVOT 里同一列不能既展开又保留。

@@ -93,12 +93,19 @@ class Duckula::Frame {
     has @!view-refs = ();
     method view-refs(--> List) { @!view-refs }
 
+    #| `with-row-index` 生成的行号列名。只有被显式标记过的列，`iloc` 才会
+    #| 当作「稳定的行位置」复用；普通数据列恰好叫 `index`/`rn` 时不会被
+    #| 误当作行号（否则会静默按数据值过滤，v0.52.0 修）。
+    has $!row-index-col;
+
     #| 内部构造：允许把已执行好的 Result 一并交进来，避免二次执行。
-    submethod BUILD(:$!session, Str :$relation-sql!, :$result, :$index-cols, :$dtype-meta) {
+    submethod BUILD(:$!session, Str :$relation-sql!, :$result, :$index-cols, :$dtype-meta,
+                    :$row-index-col) {
         $!relation-sql = $relation-sql.trim.subst(/ ';' $ /, '').trim;
         $!result = $result;
         $!index-cols = $index-cols.defined ?? $index-cols.List !! ();
         $!dtype-meta = $dtype-meta.defined ?? $dtype-meta.Hash !! {};
+        $!row-index-col = $row-index-col;
         # 自动从 relation-sql 提取对临时视图的引用（LazyFrame.sql 会把
         # self 替换成 __duckula_view_N）。这些视图在 Frame 活着时不能 DROP。
         @!view-refs = $!relation-sql.match(/"__duckula_view_" \d+/, :global).map({ .Str }).unique.List;
@@ -349,6 +356,7 @@ class Duckula::Frame {
             session    => $!session,
             plan       => plan-source($!relation-sql),
             index-cols => $!index-cols,
+            row-index-col => $!row-index-col,
         );
     }
 
@@ -540,12 +548,14 @@ class Duckula::Frame {
     #| 需要造下游 Frame，但不能 `use Duckula::Frame`（会与 Frame 的
     #| `use Duckula::GroupBy` 形成预编译循环）。有了这个方法，它们只要
     #| `$frame.derived($sql)`，一个类型名都不用写。
-    method derived(Str:D $sql, List :$index-cols, Hash :$dtype-meta --> Duckula::Frame) {
+    method derived(Str:D $sql, List :$index-cols, Hash :$dtype-meta,
+                   :$row-index-col --> Duckula::Frame) {
         Duckula::Frame.new(
             session    => $!session,
             relation-sql => $sql,
             index-cols => $index-cols.defined ?? $index-cols !! $!index-cols,
             dtype-meta => $dtype-meta.defined ?? $dtype-meta !! $!dtype-meta,
+            row-index-col => $row-index-col.defined ?? $row-index-col !! $!row-index-col,
         );
     }
 
@@ -615,7 +625,7 @@ class Duckula::Frame {
         my Bool $replace = $name ∈ self.names.Set;
         self.derived(with-row-index-sql(
             $!relation-sql, $name, :$replace, :$offset,
-        ));
+        ), row-index-col => $name);
     }
 
     #| 索引值对象（v0.28.0）。无参时返回 IndexLabels：有 key 就是 key 列，
@@ -637,12 +647,43 @@ class Duckula::Frame {
     }
 
     #| 按行号取子集。Int / Range / Positional，负数从末尾算。
+    #|
+    #| 只有被 `with-row-index` 标记过的列才当作稳定行号复用；数据里恰好有
+    #| 一列叫 `index`/`rn` 时按位置重新编号 —— 临时行号列只用于过滤，
+    #| 结果里 EXCLUDE 掉（不会多出一列），也不会拿真实数据去过滤。
+    #| 列里根本没有 `name` 时则新增这一列，与 Polars 的 with_row_index 一致。
     method iloc($rows, Str:D :$name = 'index' --> Duckula::Frame) {
-        my $src = $name ∈ self.names.Set
-            ?? self
-            !! self.with-row-index(:$name);
-        check-index-column($name, $src.names, 'iloc');
-        $src.derived(iloc-sql($src.relation-sql, $name, $rows, $src.names.List));
+        my @names = self.names;
+        my Set $has = @names.Set;
+        my Bool $reuse = $!row-index-col.defined
+                       && $!row-index-col eq $name
+                       && $has{$name};
+
+        if !$reuse && !$has{$name} {
+            my $src = self.with-row-index(:$name);
+            return $src.derived(iloc-sql($src.relation-sql, $name, $rows,
+                                         $src.names.List));
+        }
+
+        my Str $key = $reuse ?? $name
+                    !! private-name(@names, '__duckula_iloc_rn');
+        my Str $out = iloc-sql(
+            ($reuse ?? self !! self.with-row-index(:name($key))).relation-sql,
+            $key, $rows, @names, :drop($reuse ?? Str !! $key),
+        );
+
+        Duckula::Frame.new(
+            session       => $!session,
+            relation-sql  => $out,
+            index-cols    => $!index-cols,
+            dtype-meta    => $!dtype-meta,
+            row-index-col => $!row-index-col,
+        );
+    }
+
+    #| 给 collect 出来的 Frame 补上惰性路径记录的行号列标记。
+    method with-row-index-meta(Str:D $name --> Duckula::Frame) {
+        self.derived($!relation-sql, row-index-col => $name);
     }
 
     #| 按列值定位（pandas `.loc` 的单列形态）。多条件可链式。
@@ -712,7 +753,8 @@ class Duckula::Frame {
 
     #| 把若干列声明为逻辑 key（pandas 的 `set_index`）。
     #| 与 pandas 不同：key 列**不从数据里消失**，所以不需要 reset_index 才能取回。
-    method set-index(*@cols, Bool :$append = False --> Duckula::Frame) {
+    method set-index(*@cols, Bool :$append = False, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'set-index');
         my @flat = flatten-args(@cols);
         my @keys = $append ?? (|$!index-cols.List, |@flat) !! @flat;
         check-index-cols(@keys, self.names, 'set-index');
@@ -766,7 +808,8 @@ class Duckula::Frame {
     #| 列名一律过 quote-ident + 白名单（§9.5.3）：
     #|   - quote-ident 保证任何字符都退化成合法标识符；
     #|   - 白名单保证写错的列名当场报错，而不是静默多出一个 NULL 列。
-    method select(*@cols --> Duckula::Frame) {
+    method select(*@cols, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'select');
         my @flat = @cols.elems == 1 && @cols[0] ~~ Positional
             ?? @cols[0].List
             !! @cols.List;
@@ -817,7 +860,8 @@ class Duckula::Frame {
     #|
     #| 片段里的列名是裸写的（这是受信代码入口），但值和语句边界仍然受网关保护：
     #| 不许夹带多条语句，`?` 个数必须与实参一致。
-    multi method filter(Str:D $pred, *@args --> Duckula::Frame) {
+    multi method filter(Str:D $pred, *@args, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'filter');
         check-fragment($pred, :params(@args.elems));
         my Str $p = @args.elems ?? render-bindings($pred, @args) !! $pred;
         self.derived("SELECT * FROM ({$!relation-sql}) AS __duckula_filter "
@@ -906,7 +950,8 @@ class Duckula::Frame {
     #|
     #| 后一个表达式能看到前一个刚加的列 —— 因为每一步都是「新的 SELECT 套在
     #| 上一层外面」，不是同时投影。
-    multi method with-columns(*@exprs --> Duckula::Frame) {
+    multi method with-columns(*@exprs, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'with-columns');
         my @flat = @exprs.elems == 1 && @exprs[0] ~~ Positional
             ?? @exprs[0].List
             !! @exprs.List;
@@ -925,7 +970,8 @@ class Duckula::Frame {
     #|   $df.group-by(col('city').upper.alias('city_up')).agg(col('amount').max);
     #|
     #| 列名（含表达式里引用到的列）一律过白名单，拼错当场报错。
-    multi method group-by(*@keys --> Duckula::GroupBy) {
+    multi method group-by(*@keys, *%extra --> Duckula::GroupBy) {
+        reject-named(%extra, 'group-by');
         my @flat = @keys.elems == 1 && @keys[0] ~~ Positional
             ?? @keys[0].List
             !! @keys.List;
@@ -946,7 +992,8 @@ class Duckula::Frame {
     #|   $df.agg(len().alias('n'), col('amount').sum.alias('total'));
     #|
     #| 内部就是「零个分组键的 group-by」，所以两种写法的语义完全一致。
-    method agg(*@aggs --> Duckula::Frame) {
+    method agg(*@aggs, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'agg');
         Duckula::GroupBy.new(frame => self, keys => ()).agg(|@aggs);
     }
 
@@ -1057,7 +1104,8 @@ class Duckula::Frame {
     #|
     #| 只认同会话的 Frame 拼接：跨会话拼出来的 SQL 会在错误的连接上执行，
     #| 结果要么报错要么含糊，不如在这里拦住。
-    multi method concat(*@others, Bool :$strict = False --> Duckula::Frame) {
+    multi method concat(*@others, Bool :$strict = False, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'concat');
         my @flat = flatten-args(@others);
         die Duckula::X::Frame.new(
             reason => 'concat needs at least one other frame'
@@ -1094,7 +1142,8 @@ class Duckula::Frame {
     #|
     #| `first` / `last` / `none` 都**保持输入行序**：SQL 没有天然行序，所以
     #| 先钉扫描序行号、去重后再按它排回来（`Duckula::Clean::unique-sql`）。
-    multi method unique(*@subset, Str :$keep = 'first' --> Duckula::Frame) {
+    multi method unique(*@subset, Str :$keep = 'first', *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'unique');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
         need-cols(@cols, @names, 'unique');
@@ -1134,7 +1183,8 @@ class Duckula::Frame {
     #|
     #| 未改名的列原样保留。新名撞上「没被换走的已有列」直接报错 —— 否则会
     #| 产出两列同名，之后按名取值只拿得到前一个。
-    multi method rename(*@maps, Bool :$strict = True --> Duckula::Frame) {
+    multi method rename(*@maps, Bool :$strict = True, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'rename');
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
         my @items = rename-items(self.names, $map, :$strict);
         my $f = self.derived('SELECT ' ~ @items.join(', ')
@@ -1159,7 +1209,8 @@ class Duckula::Frame {
     #|   $df.drop(<tmp raw>);
     #|
     #| 想把列删光会报错 —— 零列的 Frame 之后什么都做不了，这通常是笔误。
-    multi method drop(*@cols --> Duckula::Frame) {
+    multi method drop(*@cols, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'drop');
         my @dropped = flatten-args(@cols);
         my @items = drop-items(self.names, @dropped);
         my $f = self.derived('SELECT ' ~ @items.join(', ')
@@ -1177,7 +1228,8 @@ class Duckula::Frame {
     #|   $df.drop-nulls;                        # 任一列为空就丢
     #|   $df.drop-nulls(<city amount>);         # 只看这两列
     #|   $df.drop-nulls(:how<all>);             # 所有列都空才丢
-    multi method drop-nulls(*@subset, Str :$how = 'any' --> Duckula::Frame) {
+    multi method drop-nulls(*@subset, Str :$how = 'any', *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'drop-nulls');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
         need-cols(@cols, @names, 'drop-nulls');
@@ -1203,7 +1255,8 @@ class Duckula::Frame {
     #| （`gist` / `rows` / `collect`）时才出现。因此**整帧填同一个值只在列类型
     #| 相容时成立**：`fill-nulls(:value(0))` 碰上 VARCHAR 列会被拒绝，混合类型
     #| 请指定列子集。
-    multi method fill-nulls(*@subset, :$value, Str :$strategy --> Duckula::Frame) {
+    multi method fill-nulls(*@subset, :$value, Str :$strategy, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'fill-nulls');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
         need-cols(@cols, @names, 'fill-nulls');
@@ -1245,7 +1298,8 @@ class Duckula::Frame {
     #| 没提到的列原样保留。类型名过白名单（见 `Duckula::Clean::check-type-name`）：
     #| `CAST(x AS ...)` 里的类型不能参数绑定，只能拼文本，所以必须校验。
     #| 表达式级的转换用 `col('x').cast('BIGINT')`。
-    multi method cast(*@maps, Bool :$strict = False --> Duckula::Frame) {
+    multi method cast(*@maps, Bool :$strict = False, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'cast');
         my @names = self.names;
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
         my @pairs = as-pairs($map, 'cast');
@@ -1277,7 +1331,8 @@ class Duckula::Frame {
     }
 
     #| pandas 的拼法；语义与 cast 完全一致。
-    multi method astype(*@maps, Bool :$strict = False --> Duckula::Frame) {
+    multi method astype(*@maps, Bool :$strict = False, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'astype');
         self.cast(|@maps, :$strict);
     }
 
@@ -1289,7 +1344,8 @@ class Duckula::Frame {
     #|
     #| 默认把空列表与 NULL 各替换成 `[NULL]` 再展开，保留一行 NULL —— 与
     #| pandas / Polars 一致。展开列保持原名，之后还能继续 filter / select。
-    multi method explode(*@cols, Bool :$keep-empty = True --> Duckula::Frame) {
+    multi method explode(*@cols, Bool :$keep-empty = True, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'explode');
         my @names = self.names;
         my @items = explode-items(@names, flatten-args(@cols), :$keep-empty);
 
@@ -1304,8 +1360,13 @@ class Duckula::Frame {
     #|
     #| `on` 是要展开的值列，`index` 是保持不动的锚列。新列名撞上已有列时
     #| 自动加下划线（和辅助列同一套规则），不会静默覆盖。
+    #|
+    #| 值为 NULL 的行默认保留（`INCLUDE NULLS`，与 pandas `melt` 一致）；
+    #| `:!keep-nulls` 切回丢 NULL 的旧行为。
     multi method unpivot(*@on, :$index, Str :$variable-name = 'variable',
-                         Str :$value-name = 'value' --> Duckula::Frame) {
+                         Str :$value-name = 'value',
+                         Bool :$keep-nulls = True, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'unpivot');
         my @names = self.names;
         my @idx = $index.defined ?? flatten-args(($index,)) !! ();
         my @uncols = flatten-args(@on);
@@ -1315,7 +1376,7 @@ class Duckula::Frame {
         my Str $var = private-name(@names, $variable-name);
         my Str $val = private-name(@names, $value-name);
 
-        self.derived(unpivot-sql($!relation-sql, @uncols, @idx, $var, $val));
+        self.derived(unpivot-sql($!relation-sql, @uncols, @idx, $var, $val, :$keep-nulls));
     }
 
     #| 长表转宽表（pandas 的 `pivot_table` / Polars 的 `pivot`）。
@@ -1658,18 +1719,21 @@ class Duckula::Frame {
     }
 
     #| 条件为真的位置保留原值，其余替换为 `$other`（默认 NULL）。
-    method where($cond, $other = Any, *@args --> Duckula::Frame) {
+    method where($cond, $other = Any, *@args, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'where');
         self!fill-frame($cond, $other, @args, :!mask);
     }
 
     #| 条件为真的位置替换为 `$other`，其余保留原值。
-    method mask($cond, $other = Any, *@args --> Duckula::Frame) {
+    method mask($cond, $other = Any, *@args, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'mask');
         self!fill-frame($cond, $other, @args, :mask);
     }
 
     #| pandas 的 `query`：就是 SQL 片段过滤，`and/or/not` 都能用；
     #| 值走 `?` 绑定（`$df.query('amount > ?', 100)`）。
-    method query(Str:D $expr, *@args --> Duckula::Frame) {
+    method query(Str:D $expr, *@args, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'query');
         self.filter($expr, |@args);
     }
 

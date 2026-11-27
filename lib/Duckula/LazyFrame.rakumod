@@ -45,22 +45,28 @@ class Duckula::LazyFrame {
     has @!names-cache;
     has Bool $!names-known = False;
 
+    #| `with-row-index` 生成的行号列名（语义见 `Frame` 的同名属性）。
+    has $!row-index-col;
+
     # 私有属性不会被默认 BUILD 从 .new 的具名参数里填，必须自己接一下。
-    submethod BUILD(:$!session!, :$!plan!, :$index-cols, :$dtype-meta) {
+    submethod BUILD(:$!session!, :$!plan!, :$index-cols, :$dtype-meta,
+                    :$row-index-col) {
         $!index-cols = $index-cols.defined ?? $index-cols.List !! ();
         $!dtype-meta = $dtype-meta.defined ?? $dtype-meta.Hash !! {};
+        $!row-index-col = $row-index-col;
     }
 
     #| 已经收集好的 `Frame`（`collect` 的产物），只用来避免重复执行。
     method lazy(--> Duckula::LazyFrame) { self }
 
     method !derive(Duckula::Plan:D $p, List :$index-cols,
-                   Hash :$dtype-meta --> Duckula::LazyFrame) {
+                   Hash :$dtype-meta, :$row-index-col --> Duckula::LazyFrame) {
         Duckula::LazyFrame.new(
             session    => $!session,
             plan       => $p,
             index-cols => $index-cols.defined ?? $index-cols !! $!index-cols,
             dtype-meta => $dtype-meta.defined ?? $dtype-meta !! $!dtype-meta,
+            row-index-col => $row-index-col.defined ?? $row-index-col !! $!row-index-col,
         );
     }
 
@@ -94,6 +100,7 @@ class Duckula::LazyFrame {
             !! $!session.sql($sql);
         $f = $f.set-index($!index-cols.List) if $!index-cols.elems;
         $f = $f.with-dtype-meta($!dtype-meta) if $!dtype-meta.elems;
+        $f = $f.with-row-index-meta($!row-index-col) if $!row-index-col.defined;
         $f;
     }
 
@@ -232,13 +239,15 @@ class Duckula::LazyFrame {
         self!derive(plan-filter($!plan, $pred.render));
     }
 
-    multi method filter(Str:D $pred, *@args --> Duckula::LazyFrame) {
+    multi method filter(Str:D $pred, *@args, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'filter');
         check-fragment($pred, :params(@args.elems));
         self!derive(plan-filter($!plan, $pred, |@args));
     }
 
     #| pandas 风格别名：与 filter(Str) 完全同义。
-    method query(Str:D $expr, *@args --> Duckula::LazyFrame) {
+    method query(Str:D $expr, *@args, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'query');
         self.filter($expr, |@args);
     }
 
@@ -253,7 +262,7 @@ class Duckula::LazyFrame {
         self!derive(plan-project(
             $!plan,
             items => ($head, row-index-expr(:$offset) ~ ' AS ' ~ $q),
-        ));
+        ), row-index-col => $name);
     }
 
     multi method index(--> Duckula::IndexLabels) {
@@ -271,13 +280,35 @@ class Duckula::LazyFrame {
         $src.collect.column($name);
     }
 
+    #| 按行号取子集（语义见 `Frame.iloc`）。只有被 `with-row-index` 标记过
+    #| 的列才复用；数据里恰好同名的列按位置重新编号，临时行号列过滤后
+    #| EXCLUDE 掉，不会在结果里多出一列。
     method iloc($rows, Str:D :$name = 'index' --> Duckula::LazyFrame) {
-        my $src = $name ∈ self.names.Set
-            ?? self
-            !! self.with-row-index(:$name);
-        check-index-column($name, $src.names, 'iloc');
-        my ($sql, $params) = $src!compiled;
-        $src!derive(plan-source(iloc-sql($sql, $name, $rows, $src.names.List), |$params));
+        my @names = self.names;
+        my Set $has = @names.Set;
+        my Bool $reuse = $!row-index-col.defined
+                       && $!row-index-col eq $name
+                       && $has{$name};
+
+        if !$reuse && !$has{$name} {
+            my $src = self.with-row-index(:$name);
+            my ($sql, $params) = $src!compiled;
+            return $src!derive(plan-source(
+                iloc-sql($sql, $name, $rows, $src.names.List), |$params));
+        }
+
+        my Str $key = $reuse ?? $name
+                    !! private-name(@names, '__duckula_iloc_rn');
+        my $plan-src = $reuse ?? self !! self.with-row-index(:name($key));
+        my ($sql, $params) = $plan-src!compiled;
+        Duckula::LazyFrame.new(
+            session       => $!session,
+            plan          => plan-source(iloc-sql(
+                $sql, $key, $rows, @names, :drop($reuse ?? Str !! $key)), |$params),
+            index-cols    => $!index-cols,
+            dtype-meta    => $!dtype-meta,
+            row-index-col => $!row-index-col,
+        );
     }
 
     multi method loc(Str:D $col, $value --> Duckula::LazyFrame) {
@@ -338,7 +369,8 @@ class Duckula::LazyFrame {
     # ---------------------------------------------------------------- 声明式 key 索引
     # 与 eager 同语义：key 清单是元数据，不进 Plan 树；collect 时贴回 Frame。
 
-    method set-index(*@cols, Bool :$append = False --> Duckula::LazyFrame) {
+    method set-index(*@cols, Bool :$append = False, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'set-index');
         my @flat = flatten-args(@cols);
         my @keys = $append ?? (|$!index-cols.List, |@flat) !! @flat;
         check-index-cols(@keys, self.names, 'set-index');
@@ -381,7 +413,8 @@ class Duckula::LazyFrame {
     }
 
     #| 投影。列名过白名单。
-    method select(*@cols --> Duckula::LazyFrame) {
+    method select(*@cols, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'select');
         my @flat = @cols.elems == 1 && @cols[0] ~~ Positional
             ?? @cols[0].List
             !! @cols.List;
@@ -454,7 +487,8 @@ class Duckula::LazyFrame {
         ));
     }
 
-    multi method with-columns(*@exprs --> Duckula::LazyFrame) {
+    multi method with-columns(*@exprs, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'with-columns');
         my @flat = @exprs.elems == 1 && @exprs[0] ~~ Positional
             ?? @exprs[0].List
             !! @exprs.List;
@@ -468,7 +502,8 @@ class Duckula::LazyFrame {
 
     #| 分组，返回中间对象（和 eager 路径是同一个类）。
     #| `GroupBy.agg` 会调我们的 `agg-from-spec`，于是聚合也进计划树。
-    method group-by(*@keys --> Duckula::GroupBy) {
+    method group-by(*@keys, *%extra --> Duckula::GroupBy) {
+        reject-named(%extra, 'group-by');
         my @flat = @keys.elems == 1 && @keys[0] ~~ Positional
             ?? @keys[0].List
             !! @keys.List;
@@ -484,7 +519,8 @@ class Duckula::LazyFrame {
         Duckula::GroupBy.new(frame => self, keys => @exprs);
     }
 
-    method agg(*@aggs --> Duckula::LazyFrame) {
+    method agg(*@aggs, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'agg');
         Duckula::GroupBy.new(frame => self, keys => ()).agg(|@aggs);
     }
 
@@ -531,6 +567,7 @@ class Duckula::LazyFrame {
         my Str $rn = '__duckula_rn';
         $rn ~= '_' while $rn ∈ $known;
         my Str $cnt = $rn ~ '_n';
+        $cnt ~= '_' while $cnt ∈ $known;
 
         my Str $tail =
             'SELECT * EXCLUDE (' ~ quote-ident($rn) ~ ', ' ~ quote-ident($cnt) ~ ') '
@@ -577,7 +614,8 @@ class Duckula::LazyFrame {
     #     照样保留（子查询 SQL 总在外层子句之前）。
 
     #| 纵向拼接（同 `Frame.concat`，右侧可以混用 Frame 与 LazyFrame）。
-    multi method concat(*@others, Bool :$strict = False --> Duckula::LazyFrame) {
+    multi method concat(*@others, Bool :$strict = False, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'concat');
         my @flat = flatten-args(@others);
         die Duckula::X::Frame.new(
             reason => 'concat needs at least one other frame'
@@ -621,7 +659,8 @@ class Duckula::LazyFrame {
     }
 
     #| 去重（语义见 `Frame.unique`）。
-    multi method unique(*@subset, Str :$keep = 'first' --> Duckula::LazyFrame) {
+    multi method unique(*@subset, Str :$keep = 'first', *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'unique');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
         need-cols(@cols, @names, 'unique');
@@ -649,7 +688,8 @@ class Duckula::LazyFrame {
     }
 
     #| 改列名（语义见 `Frame.rename`）。进计划树，所以后面接 filter 能合并。
-    multi method rename(*@maps, Bool :$strict = True --> Duckula::LazyFrame) {
+    multi method rename(*@maps, Bool :$strict = True, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'rename');
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
         my $f = self!derive(plan-project(
             $!plan,
@@ -669,7 +709,8 @@ class Duckula::LazyFrame {
     }
 
     #| 删列（语义见 `Frame.drop`）。
-    multi method drop(*@cols --> Duckula::LazyFrame) {
+    multi method drop(*@cols, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'drop');
         my @dropped = flatten-args(@cols);
         my $f = self!derive(plan-project(
             $!plan,
@@ -683,7 +724,8 @@ class Duckula::LazyFrame {
     }
 
     #| 删掉含空值的行（语义见 `Frame.drop-nulls`）。这就是一个过滤，能合并。
-    multi method drop-nulls(*@subset, Str :$how = 'any' --> Duckula::LazyFrame) {
+    multi method drop-nulls(*@subset, Str :$how = 'any', *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'drop-nulls');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
         need-cols(@cols, @names, 'drop-nulls');
@@ -692,7 +734,8 @@ class Duckula::LazyFrame {
     }
 
     #| 填空值（语义见 `Frame.fill-nulls`）。
-    multi method fill-nulls(*@subset, :$value, Str :$strategy --> Duckula::LazyFrame) {
+    multi method fill-nulls(*@subset, :$value, Str :$strategy, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'fill-nulls');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
         need-cols(@cols, @names, 'fill-nulls');
@@ -721,7 +764,8 @@ class Duckula::LazyFrame {
     }
 
     #| 改列类型（语义见 `Frame.cast`）。
-    multi method cast(*@maps, Bool :$strict = False --> Duckula::LazyFrame) {
+    multi method cast(*@maps, Bool :$strict = False, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'cast');
         my @names = self.names;
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
         my @pairs = as-pairs($map, 'cast');
@@ -751,7 +795,8 @@ class Duckula::LazyFrame {
     }
 
     #| pandas 的拼法；语义与 cast 一致。
-    multi method astype(*@maps, Bool :$strict = False --> Duckula::LazyFrame) {
+    multi method astype(*@maps, Bool :$strict = False, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'astype');
         self.cast(|@maps, :$strict);
     }
 
@@ -774,7 +819,8 @@ class Duckula::LazyFrame {
     }
 
     #| 展开列表列（语义见 `Frame.explode`）。unnest 是合法投影，进计划树。
-    multi method explode(*@cols, Bool :$keep-empty = True --> Duckula::LazyFrame) {
+    multi method explode(*@cols, Bool :$keep-empty = True, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'explode');
         my @names = self.names;
         my @items = explode-items(@names, flatten-args(@cols), :$keep-empty);
         self!derive(plan-project($!plan, items => @items.List));
@@ -782,7 +828,9 @@ class Duckula::LazyFrame {
 
     #| 宽转长（语义见 `Frame.unpivot`）。UNPIVOT 是表函数，断成 Source 节点。
     multi method unpivot(*@on, :$index, Str :$variable-name = 'variable',
-                         Str :$value-name = 'value' --> Duckula::LazyFrame) {
+                         Str :$value-name = 'value',
+                         Bool :$keep-nulls = True, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'unpivot');
         my @names = self.names;
         my @idx = $index.defined ?? flatten-args(($index,)) !! ();
         my @uncols = flatten-args(@on);
@@ -794,7 +842,7 @@ class Duckula::LazyFrame {
 
         my ($sql, $params) = self!compiled;
         self!derive(plan-source(
-            unpivot-sql($sql, @uncols, @idx, $var, $val), |$params.List
+            unpivot-sql($sql, @uncols, @idx, $var, $val, :$keep-nulls), |$params.List
         ));
     }
 

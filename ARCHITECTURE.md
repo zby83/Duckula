@@ -3229,6 +3229,113 @@ N 次就攒 N 张表**：临时表只能随连接关闭消失，`drop-views` 也
 
 ---
 
+### 8.61 v0.52.0 加固：把"静默出错"改成当场报错（v0.52.0）
+
+这一版没有新算子，只有一批"以前会悄悄给错结果"的口子。共同的原则是：
+**能算对就算对，算不对就 die**，不留"看起来成功、其实是另一种语义"的路径。
+
+#### 1. `iloc` 不再把同名数据列当成行号
+
+`With-row-index` 产出的行号列，与用户数据列在名字上无法区分 —— 以前
+`iloc` 只按名字判断，于是 `select 1 as id, 9 as index` 这种表 `iloc(0)`
+会把真实列 `index` 当行号 EXCLUDE 掉、并另造一列行号。现在：
+
+- 只有 `with-row-index` **标记过**的列（`Frame` / `LazyFrame` 新增
+  `$!row-index-col`，`derived` / `collect` 沿计划树传递）才当稳定行号；
+- 名字撞上普通数据列时，改用临时列 `__duckula_iloc_rn`（`private-name`
+  逐次加下划线避让），`Index.iloc-sql` 新增 `:$drop`，把临时列与行号列一起
+  写进最终 `SELECT * EXCLUDE (...)`，**不泄漏到输出**，也不改写调用者的
+  `row-index-col` 元数据；
+- `:name` 指向未被标记的同名列同样按"数据列"处理，元数据只由
+  `with-row-index` / `index` 设置。
+
+三分支实现见 `lib/Duckula/Frame.rakumod` 的 `iloc` 与
+`lib/Duckula/LazyFrame.rakumod` 的同名方法（新列 / 复用标记列 / 同名数据列）。
+
+#### 2. `unpivot` 默认保留 NULL 行
+
+旧写法 `UNPIVOT (rel) ON a, b INTO NAME n VALUE v` 有两个问题：在 DuckDB
+2.0.0 里直接报 `Parser Error: syntax error at or near "ON"`，而且它的语义是
+**静默丢 NULL 行** —— 与 pandas `melt` 不一致。现在 `Reshape.unpivot-sql`
+改成标准表因子写法：
+
+    SELECT * FROM (rel)
+    UNPIVOT [INCLUDE NULLS] (value FOR variable IN (a, b)) AS __duckula_up
+
+`Frame` / `LazyFrame` 的 `unpivot` 新增 `Bool :$keep-nulls = True`，`:!keep-nulls`
+才回到旧行为。注意列名仍走 `private-name` 避让，撞名不会覆盖。
+
+#### 3. `merge-asof` 的时间键按毫秒算距离
+
+`:tolerance` 以前拼 `INTERVAL n seconds`，再套 `abs(...)` 算距离。DuckDB
+2.0.0 拒绝 `abs(INTERVAL)`：
+
+    Binder Error: No function matches the given name and argument types 'abs(INTERVAL)'
+
+于是时间键 + `:tolerance` 的组合必然报错。现在 `AsOf.asof-tolerance-sql`
+对时间类型写 `sql-literal($tolerance * 1000)`（毫秒整数），
+`asof-layout` 的距离表达式改成
+`abs(epoch_ms(l.key) - epoch_ms(r.key))`；非时间键仍是 `abs(l - r)`。
+`asof-tolerance-sql` 的 `$dtype` 参数决定走哪条。
+
+#### 4. `sql-literal(DateTime)` 保留微秒
+
+以前只格式化到整秒，`.123456` 被截成 `.000000`：`filter(col('t') == $dt)`
+得到 0 行，而走 `?` 绑定的同一条条件却能命中 —— 同一个条件两种结果。现在
+按 `whole-second` + `Rat` 小数部分拼出 6 位小数（`.500000` 也补齐 6 位，
+整秒不写小数点）。已知取舍：`.9999995` 以上的四舍五入会被 clamp 到
+`.999999`，不跨秒进位（差值 < 1µs，DuckDB 的 TIMESTAMP 也存不下）。
+
+#### 5. `read-arrow` 显式 `:name` 不再静默覆盖
+
+`read-arrow($path, :name<raw>)` 以前无条件 `CREATE OR REPLACE`，把用户
+同名的表/视图覆盖掉。现在先用 `duckdb_tables()` / `duckdb_views()` 查名
+（`ArrowRead.object-exists`），撞上就 die `Duckula::X::Frame`：
+
+    read-arrow: object 'raw' already exists in this connection;
+    choose a different :name (read-arrow no longer silently replaces it)
+
+自动派生的表名不受影响（指纹命名，见 §8.60）。
+
+#### 6. Arrow 缓存指纹加 ctime
+
+`file-fingerprint` 以前是「绝对路径 + 大小 + mtime」。`rsync -t` / `cp -p` /
+`Copy-Item` 这类保留 mtime 的覆盖会让"新内容 + 旧 mtime"命中旧缓存，读到
+上一版数据。现在把 `$io.changed`（ctime）也编进键：POSIX 上写内容必然刷新
+ctime，mtime 被还原也不影响。
+
+注意：Windows 上 `.changed` 与 `.modified` 同步刷新（`spurt` / `.copy` 都会
+同时改两者），所以"同大小同 mtime 不同内容"的回归用例在 Windows 上造不出
+来；`t/20` 用"改写后指纹变、重解"覆盖主路径，ctime 部分靠代码审查。
+
+#### 7. `read-excel` 原生失败时退回纯 Raku
+
+原生 `read_xlsx` 的类型推断在"首格空、后续是字符串"的表上会报
+`Could not convert string ... to DOUBLE`，整次读取失败。`Session.read-excel`
+现在先 `try` 原生路径，拿不到 `Frame` 就退回 `Duckula::ExcelRead::read-excel`
+（纯 Raku 解析，类型按字符串判断）。
+
+#### 8. 未知命名参数不再被 `*@` 静默吞掉
+
+Raku 的 method 签名只收 `*@` 时，多余的命名参数会被 slurpy **静默丢弃**：
+`$df.select('a', :bogus<1>)` 以前照常返回。`Clean.reject-named` 收口后，
+公开算子统一 `*@..., *%extra --> 返回类型`，首行调
+`reject-named(%extra, '方法名')`，报：
+
+    select: unknown named argument(s): bogus
+
+覆盖 `Frame` / `LazyFrame` 的 `set-index`、`select`、`filter`、`with-columns`、
+`group-by`、`agg`、`concat`、`unique`、`rename`、`drop`、`drop-nulls`、
+`fill-nulls`、`cast`、`astype`、`explode`、`unpivot`、`where`、`mask`、`query`，
+`GroupBy` 的 `spec` / `agg` / `transform`，以及 `Series` 的 `where` / `mask` /
+`isin`。Raku 的返回类型必须留在参数表末尾（`*%extra --> Duckula::Frame`），
+写成 `--> T, *%extra` 会报 `Malformed return value` —— 批量改签名时要盯住。
+
+测试：`t/50-v0520-hardening.rakutest` 26 项（unpivot 5 + asof 4 +
+sql-literal 5 + read-arrow 4 + reject-named 8），全套 51 文件 **1755 项**。
+
+---
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /

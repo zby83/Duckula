@@ -77,14 +77,27 @@ multi sub sql-literal(Date:D $value --> Str) is export {
              ~ $value.day.fmt('%02d') ~ "'";
 }
 
+#| 时间戳字面量：保留微秒（DuckDB TIMESTAMP 的精度）。
+#|
+#| 以前只格式化到整秒，`.123456` 会被静默截成 `.000000`，于是
+#| `filter('t = ?', $dt)` 这类最自然的写法会得到 0 行（而 Session 的
+#| 绑定路径保留完整精度）—— 同一个条件两种结果。
 multi sub sql-literal(DateTime:D $value --> Str) is export {
     my $utc = $value.utc;
+    # Rakudo 的 `DateTime.second` 是「分钟内的秒数」，带小数（Rat）；
+    # 整秒用 `whole-second`，小数部分就是两者之差。
+    my Int $sec = $utc.whole-second.Int;
+    my Int $us = (($utc.second - $sec) * 1_000_000).round.Int;
+    # .9999995 以上四舍五入会进位到 1 秒；这里封顶到 999999 微秒，
+    # 避免跨秒进位还要处理分/时/日的级联（差值 < 1µs，DuckDB 也存不下）。
+    $us = 999_999 if $us > 999_999;
+    my Str $frac = $us > 0 ?? '.' ~ $us.fmt('%06d') !! '';
     "TIMESTAMP '" ~ $utc.year.fmt('%04d') ~ '-'
                   ~ $utc.month.fmt('%02d') ~ '-'
                   ~ $utc.day.fmt('%02d') ~ ' '
                   ~ $utc.hour.fmt('%02d') ~ ':'
                   ~ $utc.minute.fmt('%02d') ~ ':'
-                  ~ $utc.second.Int.fmt('%02d') ~ "'";
+                  ~ $sec.fmt('%02d') ~ $frac ~ "'";
 }
 
 multi sub sql-literal(Positional:D $value --> Str) is export {

@@ -528,7 +528,8 @@ class Duckula::Series does Iterable {
     #| 条件替换（pandas 的 `Series.where`）：cond 为 True 保留原值，
     #| 否则换成 `$other`（默认 NULL）。NULL 条件按 False 处理。
     #| cond 可以是 Expr、同来源的布尔 Series，或带 `?` 绑定的 SQL 片段。
-    method where($cond, $other = Any, *@args --> Duckula::Series) {
+    method where($cond, $other = Any, *@args, *%extra --> Duckula::Series) {
+        reject-named(%extra, 'where');
         my Str $c;
         my Set $cols;
         if is-series($cond) {
@@ -548,7 +549,8 @@ class Duckula::Series does Iterable {
     }
 
     #| `mask` 与 `where` 相反：cond 为 True 时替换，否则保留原值。
-    method mask($cond, $other = Any, *@args --> Duckula::Series) {
+    method mask($cond, $other = Any, *@args, *%extra --> Duckula::Series) {
+        reject-named(%extra, 'mask');
         my Str $c;
         my Set $cols;
         if is-series($cond) {
@@ -648,7 +650,8 @@ class Duckula::Series does Iterable {
 
     #| `s.isin(1, 3)` / `s.isin([1,3])`：DuckDB 的 `IN (...)`。
     #| 空集合恒假 —— SQL 的 `IN ()` 不合法，写成 `false` 字面量。
-    method isin(*@vals --> Duckula::Series) {
+    method isin(*@vals, *%extra --> Duckula::Series) {
+        reject-named(%extra, 'isin');
         my @flat = @vals.elems == 1 && @vals[0] ~~ Positional
             ?? @vals[0].List !! @vals.List;
         my Str $sql = @flat.elems
