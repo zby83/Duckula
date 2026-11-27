@@ -121,3 +121,169 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 | 0.51.3 | 输入临时表按指纹复用（§8.60） | 同一文件重复读复用同一张临时表（表名由路径+大小+mtime 派生，引擎/reader 进键），会话内不再累积表；新增 `tools/run-tests.raku` 与 `t/49` |
 | 0.52.0 | 静默出错收口（§8.61） | iloc 不再把同名数据列当行号；unpivot 默认保留 NULL 行；asof 时间键容差改毫秒；sql-literal 保留微秒；read-arrow `:name` 撞名报错；缓存指纹加 ctime；Excel 原生失败兜底；未知命名参数报错 |
 | 0.52.1 | 入口补齐 + Excel 兜底回归（§8.61.9） | Session.sql / Session.execute、LazyFrame.sql、resample().agg、Expr 的 over / cum-* / shift / diff / rank / rolling-* 共 14 处补 reject-named；read-excel 兜底用 write-xlsx 造夹具锁住 |
+
+更早的 0.1.0–0.37.0 见 README「状态」段。**明确不要动的**：
+
+- 算子层（filter / join / groupby 一律翻译成 SQL 交给 DuckDB，别在 Raku 里重写）；
+- `Series.sum / min / max / mean / count` 走 `ColumnView`（0.43 的下推试过，
+  0.45 因类型语义回退，见 §8.50）；
+- `Arrow.from-frame` 的**独立** query（它必须拥有自己的 Result，`free` 才安全）。
+
+---
+
+## 3. 待办（建议顺序）
+
+### P1：WSL moar-2026.11 的 `t/40-ipc-bounds` 段错误（已关闭：未复现）
+
+2026-11-26 在 FedoraLinux-45 / moar-2026.11 / v0.51.1 上跑 `t/40`：**6/6 全
+ok**，进程正常退出，旧的段错误没能复现。当时记录的两个可能（越界读被新版
+抓出 / MoarVM 回归）都无从验证；**不要再盲改代码**。要做的是：每次发版在
+WSL 里把全套跑一遍，哪次复现了再按现场查。
+
+WSL 里同步并复跑（`~/duckula` 目前停在 8eac01b，需要的话先
+`git -C ~/duckula fetch && git -C ~/duckula reset --hard origin/master`）：
+
+```bash
+wsl -d FedoraLinux-45 -e bash -lc 'cd ~/duckula && ~/.rakubrew/versions/moar-2026.11/bin/raku tools/run-tests.raku'
+```
+
+### P1.5：CI 接线
+
+仓库里已有 `.github/workflows/ci.yml`（镜像用）。Gitee 的流水线要在 Gitee Go
+界面里配置，读的是仓库根的 `.workflow/` 目录；当前只提供可执行的
+`tools/run-tests.raku`，**Gitee Go 配置尚未提交**，接的时候照 `.github` 那份
+改路径即可。
+
+### P2：两个设计取舍（不是 bug）
+
+- `Series` 聚合是否重新下推（§8.50 的取舍：要重做需先对齐 DECIMAL、空值、
+  额外查询三件事）；
+- `Arrow::IPC` 的长期边界（§8.58 末节）：目前保留为独立包 —— 离线/无 arrow
+  扩展时是唯一读写路径，Rakuish 也直接依赖它，且它零依赖。即便本机现在
+  arrow 扩展可用，也不建议并回 Duckula（会让 Rakuish 反向依赖 Duckula）。
+
+### 已完成的验证（0.51.1）
+
+原生 `to-arrow-ipc` 写读往返、`write-ipc(:format<stream>)` 的格式语义、
+Raku 解码器读原生文件（可空布尔/LIST）—— 都在 `t/48` 最后几条，无扩展时
+自动 skip。原生 IPC 的临时视图命名回归在 `t/48` 末尾 3 项（0.51.2）。
+
+### 已记录、但决定不"修"的格式限制（§8.59）
+
+- xlsx 数值单元格是 IEEE double：`9007199254740993::BIGINT` 两种写入路径
+  读回都是 `9007199254740992`，这是文件格式决定的，要保真只能写文本。
+- 尾部全 NULL 行在 xlsx 里按"数据结束"处理，两种写、两种读都会少这一行。
+- 这两条再遇到时**不要再当 bug 修**，要么改文档、要么另立 `:as-text` 选项
+  （会改变列类型，需要单独设计）。
+
+---
+
+## 4. 踩过的坑（省你半小时起步）
+
+- **`CATCH` 块自身的值是 `Nil`**，写在方法末尾会让方法静默返回 `Nil`
+  （症状：`.column('a').add(...)` 变成 `Nil` 而不报错）。必须显式 `return`。
+- **`ColumnView` 对 HUGEINT / DECIMAL 返回十进制字符串**（DB::DuckDB 1.4.1
+  实测）：`(-1)::HUGEINT` 的 `at(0)` / `to-list[0]` 都是 `"-1"`。
+  类型还原必须过 `Duckula::Decode`，别直接透传。§8.44 旧结论已作废。
+- **`DB_DUCKDB_NO_COLUMN_VIEW=1`** 会整体关掉 ColumnView，`Frame` 退回
+  `$res.arrays`（大量 bug 只在某一条路径上出现时，先查这个环境变量）。
+- **`Frame` 的 Result 不能和 `Arrow` 共享**：`Arrow.free` 会释放它，共享会让
+  Frame 悬空（0.45.0 试过，`t/13` 第 74 行立刻挂）。
+- **别把"读旧数据"归因于驱动缓存**。0.51.2 用 `Session.sql` 复验过：同一条
+  SQL 在 `insert` 前后、视图 `CREATE OR REPLACE` 前后都会重新执行，`DROP VIEW`
+  后直接报 `Catalog Error`；`Session.sql` 没有 Result 缓存。看到旧结果先查是不是
+  还有活的 `Frame` / `DB::DuckDB::Result` 绑着旧计划（他们本来就该持有当时的
+  计划）。验证视图是否删掉用 `duckdb_views()`，别靠重复 SQL。
+- **原生 IPC 的临时视图名不能按 Session 生成**：0.51.2 起用进程级自增
+  `__duckula_ipc_<n>`（`Frame.rakumod` 的 `$IPC-VIEW-SEQ`）。按 Session 命名时
+  同一会话连续/并发调用会撞 `CREATE TEMP VIEW`，崩溃残留也会挡住下一次。
+- **输入临时表名由「指纹」派生，不是每读一次自增**（0.51.3 起）。`read-arrow`
+  的键是 `arrow:<engine>:<绝对路径|大小|mtime>`，`read-excel` 还带
+  `sheet|header|all-varchar` 和 `python`/`raku` reader。同一文件重复读是
+  `CREATE OR REPLACE` 同一张表（旧 Frame 仍能读旧内容，因为它的 SQL 早生成了）；
+  文件被改写则指纹变、换新表。映射表在模块级 `%INPUT-TABLE-NAMES`，赋值必须用
+  `//=` —— 写成 `%h{$k} // $expr` 是"取值"，不会写回，症状是每次读都建新表。
+  引擎也进键是故意的：native 与纯 Raku 的 INTERVAL 类型映射不同，混用会掩盖
+  差异（`t/17` 的 native vs 兜底对比要的是两张表）。
+- **`drop-views` 默认保护活对象引用的视图**，要全清得 `:force`。保护靠视图名
+  引用计数，而计数在 `DESTROY` 里归还 —— Rakudo 普通对象常常到进程退出才
+  finalize，所以默认保护可能"多保护一段时间"，这是有意为之（见 §8.57）。
+- **`LEAVE` 是块级 phaser**：方法前面提前 `die` 时，LEAVE 里引用的变量可能还是
+  `Any`（如 `LEAVE $a.free`），会顶掉真正的错误。释放动作要加 `.defined` 守卫。
+- **`submethod DESTROY` 不保证运行期触发**：Rakudo 普通对象通常在进程退出时
+  才 finalize，别把资源回收建在 DESTROY 上（视图引用计数只用于"保护"，不用于
+  精确清理）。
+- **Appender 从 `conn.appender($table)` 开**，不要自己
+  `Appender.open(conn, ...)`（handle 类型不对，0.48.1 的修正）。
+- **`Compress::Zlib::Raw` 是编译期硬依赖**：没装它，`use Duckula` 直接
+  编译失败（ExcelWrite 最顶层就 `use`），不是运行时才报。
+- **别用 `IO.dir(:recurse)` 扫安装目录**，本机实测没真递归。
+- **`$dist.content($key)` 返回 IO::Handle**，不是路径；要 `.path.absolute` 并 close。
+- **nullable BIGINT 的 `.value` 不可靠**，计数统一
+  `CAST(count(*) AS VARCHAR)` + `.value.Int`。
+- **直接往 DuckDB 传小数会被推断成 DECIMAL**，想拿 DOUBLE 要显式 `::DOUBLE`。
+- **Raku 的 method 只收 `*@` 时，命名参数会被 slurpy 静默吞掉**：`method m(*@a)` 调
+  `m(1, :bogus<2>)` **不报错**（sub 才会报 "Unexpected named argument"）。公开算子要
+  显式收 `*%extra` 再调 `reject-named`。批量改签名时注意**返回类型必须留在参数表
+  末尾**（`*%extra --> Duckula::Frame`）；写成 `--> T, *%extra` 会报
+  `Malformed return value (return constraints only allowed at the end of the signature)`。
+- **`abs(INTERVAL)` 在 DuckDB 里没有候选函数**（2.0.0 实测：`Binder Error: No
+  function matches the given name and argument types 'abs(INTERVAL)'`）。时间距离
+  一律用 `abs(epoch_ms(a) - epoch_ms(b))`，容差写成毫秒整数（`sql-literal($sec * 1000)`）。
+- **`UNPIVOT` 只有表因子写法**：`SELECT * FROM (rel) UNPIVOT [INCLUDE NULLS]
+  (v FOR n IN (a, b)) AS up` 可用；旧式 `UNPIVOT (rel) ON a, b INTO NAME n VALUE v`
+  在 2.0.0 里直接 `Parser Error: syntax error at or near "ON"`，而且默认**静默丢
+  NULL 行**。
+- **本机 `$*TZ` 是 28800（UTC+8），但 `DateTime.new(年,月,日,...)` 默认给 UTC**：
+  `sql-literal(DateTime)` 内部还会 `.utc`，写测试时别拿本地时间当基准。
+- **Windows 上 `IO::Path.changed` 与 `.modified` 同步刷新**：`spurt` / `.copy`
+  都会同时改两者，"同大小同 mtime 不同内容"造不出来（POSIX 的 ctime 才独立），
+  Arrow 指纹的 ctime 回归只能靠改写文件的用例 + 代码审查。
+- **`DuckDB` 引擎版本以 `SELECT version()` 为准**（2026-11-27 实测 v2.0.0），
+  DB::DuckDB 模块号（1.4.1）不等于引擎版本；碰语句语法差异先看这个。
+- **PowerShell 5.1 的 `Set-Content -Encoding utf8` 会写 BOM**；改仓库里的
+  UTF-8 文件用 .NET `UTF8Encoding($false)`，否则 diff 里多出 `EF BB BF`。
+
+---
+
+## 5. 文件地图（改哪儿）
+
+```
+lib/Duckula.rakumod              入口 + $VERSION（改版本记得同步 META6.json）
+lib/Duckula/Frame.rakumod        核心：ensure-result/names/views、rows、elems、
+                                 empty、gist、column、arrow、write-ipc
+lib/Duckula/RowsView.rakumod     惰性行视图（Positional + Iterable），嵌套列 kind=3
+lib/Duckula/Decode.rakumod       统一解码器（type-decode-kind / val-decode /
+                                 column-decode）—— 改类型还原只改这里
+lib/Duckula/Series.rakumod       列包装：to-list / 聚合 / add
+lib/Duckula/Plan.rakumod         惰性计划树与 Query（locked 决定能否合并子句）
+lib/Duckula/Session.rakumod      会话：SQL 网关、临时视图、视图引用计数
+lib/Duckula/Arrow.rakumod        Arrow 出口与生命周期（独立 Result + free）
+lib/Duckula/ArrowIPC.rakumod     Raku 侧 IPC 编码（原生路径的兜底）
+lib/Duckula/ArrowRead.rakumod    IPC 读（默认交给 DuckDB 读，纯 Raku 解码兜底）
+lib/Duckula/ExcelRead.rakumod    xlsx 读（python→CSV 快路径 + 纯 Raku 解析兜底）
+lib/Duckula/ExcelWrite.rakumod   xlsx 写出，crc32 走 Compress::Zlib::Raw
+lib/Duckula/Write.rakumod        parquet/csv 落盘
+lib/Duckula/SQL.rakumod          quote-ident / 转义 / 只读判定
+tools/run-tests.raku             逐文件跑 t/*.rakutest 并汇总（Windows/WSL 通用）
+t/49-input-tables.rakutest       输入临时表复用（同文件/文件改写/表数量）
+ARCHITECTURE.md                  设计档案，§8.x 每节一个决策 + 实测数字
+README.md                        面向用户；「状态」段按版本倒序累积
+```
+
+---
+
+## 6. 基准脚本
+
+基准脚本在仓库根、**已进 `.gitignore`（`/bench-*.raku`）**，不随包发布。
+WSL 可用（FedoraLinux-45）时的命令：
+
+```bash
+# 行式物化 vs Arrow vs SQL 聚合
+wsl -d FedoraLinux-45 -e bash -lc 'cd ~/duckula && for m in elems sqlsum arrowsum arrowall rows writeipc; do
+  /usr/bin/time -f "   %e s peak %M KB" ~/.rakubrew/versions/moar-2026.11/bin/raku \
+    -Ilib /mnt/c/Users/Administrator/duckula/bench-arrow.raku 200000 $m; done'
+```
+
+Windows 本机没有 `/usr/bin/time`，要看内存请用 Process Explorer 或
+`Get-Process -Id $PID | Select WorkingSet64` 前后对比。
