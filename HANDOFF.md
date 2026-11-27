@@ -34,7 +34,8 @@ CI 接线，见 §3。
 1. 每次改动**同时**递增 `META6.json` 与 `lib/Duckula.rakumod` 的 `$VERSION`
    —— 漏一个就会出现"装的还是老版本"。
 2. README 的「状态」段加一条（按版本倒序）；`ARCHITECTURE.md` 加一节
-   （现有最后一节是 §8.61，接着编 §8.62）。
+   （现有最后一节是 §8.62，接着编 §8.63）。改公开 API 后记得跑
+   `tools\check-cookbook.raku`，书里 87 个代码块要全绿。
 3. 中文 commit message，标题带 `feat(...)` / `fix(...)` / `perf(...)` /
    `refactor(...)` / `docs(...)` 前缀和版本号。
 4. 推送后单独核对 `git rev-parse HEAD` 与 `git rev-parse origin/master`。
@@ -55,6 +56,17 @@ C:\rakudo\bin\raku.exe tools\run-tests.raku
 
 也可以只跑几个文件：`C:\rakudo\bin\raku.exe tools\run-tests.raku t/17-arrow-read.rakutest t/49-input-tables.rakutest`。
 单个文件直接：`C:\rakudo\bin\raku.exe -Ilib t\17-arrow-read.rakutest`。
+
+文档里的示例也要能跑（改了公开 API 就该跑一遍）：
+
+```powershell
+C:\rakudo\bin\raku.exe tools\check-cookbook.raku
+# 期望结尾：blocks: 87  ok: 87  fail: 0
+```
+
+它会在临时目录里造好书用的夹具（orders.csv / cities.csv 及其
+parquet/json/xlsx/arrow 导出），再把 `COOKBOOK.md` 里每个 ```raku 块抽出来
+逐块执行。书里改了示例、或者 API 变了，这条命令会直接指到失败块的文档行号。
 
 ### 本机环境快照（2026-11-27）
 
@@ -301,6 +313,7 @@ t/49-input-tables.rakutest       输入临时表复用（同文件/文件改写/
 t/51-v0530-aggregates.rakutest     Series 五个聚合的语义与类型契约（42 项）
 ARCHITECTURE.md                  设计档案，§8.x 每节一个决策 + 实测数字
 README.md                        面向用户；「状态」段按版本倒序累积
+COOKBOOK.md                      场景手册（87 个代码块，全部实跑校验过）
 ```
 
 ---

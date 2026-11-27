@@ -999,6 +999,8 @@ rakupp 上装不上，不在支持范围（验证只在 Windows / WSL 两个 Moa
 - [ARCHITECTURE.md](ARCHITECTURE.md) —— 架构、复用边界、已知坑、API 草案；
   §8.x 按版本记录每个决策与实测数字
 - [HANDOFF.md](HANDOFF.md) —— 接手说明：现状、待办、环境与验证命令
+- [COOKBOOK.md](COOKBOOK.md) —— 场景手册：想干一件事时该写什么，
+  87 个代码块全部实跑过（场景 → 可抄代码 → 关键点 / 坑 / 边界）
 
 ## 家族
 
