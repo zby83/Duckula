@@ -1,0 +1,179 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::Dtype;
+
+# v0.54.0：ADR-0069 §8「给 Duckula 的五件契约」的回归清单。
+#
+# Rakuish 的 Table 只负责值的表示与显示，关系代数全在 Duckula；两边的接缝
+# 就这五处：columns-typed（拿列值）、IPC 的 TIMESTAMPTZ/DATE（传值）、
+# head(n) 的惰性（不把整表读进 Raku）、SQL 类型 ↔ dtype 的映射表、
+# read-arrow / append-arrow 的签名。这五处以前只有 Rakuish 侧在用，
+# Duckula 侧没有测试 —— 换实现时没人会红。这个文件就是那把锁。
+#
+# 注意它钉的是**契约**（长度、类型、NULL 表示、行数、异常），不是具体实现：
+# 五条里有四条本轮只补文档与测试，代码本来就已经是对的。
+plan 44;
+
+my $d = duckula;
+my $dir = $*TMPDIR.add("duckula-boundary-{$*PID}");
+$dir.mkdir;
+END { try $dir.rmtree }
+
+# --- §1 columns-typed 是公共契约 -------------------------------------------
+# Rakuish 用它把 Frame 变成 Table：一列一个 List，NULL 是 Any，长度对齐。
+my $mixed = $d.sql(q{
+    SELECT 1::BIGINT AS a,
+           NULL::VARCHAR AS b,
+           2::BIGINT AS c
+    UNION ALL
+    SELECT 3::BIGINT, 'x', NULL::BIGINT
+});
+my @cols = $mixed.columns-typed.List;
+
+is @cols.elems, $mixed.names.elems, 'columns-typed 每个名字一列';
+is-deeply @cols[0], (1, 3), '第一列是完整的 List（不是 Chunk）';
+is-deeply @cols[1], (Any, 'x'), 'NULL 在位时是 Any，不是 Str';
+is-deeply @cols[2], (2, Any), 'NULL 在位时是 Any，不是 0';
+my @by-col = ([Z] $mixed.rows.List.map(*.List)).map(*.List);
+is-deeply @cols, @by-col, 'columns-typed 等于 rows 的转置';
+is-deeply @cols.map(*.elems).List, ($mixed.elems xx @cols.elems).List,
+    '每列长度都等于 elems（列被拉齐）';
+
+# 嵌套类型按原结构返回，不乱压平。
+my $nested = $d.sql(q{
+    SELECT [1,2] AS li, map([1], [10]) AS mp, {'a': 1} AS st
+});
+is-deeply $nested.columns-typed.List[0], ((1, 2),), 'LIST 列按 tuple 返回';
+is-deeply $nested.columns-typed.List[1], ({"1" => 10},), 'MAP 列按 Hash 返回';
+is-deeply $nested.columns-typed.List[2], (${:a(1)},), 'STRUCT 列按 Hash 返回';
+
+# --- §2 IPC 的 TIMESTAMPTZ / DATE / 微秒 -------------------------------------
+# ADR 里那句「0.33.1 的 ipc-buf 在 timestamp/date 上产出的字节流读不了」
+# 是历史问题：现在 native 与纯 Raku 两条编码器都能写出可互认的字节。
+my $ipc-src = $d.sql(q{
+    SELECT 1::BIGINT AS id,
+           TIMESTAMPTZ '2024-01-01 09:00:00+08' AS tstz,
+           DATE '2024-01-01' AS d,
+           TIMESTAMP '2024-01-01 00:00:00.123456' AS ts
+});
+
+my Str $file = $dir.add('ts.arrow').Str;
+$ipc-src.write-ipc($file, :format<file>);
+
+my $back = $d.read-arrow($file);
+is $back.dtypes<tstz>, 'TIMESTAMP WITH TIME ZONE', 'TIMESTAMPTZ 往返后仍是带时区的类型';
+is $back.dtypes<d>, 'DATE', 'DATE 往返后仍是 DATE';
+is $back.dtypes<ts>, 'TIMESTAMP', 'TIMESTAMP 往返后仍是 TIMESTAMP';
+
+is $back.rows[0][3].Str, '2024-01-01 00:00:00.123456', '微秒没有被截掉';
+
+# 纯 Raku 解码路径（离线兜底）必须给出同一个时刻：偏移可以归一化成 +00，
+# 但 UTC 秒数必须一致。
+my $raku-back = $d.read-arrow($file, :native(False));
+is $raku-back.dtypes<tstz>, 'TIMESTAMP WITH TIME ZONE', 'Raku 解码也认得 TIMESTAMPTZ';
+my Str $tstz-text = $raku-back.rows[0][1].Str;
+ok $tstz-text.contains('2024-01-01'), 'Raku 解码给出的日期没错';
+ok $tstz-text.contains('01:00:00') || $tstz-text.contains('09:00:00'),
+    'Raku 解码给出同一时刻（UTC 01:00 或原偏移 09:00 都可接受）';
+ok $tstz-text.contains('+00') || $tstz-text.contains('+08'),
+    '偏移要么保留 +08，要么归一化成 +00';
+
+# ipc-buf 走 stream 格式（不是 file 格式），同样要能读回来。
+my $buf = $ipc-src.ipc-buf;
+my Str $stream-file = $dir.add('ts-stream.arrow').Str;
+$stream-file.IO.spurt($buf);
+my $buf-back = $d.read-arrow($stream-file);
+is $buf-back.elems, 1, 'ipc-buf 的流能读回 1 行';
+is $buf-back.dtypes<tstz>, 'TIMESTAMP WITH TIME ZONE', 'ipc-buf 的 TIMESTAMPTZ 不丢时区';
+
+# --- §3 head(n) 必须是惰性的 -------------------------------------------------
+# 惰性的意思是：只改计划，不碰数据；collect 时才发 SQL。
+my $lz = $d.sql(q{SELECT i, i::VARCHAR AS v FROM range(10) r(i)}).lazy;
+
+my $cut = $lz.head(2);
+isa-ok $cut, Duckula::LazyFrame, 'LazyFrame.head 返回 LazyFrame（还是计划，不是结果）';
+ok $cut.explain.contains('LIMIT'), 'head 的计划里有 LIMIT';
+is $cut.collect.elems, 2, 'collect 之后只剩 2 行';
+is $lz.head(3).head(1).collect.elems, 1, '连着两次 head 取更小的那个';
+is $lz.head(0).collect.elems, 0, 'head(0) 是空表不是整表';
+
+# Frame.head 也一样：它把 LIMIT 写在 SQL 里，交给引擎做。
+ok $d.sql(q{SELECT i FROM range(10) r(i)}).head(2).relation-sql.contains('LIMIT'),
+    'Frame.head 的 SQL 里带 LIMIT';
+
+# --- §4 SQL 类型 ↔ dtype 名字的映射表 ----------------------------------------
+# 这张表是 Rakuish 判断值显示方式的依据，所以它必须有测试。
+is dtype-from-sql('BIGINT').name, 'Int64', 'BIGINT → Int64';
+is dtype-from-sql('VARCHAR').name, 'string', 'VARCHAR → string';
+is dtype-from-sql('BOOLEAN').name, 'boolean', 'BOOLEAN → boolean';
+is dtype-from-sql('TIMESTAMP').name, 'datetime64[ns]', 'TIMESTAMP → datetime64[ns]';
+is dtype-from-sql('DATE').name, 'date', 'DATE → date';
+is dtype-from-sql('DECIMAL(38,6)').name, 'DECIMAL(38,6)', 'DECIMAL 保留精度（不塌成 float）';
+is dtype-from-sql('HUGEINT').name, 'HUGEINT', 'HUGEINT 不被当成 BIGINT';
+
+# --- §5 read-arrow / append-arrow 的稳定签名 --------------------------------
+# append-arrow 是 v0.54.0 新开的：把一批 Arrow 文件按列名并进已有表。
+my $seed = $d.sql(q{SELECT 1::BIGINT AS id, 'x'::VARCHAR AS tag});
+my Int $created = $seed.to-table('ev_boundary');
+is $created, 1, 'to-table 建表并返回行数';
+
+my Str $batch1 = $dir.add('b1.arrow').Str;
+my Str $batch2 = $dir.add('b2.arrow').Str;
+$d.sql(q{SELECT 2::BIGINT AS id, 'y'::VARCHAR AS tag}).write-ipc($batch1, :format<file>);
+$d.sql(q{SELECT 3::BIGINT AS id, 'z'::VARCHAR AS tag}).write-ipc($batch2, :format<file>);
+
+is $d.append-arrow('ev_boundary', $batch1), 1, 'append-arrow 返回追加行数';
+is $d.append-arrow('ev_boundary', $batch2), 1, '同一个表可以追加第二批';
+is $d.sql(q{SELECT count(*)::BIGINT AS n FROM ev_boundary}).rows[0][0], 3, '两批都进了表';
+
+# 列序不必一致，按名对齐。
+my Str $batch3 = $dir.add('b3.arrow').Str;
+$d.sql(q{SELECT 'w'::VARCHAR AS tag, 4::BIGINT AS id}).write-ipc($batch3, :format<file>);
+is $d.append-arrow('ev_boundary', $batch3), 1, '列序不同的批次按名对齐';
+is-deeply $d.sql(q{SELECT id, tag FROM ev_boundary WHERE id = 4}).rows.List,
+    ([4, 'w'],), '按名对齐后值落在正确的列';
+
+# 纯 Raku 解码路径也要能追加。
+my Str $batch4 = $dir.add('b4.arrow').Str;
+$d.sql(q{SELECT 5::BIGINT AS id, 'q'::VARCHAR AS tag}).write-ipc($batch4, :format<file>);
+is $d.append-arrow('ev_boundary', $batch4, :native(False)), 1,
+    'native(False) 也能追加（离线兜底）';
+
+# 少列 / 多列都会被拦：DuckDB 的 INSERT BY NAME 对缺失列是静默填 NULL 的，
+# 所以这一层检查不能省。
+my Str $bad = $dir.add('bad.arrow').Str;
+$d.sql(q{SELECT 6::BIGINT AS id}).write-ipc($bad, :format<file>);
+ok dies-frame({ $d.append-arrow('ev_boundary', $bad) }, 'columns of'),
+    '少列时报列集不符而不是静默填 NULL';
+
+ok dies-frame({ $d.append-arrow('no_such_table', $batch1) }, 'does not exist'),
+    '目标表不存在时明确报错';
+ok dies-frame({ $d.append-arrow('ev_boundary', $dir.add('missing.arrow').Str) }, ''),
+    '文件不存在时报错（而不是建一个空表）';
+
+# sandbox 会话连文件都碰不到，拒绝要发生在读文件之前。
+my $sb = Duckula::Session.new(:sandbox);
+ok dies-frame({ $sb.append-arrow('ev_boundary', $batch1) }, 'sandboxed'),
+    'sandbox 会话拒绝 append-arrow';
+
+# 临时表不能残留：失败路径也要清干净。
+my $left = $d.sql(q{
+    SELECT count(*)::BIGINT AS n FROM duckdb_tables()
+    WHERE table_name LIKE '__duckula_append_%'
+}).rows[0][0];
+is $left, 0, 'append-arrow 不留下临时表';
+
+sub dies-frame(&code, Str:D $needle --> Bool) {
+    my Bool $hit = False;
+    {
+        code();
+        CATCH {
+            default {
+                $hit = ($_ ~~ Duckula::X::Frame) && ($needle eq '' || .message.contains($needle));
+            }
+        }
+    }
+    $hit;
+}

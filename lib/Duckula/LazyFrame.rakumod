@@ -548,6 +548,11 @@ class Duckula::LazyFrame {
 
     method limit(Int $n = 5 --> Duckula::LazyFrame) { self.head($n) }
 
+    #| 只取前 n 行。**惰性**：只在计划树里挂一层 LIMIT，编译前一行数据都不读。
+    #|
+    #| `scan-csv(...).head(3)` 在链式调用阶段不执行查询（`explain` 能看到
+    #| `LIMIT 3`）；`head` 可以叠加，外面更小的 LIMIT 决定结果行数。
+    #| 要立刻拿数据就 `collect`；要只看计划就 `explain`。
     method head(Int $n = 5 --> Duckula::LazyFrame) {
         die Duckula::X::Frame.new(reason => "head() needs a non-negative count, got $n")
             if $n < 0;

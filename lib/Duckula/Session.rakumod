@@ -13,6 +13,9 @@ use Duckula::ExcelRead;
 use Duckula::SqlDb;
 use Duckula::X::Frame;
 
+#| append-arrow 内部临时表的自增序号（同一次会话里读多个文件互不撞名）。
+my $APPEND-ARROW-SEQ = 0;
+
 #| 对一张临时视图的「活引用」。
 #|
 #| 放进 `Plan::Source`：一份计划树可能被多个派生 LazyFrame 共享，持有者只要
@@ -386,12 +389,82 @@ class Duckula::Session {
     #|
     #| 两条路都是急切的 —— 表现在就建。连接一关，表跟着消失，Frame 不能
     #| 跨连接使用。
+    #|
+    #| **签名稳定（v0.54.0 起对下游承诺）**：`read-arrow(Str:D $path,
+    #| Str :$name, Bool :$native = True --> Duckula::Frame)` —— 位置参数只有
+    #| 路径；`name` / `native` 是具名且带默认值，以后要加新能力只会加具名
+    #| 参数，不会改这两个键的名字或类型。
     method read-arrow(Str:D $path, Str :$name,
                       Bool :$native = True --> Duckula::Frame) {
         die Duckula::X::Frame.new(
             reason => 'read-arrow needs file-system access, but this session is sandboxed'
         ) if $!sandboxed;
         Duckula::ArrowRead::read-arrow(self, $path, :$name, :$native);
+    }
+
+    #| 把一个 Arrow IPC 文件的行**追加**到已经存在的表，按**列名**对齐。
+    #|
+    #| 与 `Frame.append-to` 的分工：那边是「结果集已经在库里，换个地方放」；
+    #| 这边是「数据在 .arrow 文件里，按列名对齐后灌进表」，适合增量/批处理
+    #| 载入。列的顺序可以不同，但**列名集合必须一致**（严格相等，多一列、
+    #| 少一列都报错）。
+    #|
+    #| 为什么要这么严：DuckDB 的 `INSERT ... BY NAME` 对缺失的列是**静默填
+    #| NULL** 的，这与「批文件少一列应该是数据坏了」的预期相反 —— 一晚上跑
+    #| 一百批，错的那批会变成一堆 NULL 混进表里，还查不出来源。所以这里在
+    #| 插入前先比列名集合，不对就明确报错。
+    #|
+    #|   $s.append-arrow('events', 'batch-002.arrow');   # 返回追加的行数
+    #|
+    #| `$table` 是表名（和 `append-to` 一样，点号不会被当成 schema 分隔符）；
+    #| `:native(False)` 强制走纯 Raku 解码（离线兜底 / 回归用）。
+    method append-arrow(Str:D $table, Str:D $path,
+                        Bool :$native = True --> Int) {
+        die Duckula::X::Frame.new(
+            reason => 'append-arrow needs file-system access, but this session is sandboxed'
+        ) if $!sandboxed;
+        # 先校验表存在，再读文件 —— 目标不存在就没必要去解一个几百 MB 的批。
+        # 临时表名先留空，真正的名字等校验通过后再取号；`LEAVE` 里用空串守卫，
+        # 免得死在「表不存在」这一步时去 DROP 一个还没取到名字的表
+        # （Rakudo 的 LEAVE 在离开方法时就会跑，未赋值的 Str 会变成类型对象）。
+        my Str $tmp = '';
+        LEAVE $!conn.execute('DROP TABLE IF EXISTS ' ~ quote-ident($tmp))
+            if $tmp.defined && $tmp.chars;
+        my List $target = self!table-columns($table);
+        die Duckula::X::Frame.new(
+            reason => "append-arrow: table '$table' does not exist; "
+                    ~ "create it first (to-table / create-table / execute)"
+        ) unless $target.elems;
+        # 临时表的命名不能撞车：同一个文件追加两次要能各建各的。
+        $tmp = '__duckula_append_' ~ (++$APPEND-ARROW-SEQ);
+        my $src = Duckula::ArrowRead::read-arrow(self, $path, :name($tmp), :$native);
+        my List $have = $src.names;
+        my Set $have-set = $have.Set;
+        my Set $want-set = $target.Set;
+        unless $have-set == $want-set {
+            my Str $missing = $target.grep({ !$have-set{$_} }).join(', ');
+            my Str $extra   = $have.grep({ !$want-set{$_} }).join(', ');
+            my Str $why = '';
+            $why ~= "missing in file: $missing" if $missing.chars;
+            $why ~= ($why.chars ?? '; ' !! '') ~ "not in table: $extra" if $extra.chars;
+            die Duckula::X::Frame.new(
+                reason => "append-arrow: columns of '$path' do not match table '$table' ($why)"
+            );
+        }
+        my Int $rows = $src.elems;
+        $!conn.execute(
+            'INSERT INTO ' ~ quote-ident($table) ~ ' BY NAME SELECT * FROM ' ~ quote-ident($tmp)
+        );
+        $rows;
+    }
+
+    #| 表的列名（按定义顺序）。表不存在时返回空 List，交给调用方决定怎么报。
+    method !table-columns(Str:D $table --> List) {
+        my $res = $!conn.query(
+            'SELECT column_name FROM duckdb_columns() WHERE table_name = ? ORDER BY column_index',
+            $table,
+        );
+        $res.arrays.map({ $_[0].Str }).List;
     }
 
     #| 纯 Raku 兜底解码器的命中/未命中/条目数。

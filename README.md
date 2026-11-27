@@ -126,6 +126,8 @@ my $raw = $s.read-arrow('out.arrow');                    # file 格式
 my $raw2 = $s.read-arrow('out.arrows');                  # stream 格式，自动识别
 my $raw3 = $s.read-arrow('out.arrow', :name<imported>);  # 指定临时表名
 my $raw4 = $s.read-arrow('out.arrow', :native(False));   # 强制纯 Raku 解码
+say $s.append-arrow('events', 'batch-002.arrow');        # 按列名并进已有表，返回追加行数
+#     列名集合不一致当场报错（不会让 INSERT BY NAME 静默填 NULL）
 
 #     数据落进一张 TEMP 表：连接一关就没了，Frame 不能跨连接用
 say $raw.rows;                                           # 已经解好的行
@@ -298,6 +300,8 @@ say $df.dtypes;                             # 原始 DuckDB 类型串（老 API 
 say $df.schema;                             # 列名 → Duckula::Dtype
 say $df.dtype-of('id').name;                # Int32
 say $df{'id'}.dtype.gist;                   # Series 的 dtype
+say $df.columns-typed;                      # 每列一个 List（NULL 是 Any），等于 rows 的转置
+#     ↑ Rakuish 的接入点：SQL 类型 ↔ dtype 名 ↔ Arrow 格式的对照表见 ARCHITECTURE §8.63
 say $df.cast('amount' => dtype('Float32')){'amount'}.to-list;
 say $df.astype('id' => 'VARCHAR').rows;     # Frame 也有 astype 别名
 # 'int64' 遇到 NULL 报错；'Int64' 允许 NULL；:strict 强制检查
@@ -424,6 +428,28 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.54.0**：Rakuish ⟷ Duckula 边界的五件契约（ADR-0069 §8）在 Duckula 侧
+  收口 ——
+  - **`columns-typed` 转正**：从"为 Rakuish 写的内部方法"变成冻结的公共 API
+    （每列一个 List、长度等于 `elems`、NULL 是 `Any`、等于 `rows` 的转置、
+    嵌套 LIST/MAP/STRUCT 按原结构返回），docstring 与 `t/52` 一起钉住；
+  - **IPC 的 TIMESTAMPTZ 确认可用**（ADR 里"0.33.1 读不了"是历史问题）：
+    `write-ipc` 的 file / stream 两种格式与 `ipc-buf` 都被 pyarrow 读成
+    `timestamp[us, tz=Asia/Shanghai]`，DATE 是 `date32[day]`、微秒不丢，
+    DuckDB 读回仍是 `TIMESTAMP WITH TIME ZONE`；纯 Raku 解码给 UTC 文本是
+    同一时刻。只补回归测试，不改代码；
+  - **`head(n)` 惰性确认**：`LazyFrame.head` 只改计划（`explain` 里有
+    `LIMIT`），`limit(n)` 同源，`tail(0)` 退化成 `head(0)`；`Frame.head`
+    把 `LIMIT` 写进 SQL。只补测试与文档；
+  - **类型映射表进文档**：SQL 类型 ↔ `dtype.name` ↔ Arrow 格式三列对照
+    （`HUGEINT` 在 Arrow 里是 `decimal128(38, 0)`，因为 Arrow 没有 int128），
+    见 ARCHITECTURE §8.63；
+  - **新开 `Session.append-arrow`**：把一批 Arrow 文件按列名并进已有表、
+    返回追加行数。插入前**严格比较列名集合** —— DuckDB 的
+    `INSERT ... BY NAME` 对缺失列是静默填 NULL 的，批处理少一列会悄悄污染
+    表；表不存在、列集不符、sandbox 会话各有明确报错；`read-arrow` /
+    `append-arrow` 签名冻结。
+  `t/52` 44 项（新增），ARCHITECTURE 增 §8.63，全套 53 文件 **1855 项**。
 - **v0.53.0**：`Series` 的五个聚合（`sum` / `min` / `max` / `mean` / `count`）
   回到 SQL，并修掉驱动里让这条路以前不可信的三个 bug ——
   - **性能与正确性双修**：1,000,000 行的一列，`Series.sum` 从

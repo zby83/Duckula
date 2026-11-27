@@ -189,9 +189,18 @@ class Duckula::Frame {
 
     method !decode-column($v --> List) { column-decode($v) }
 
-    #| 列式接口 —— 每列一个完整数组，值是 DB::DuckDB 1.4.0 :typed 真值。
-    #| 给 Rakuish::Data::Duck 的 table-from-frame 用：省掉「行 → 列式转置」
-    #| 的中间步骤，嵌套列直接是 List/Hash。
+    #| 列式接口 —— 每列一个完整数组，顺序与 `names` 一致，值是 DB::DuckDB
+    #| `:typed` 真值（NULL 是 `Any`，嵌套列直接是 List / Hash）。
+    #|
+    #| **公共 API（v0.54.0 起承诺签名稳定）**：给 `Rakuish::Data::Duck` 的
+    #| `table-from-frame` 用，省掉「行 → 列式转置」的中间步骤。契约只有三条：
+    #|   1. 返回 List，元素个数 == `names.elems`，第 i 个对应第 i 个列名；
+    #|   2. 每个元素是 List，长度 == `elems`（行数）；
+    #|   3. NULL 位置是 `Any`（`.defined` 为假），不做任何填充。
+    #| 与 `rows` 的关系：`columns-typed` 就是 `rows` 的转置 + 解码，两者值集合相同。
+    #|
+    #| 逐列搬整列数据，所以只适合「整表交给下游」的场合；只是想看几格就用
+    #| `head(n).rows`。
     method columns-typed(--> List) {
         self!ensure-views;
         die 'Frame.columns-typed: 无法获取 column-views' unless @!views.elems;

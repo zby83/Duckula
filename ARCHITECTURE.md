@@ -3463,7 +3463,107 @@ ColumnView 退路）。几个刻意的语义选择：
 测试：`t/51-v0530-aggregates.rakutest` 42 项，`t/06-column-view.rakutest`
 61 项（DB-DuckDB 仓库），全套 52 文件 **1811 项**。
 
+### 8.63 Rakuish ⟷ Duckula 边界的五件契约（v0.54.0）
+
+ADR-0069（Rakuish 侧）把两个库的分工写成一句话：**关系代数归 Duckula，
+值的表示与显示归 Rakuish**。Rakuish 的 `Table` 只是"一列类型 + 一批 Hash
+行"的容器，不补 group-by / having / 窗口函数 —— 需要时 `$t.sql(...)` 交给
+我们。两边唯一的出口是 `Rakuish::Data::Duck.table-from-frame`，它永远返回
+Table，不漏 Frame；Duckula 侧不 `use Rakuish`，依赖方向是干净的。
+
+ADR 第 8 节列了五件"待上游决定"的契约。这一节记录 Duckula 侧的处置：**四件
+本来就已经是对的，只是没人测、没人写；一件（`append-arrow`）是新开的**。
+
+#### 1. `columns-typed` 转正成公共 API
+
+`Frame.columns-typed` 从 v0.36 起就在，但一直是"为 Rakuish 写的内部方法"：
+没有测试、README 里只有一句带过。它的契约现在写进 docstring 并在 v0.54.0
+起冻结：
+
+- 返回 `List`，长度等于 `names.elems`（**每个名字一列**，不是每行一个）；
+- 每列是 `List`，长度等于 `elems`（列被拉齐，不会有的长有的短）；
+- SQL NULL 在位时是 `Any`（不是 `Str` 的 `''`、也不是 `0`）；
+- 结果等于 `rows` 的转置；
+- 嵌套类型按原结构返回：LIST → tuple，MAP / STRUCT → Hash。
+
+`t/52` 第 1–9 项把这五条全钉住了（含 `INTEGER[]` / `MAP(INTEGER, INTEGER)` /
+`STRUCT(a INTEGER)` 三种嵌套）。
+
+#### 2. `ipc-buf` 的 TIMESTAMPTZ 已经是好的
+
+ADR 里那句"0.33.1 的 ipc-buf 在 timestamp/date 上产出读不了的字节流"是
+历史问题。v0.54.0 实测（pyarrow 26.0.1、DuckDB v2.0.0）：
+
+| 产物 | pyarrow 读到的类型 | 值 |
+|---|---|---|
+| `write-ipc(:format<file>)` | `timestamp[us, tz=Asia/Shanghai]` | `2024-01-01 01:00:00Z` |
+| `write-ipc(:format<stream>)` | 同上 | 同上 |
+| `ipc-buf`（stream） | 同上（`pa.ipc.open_stream`） | 同上 |
+| DuckDB `read-arrow` 读回 | `TIMESTAMP WITH TIME ZONE` | 显示 `+08` |
+
+DATE 是 `date32[day]`，TIMESTAMP 的微秒 `.123456` 完整保留。纯 Raku 解码
+（`DUCKULA_ARROW_RAKU=1` / `:native(False)`）给出 `2024-01-01 01:00:00+00`
+——同一时刻，只是把偏移归一化成 UTC 文本，不是 bug。所以这条**不改代码**，
+只补 `t/52` §2 的三路互认（native / 纯 Raku / DuckDB 回读）。
+
+#### 3. `head(n)` 本来就是惰性的
+
+`LazyFrame.head` 直接 `self!derive(plan-limit($!plan, $n))`：返回的还是
+LazyFrame，`explain` 里能看到 `LIMIT`，`collect` 时才发 SQL。`limit(n)` 走
+同一条路径，`tail(0)` 退化成 `head(0)`。`Frame.head(n)` 则把 `LIMIT n` 写进
+SQL（`SELECT * FROM (...) AS __duckula_head LIMIT n`），同样不搬数据。
+这条也是补测试与文档（`t/52` §3 共 6 项，含 `head(3).head(1)` 与 `head(0)`）。
+
+#### 4. 类型映射表
+
+Rakuish 判断"这个值该怎么显示"要经过 `dtype-from-sql`。以前这张表只存在
+于代码里，现在写进 README 的 dtype 段，并由 `t/52` 断言关键行：
+
+| SQL 类型 | `dtype.name` | Arrow IPC 格式（实测） |
+|---|---|---|
+| `BIGINT` | `Int64` | `int64` |
+| `HUGEINT` | `HUGEINT` | `decimal128(38, 0)` |
+| `DECIMAL(p,s)` | `DECIMAL(p,s)`（保留精度） | `decimal128(p, s)` |
+| `VARCHAR` | `string` | `string` |
+| `BOOLEAN` | `boolean` | `bool` |
+| `DATE` | `date` | `date32[day]` |
+| `TIMESTAMP` | `datetime64[ns]` | `timestamp[us]` |
+| `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | `timestamp[us, tz=<Zone>]` |
+
+注意 HUGEINT 在 Arrow 里不是 128 位整数（Arrow 没有 int128），DuckDB 写出来
+是 `decimal128(38, 0)`；而 Duckula 的 dtype 名保持 `HUGEINT`，因为那是
+DuckDB 的类型名，`Series` 的类型契约（§8.62）按它分派。
+
+#### 5. `append-arrow`：按列名并批，先比列集合再插入
+
+`Session.append-arrow(Str:D $table, Str:D $path, Bool :$native = True --> Int)`
+把一批 Arrow 文件并进已有表，返回追加的行数。实现顺序是刻意的：
+
+1. sandbox 会话直接拒（文件系统被整体切断）；
+2. 先按 `duckdb_columns()` 查目标表，**表不存在就报错**——不先去解一个几百
+   MB 的批；
+3. 读进 `__duckula_append_N` 临时表（名字自增，`LEAVE` 里 `DROP TABLE
+   IF EXISTS`）；
+4. **严格比较列名集合**，不等就 die（消息带 `missing in file:` / `not in
+   table:`）；
+5. `INSERT INTO <目标> BY NAME SELECT * FROM <临时表>`。
+
+第 4 步不能省：DuckDB 的 `INSERT ... BY NAME` 对**缺失列是静默填 NULL** 的
+（实测 `insert into t by name select 1 as a` 得到 `(1, None)`）。一晚上跑一
+百批，错的那批会变成一堆 NULL 混进表里，还查不出来源。
+
+`LEAVE` 里比较表名的临时变量必须是"先声明空串、再赋值"的写法，并且守卫要
+先 `.defined` 再 `.chars`——Rakudo 的 LEAVE 在方法退出时就会跑，死在"表不
+存在"这一步时变量还是 Str 类型对象，直接 `.chars` 会打
+`Use of uninitialized value`。
+
+`read-arrow` 的签名（`Str:D $path, Str :$name, Bool :$native = True -->
+Frame`）也一并冻结：不加新的位置参数，新能力走命名参数。
+
+测试：`t/52-rakuish-boundary.rakutest` 44 项，全套 53 文件 **1855 项**。
+
 ---
+
 
 ## 9. SQL 入口与混合查询
 
