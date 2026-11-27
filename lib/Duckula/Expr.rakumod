@@ -274,7 +274,8 @@ class Duckula::Expr {
     #|
     #| 注意 `.over()` 之后 `is-aggregate` 变成 False：它已经是**逐行**的窗口
     #| 值，不再是会折叠行的聚合，所以能安全地放进 `with-column`。
-    method over(*@by, :$order-by, Bool :$desc = False --> Duckula::Expr) {
+    method over(*@by, :$order-by, Bool :$desc = False, *%extra --> Duckula::Expr) {
+        reject-named(%extra, 'over');
         die Duckula::X::Frame.new(
             reason => "'{$!sql}' already has a window clause; "
                     ~ 'apply .over() once, on the aggregate itself'
@@ -303,20 +304,24 @@ class Duckula::Expr {
     #|   $df.with-column(col('amount').cum-sum('dept', :order-by<day>).alias('running'));
     #|
     #| 不给 `order-by` 时按扫描顺序推进（和 Polars 依赖 frame 行序一个意思）。
-    method cum-sum(*@by, :$order-by, Bool :$desc = False --> Duckula::Expr) {
+    method cum-sum(*@by, :$order-by, Bool :$desc = False, *%extra --> Duckula::Expr) {
+        reject-named(%extra, 'cum-sum');
         self!cumulative('sum', |@by, :$order-by, :$desc);
     }
 
-    method cum-max(*@by, :$order-by, Bool :$desc = False --> Duckula::Expr) {
+    method cum-max(*@by, :$order-by, Bool :$desc = False, *%extra --> Duckula::Expr) {
+        reject-named(%extra, 'cum-max');
         self!cumulative('max', |@by, :$order-by, :$desc);
     }
 
-    method cum-min(*@by, :$order-by, Bool :$desc = False --> Duckula::Expr) {
+    method cum-min(*@by, :$order-by, Bool :$desc = False, *%extra --> Duckula::Expr) {
+        reject-named(%extra, 'cum-min');
         self!cumulative('min', |@by, :$order-by, :$desc);
     }
 
     #| 累积计数（数非 NULL）。相当于 Polars 的 `cum_count`。
-    method cum-count(*@by, :$order-by, Bool :$desc = False --> Duckula::Expr) {
+    method cum-count(*@by, :$order-by, Bool :$desc = False, *%extra --> Duckula::Expr) {
+        reject-named(%extra, 'cum-count');
         self!cumulative('count', |@by, :$order-by, :$desc);
     }
 
@@ -339,7 +344,8 @@ class Duckula::Expr {
 
     #| 前后挪一行（Polars 的 `shift`）：正数取前一行，负数取后一行。
     #| 没有 order-by 时按扫描顺序，和 `cum-sum` 一致。
-    method shift(Int $n = 1, *@by, :$order-by, Bool :$desc = False --> Duckula::Expr) {
+    method shift(Int $n = 1, *@by, :$order-by, Bool :$desc = False, *%extra --> Duckula::Expr) {
+        reject-named(%extra, 'shift');
         die Duckula::X::Frame.new(reason => 'shift() needs a non-zero offset')
             if $n == 0;
 
@@ -356,7 +362,8 @@ class Duckula::Expr {
     }
 
     #| 与前一行的差（Polars 的 `diff`）：`x - lag(x, n)`。
-    method diff(Int $n = 1, *@by, :$order-by, Bool :$desc = False --> Duckula::Expr) {
+    method diff(Int $n = 1, *@by, :$order-by, Bool :$desc = False, *%extra --> Duckula::Expr) {
+        reject-named(%extra, 'diff');
         my $lag = self.shift($n, |@by, :$order-by, :$desc);
 
         Duckula::Expr.new(
@@ -375,7 +382,8 @@ class Duckula::Expr {
     #|
     #| 默认 `min` 走 SQL 的 `rank()`（并列跳号，1,1,3），和 pandas 的
     #| `rank(method='min')` 一致；`ordinal` 走 `row_number()`（1,2,3）。
-    method rank(Bool :$desc = False, Str :$method = 'min', *@by --> Duckula::Expr) {
+    method rank(Bool :$desc = False, Str :$method = 'min', *@by, *%extra --> Duckula::Expr) {
+        reject-named(%extra, 'rank');
         my Str $fn = %RANK-FN{$method} // '';
         die Duckula::X::Frame.new(
             reason => "unknown rank method '$method'; "
@@ -391,11 +399,13 @@ class Duckula::Expr {
     #|
     #| 窗口不满时按现有的行算（就是 `min_periods = 1` 的语义），这也是
     #| SQL 帧 `ROWS BETWEEN w-1 PRECEDING AND CURRENT ROW` 的默认行为。
-    method rolling-sum(Int $w, *@by, :$order-by, Bool :$desc = False --> Duckula::Expr) {
+    method rolling-sum(Int $w, *@by, :$order-by, Bool :$desc = False, *%extra --> Duckula::Expr) {
+        reject-named(%extra, 'rolling-sum');
         self!rolling('sum', $w, |@by, :$order-by, :$desc);
     }
 
-    method rolling-mean(Int $w, *@by, :$order-by, Bool :$desc = False --> Duckula::Expr) {
+    method rolling-mean(Int $w, *@by, :$order-by, Bool :$desc = False, *%extra --> Duckula::Expr) {
+        reject-named(%extra, 'rolling-mean');
         self!rolling('avg', $w, |@by, :$order-by, :$desc);
     }
 

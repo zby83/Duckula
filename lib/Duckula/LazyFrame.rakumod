@@ -1118,7 +1118,8 @@ class Duckula::LazyFrame {
     #| **这是计划树的边界**：`self` 要绑成临时视图，而建视图必须立刻执行
     #| `CREATE VIEW`，没法推迟到 collect —— 所以这里会把上游先渲染成 SQL、
     #| 建好视图，再把用户 SQL 包成一个 Source 节点继续往下攒。
-    method sql(Str:D $sql, *@args, Bool :$unsafe = False --> Duckula::LazyFrame) {
+    method sql(Str:D $sql, *@args, Bool :$unsafe = False, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'sql');
         my ($body, $params) = self!compiled;
 
         # 视图里不能留占位符，参数先固化（`render-bindings` 会正确转义）。

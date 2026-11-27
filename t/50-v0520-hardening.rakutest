@@ -3,6 +3,8 @@ use Test;
 use Duckula;
 use Duckula::Expr;
 use Duckula::ArrowRead;
+use Duckula::ExcelWrite;
+use Duckula::IO;
 use Duckula::SQL;
 
 # v0.52.0 加固的回归清单（ARCHITECTURE §8.61）。
@@ -17,7 +19,7 @@ use Duckula::SQL;
 #     覆盖掉；
 #   - 公开算子的 `*@` slurpy 以前静默吞掉未知命名参数（:`bogus<1>` 不报错）。
 
-plan 26;
+plan 40;
 
 my $d = duckula;
 my $tmp = $*TMPDIR.add("duckula-v0520-{$*PID}");
@@ -31,6 +33,17 @@ sub dies-frame(&code, Str:D $needle --> Bool) {
     {
         code();
         CATCH { default { $hit = ($_ ~~ Duckula::X::Frame) && .message.contains($needle) } }
+    }
+    $hit;
+}
+
+# 断言抛任意异常且消息含关键片段：兜底场景里原生 read_xlsx 抛的是
+# `DB::DuckDB::Error`（不是 Duckula::X::Frame），需要单独一个 helper。
+sub dies-with(&code, Str:D $needle --> Bool) {
+    my Bool $hit = False;
+    {
+        code();
+        CATCH { default { $hit = $_.message.contains($needle) } }
     }
     $hit;
 }
@@ -151,10 +164,62 @@ sub dies-frame(&code, Str:D $needle --> Bool) {
     ok dies-frame({ $f.lazy.select('id', :bogus(1)) }, 'bogus'),
         'LazyFrame.select 传未知命名参数：报错';
 
+    # 其余带 `*@` slurpy 的入口（v0.52.1 补齐）：以前同样静默吞命名参数。
+    ok dies-frame({ $d.sql(q{select 1 as id}, :bogus(1)) }, 'bogus'),
+        'Session.sql 传未知命名参数：报错';
+    ok dies-frame({ $d.execute(q{select 1}, :bogus(1)) }, 'bogus'),
+        'Session.execute 传未知命名参数：报错';
+    ok dies-frame({ $f.lazy.sql(q{select * from self}, :bogus(1)) }, 'bogus'),
+        'LazyFrame.sql 传未知命名参数：报错';
+
+    my $ts = $d.sql(q{select TIMESTAMP '2024-01-01 00:00:00' as ts, 1 as v});
+    ok dies-frame({ $ts.resample('15min', :on<ts>).agg(col('v').sum, :bogus(1)) }, 'bogus'),
+        'resample().agg 传未知命名参数：报错';
+
+    ok dies-frame({ col('v').sum.over(:bogus(1)) }, 'bogus'),
+        'Expr.over 传未知命名参数：报错';
+    ok dies-frame({ col('v').cum-sum(:bogus(1)) }, 'bogus'),
+        'Expr.cum-sum 传未知命名参数：报错';
+    ok dies-frame({ col('v').shift(1, :bogus(1)) }, 'bogus'),
+        'Expr.shift 传未知命名参数：报错';
+    ok dies-frame({ col('v').diff(:bogus(1)) }, 'bogus'),
+        'Expr.diff 传未知命名参数：报错';
+    ok dies-frame({ col('v').rank(:bogus(1)) }, 'bogus'),
+        'Expr.rank 传未知命名参数：报错';
+    ok dies-frame({ col('v').rolling-sum(2, :bogus(1)) }, 'bogus'),
+        'Expr.rolling-sum 传未知命名参数：报错';
+
     is-deeply $f.group-by('g').agg(col('v').sum).rows.List.sort(*.[0]), (['a', 40], ['b', 20]),
         '正常调用不受影响：group-by + agg 仍然工作';
     is-deeply $f.select('id').rows.List, ([1], [2], [3]),
         '正常调用不受影响：select 仍然工作';
+}
+
+# ---------- 6. read-excel：原生 read_xlsx 推断失败时退回纯 Raku 解析 ----------
+{
+    # 用 write-xlsx 现场造一个"类型推断必翻车"的表：code 列前三行是数字、
+    # 第五行蹦出字符串 'oops'。read_xlsx 把该列推断成 DOUBLE，读到 A5 就报
+    # `Invalid Input Error: read_xlsx: Failed to parse cell 'A5':
+    #  Could not convert string 'oops' to DOUBLE`。
+    my Str $xp = ($tmp.add('v0521-mixed.xlsx')).Str;
+    write-xlsx($xp, <code name>, [(1, 'a'), (2, 'b'), (3, 'c'), ('oops', 'd')]);
+
+    my Str $src = Duckula::IO::excel-source-sql(:sheet('Sheet1'), :header(True), :all-varchar(False));
+    if Duckula::IO::excel-available($d) {
+        ok dies-with({ $d.sql($src, $xp) }, 'Could not convert string'),
+            '构造的 xlsx 确实能让原生 read_xlsx 推断失败（DOUBLE 列里蹦出字符串）';
+    }
+    else {
+        skip '原生 read_xlsx 不可用，跳过"触发失败"的断言', 1;
+    }
+
+    my $f = $d.read-excel($xp);
+    is-deeply $f.names.List, ('code', 'name'),
+        '原生失败后 read-excel 退回纯 Raku 解析：列名照旧（不是报错，也没有半张表）';
+    is $f.rows.elems, 4,
+        '原生失败后 read-excel 退回纯 Raku 解析：4 行一行不少';
+    is $f.rows.List[3][0], 'oops',
+        '出错的那一格（第 5 行 A 列）也在结果里';
 }
 
 $d.close;

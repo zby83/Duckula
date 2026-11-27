@@ -5,6 +5,7 @@ use Duckula::Guard;
 use Duckula::Frame;
 use Duckula::LazyFrame;
 use Duckula::Plan;
+use Duckula::Clean;
 use Duckula::Write;
 use Duckula::ArrowRead;
 use Duckula::IO;
@@ -145,7 +146,8 @@ class Duckula::Session {
     #|   duckula.sql('select * from t where city = ?', $city);
     #|
     #| 值走参数绑定，不经过 SQL 文本；`?` 的个数必须与实参一致，否则当场 die。
-    method sql(Str:D $sql, *@args, Bool :$unsafe = False --> Duckula::Frame) {
+    method sql(Str:D $sql, *@args, Bool :$unsafe = False, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'sql');
         my Str $text = self!clean($sql);
         check-sql($text, :params(@args.elems), :strict(!$unsafe && $!strict), :conn(self.conn));
 
@@ -428,7 +430,8 @@ class Duckula::Session {
     #| 与 `sql` 的区别只有一条：不做只读校验（`sql` 在严格模式下会拒绝
     #| INSERT/UPDATE/CREATE）。单语句与占位符对齐这两道照旧检查 —— 写操作
     #| 一样不该被拼接注入。
-    method execute(Str:D $sql, *@args --> Int) {
+    method execute(Str:D $sql, *@args, *%extra --> Int) {
+        reject-named(%extra, 'execute');
         my Str $text = self!clean($sql);
         check-sql($text, :params(@args.elems), :strict(False));
         self.conn.execute($text, |@args).Int;

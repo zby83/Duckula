@@ -1,5 +1,6 @@
 use v6.d;
 use Duckula::SQL;
+use Duckula::Clean;
 use Duckula::X::Frame;
 
 #| 时间序列算子（v0.27.0）：rolling / expanding / ewm / resample。
@@ -179,7 +180,8 @@ class Duckula::Resample {
     has Str:D $.column is required;
     has Str:D $.bucket is required;
 
-    method agg(*@exprs) {
+    method agg(*@exprs, *%extra) {
+        reject-named(%extra, 'resample().agg');
         die Duckula::X::Frame.new(reason => 'resample().agg() needs at least one expression')
             unless @exprs.elems;
         my $b = $!frame.derived(
