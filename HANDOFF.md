@@ -7,18 +7,18 @@
 
 ## 0. 一句话现状
 
-`C:\Users\Administrator\duckula` 在 **v0.54.0**，工作区干净、与
-`origin/master` 一致，全套测试 **53 文件 1860 项 0 失败**。
+`C:\Users\Administrator\duckula` 在 **v0.55.0**，工作区干净、与
+`origin/master` 一致，全套测试 **54 文件 1880 项 0 失败**。
 0.49.0 修完 P0（十组静默错误），0.50.0 修完 P1（生命周期 / 沙箱 / join /
 IPC 写失败的原子性），0.51.0 修完 P2（排序合并、辅助列名、复合聚合、空集
 sum、Excel 自闭合标签与 zip bomb），0.51.1 补上了**原生 IPC 路径的验证**
 （本机 arrow 扩展已可用），0.51.2 修掉原生 IPC 临时视图的**命名冲突**并记录
 xlsx 的两条格式边界，0.51.3 把读入的临时表改成**按输入指纹命名并复用**
-（同一个文件重复读不再攒表），并加了 `tools/run-tests.raku` 测试脚本。0.52.0 把一批"静默出错"改成当场报错（§8.61：iloc 行号、unpivot NULL 行、asof 毫秒容差、sql-literal 微秒、read-arrow `:name` 撞名、缓存指纹 ctime、Excel 原生兜底、未知命名参数）。0.53.0 是两条设计取舍的收口：`Series` 五个聚合**重新下推**到 SQL（1M 行 0.80–5.37 s → 0.006–0.061 s，HUGEINT 从错值变正确、DECIMAL 从 `Num` 变精确 `Rat`），为此修掉 `DB::DuckDB` 1.4.3 里 `ColumnView.!agg` 的三个 bug；`Arrow::IPC` 维持独立包边界，只补了两条使用约定（§8.62）。0.54.0 把 Rakuish 边界（ADR-0069 §8）的五件契约在 Duckula 侧收口：`columns-typed` 转正成公共 API、IPC 的 TIMESTAMPTZ 与 DATE 补回归、`head(n)` 惰性确认、类型映射表进文档、新开 `append-arrow`（按列名并批，插入前严格比列名集合）（§8.63）。0.54.1 补上给下游用的版本入口 `version()`（返回 `Version`，可直接 `>=` 比较），并把 `META6.json` 与 `$VERSION` 的同步做成测试（§8.64）。
+（同一个文件重复读不再攒表），并加了 `tools/run-tests.raku` 测试脚本。0.52.0 把一批"静默出错"改成当场报错（§8.61：iloc 行号、unpivot NULL 行、asof 毫秒容差、sql-literal 微秒、read-arrow `:name` 撞名、缓存指纹 ctime、Excel 原生兜底、未知命名参数）。0.53.0 是两条设计取舍的收口：`Series` 五个聚合**重新下推**到 SQL（1M 行 0.80–5.37 s → 0.006–0.061 s，HUGEINT 从错值变正确、DECIMAL 从 `Num` 变精确 `Rat`），为此修掉 `DB::DuckDB` 1.4.3 里 `ColumnView.!agg` 的三个 bug；`Arrow::IPC` 维持独立包边界，只补了两条使用约定（§8.62）。0.54.0 把 Rakuish 边界（ADR-0069 §8）的五件契约在 Duckula 侧收口：`columns-typed` 转正成公共 API、IPC 的 TIMESTAMPTZ 与 DATE 补回归、`head(n)` 惰性确认、类型映射表进文档、新开 `append-arrow`（按列名并批，插入前严格比列名集合）（§8.63）。0.54.1 补上给下游用的版本入口 `version()`（返回 `Version`，可直接 `>=` 比较），并把 `META6.json` 与 `$VERSION` 的同步做成测试（§8.64）。0.55.0 修掉 issue IKYJSY：`read-csv` / `read-parquet` / `read-json` / `read-excel`（原生）第一次读就把结果落进连接级 TEMP TABLE，Frame 指向那张表，派生查询不再重扫盘（148 MB xlsx 从"读 12.5 s + 派生又 12.7 s"变成只扫一次），文件改名或删除后已读到的 Frame 照常能算；`scan-*` 保持惰性（§8.65）。
 WSL 已恢复（FedoraLinux-45 / moar-2026.11），`t/40` 跑通 6/6，**旧的段错误
 未能复现**；v0.52.1 与 v0.53.0 都在 WSL 里同步 `origin/master` 跑了**全套**：
 v0.52.1 是 51 文件 1769 项 0 失败（57.6s），v0.53.0 是 52 文件 1811 项 0 失败
-（64.5s），v0.54.0 是 53 文件 1855 项 0 失败（56.5s），v0.54.1 是 53 文件 1860 项 0 失败（73.4s），与 Windows 本机一致
+（64.5s），v0.54.0 是 53 文件 1855 项 0 失败（56.5s），v0.54.1 是 53 文件 1860 项 0 失败（73.4s），v0.55.0 是 54 文件 1880 项 0 失败，与 Windows 本机一致
 （WSL 的 DB::DuckDB 已装到 1.4.3）。剩余只有 CI 接线，见 §3。
 
 | 项 | 值 |
@@ -26,15 +26,15 @@ v0.52.1 是 51 文件 1769 项 0 失败（57.6s），v0.53.0 是 52 文件 1811 
 | 仓库 | `C:\Users\Administrator\duckula`（git bash 里 `~/duckula`） |
 | 远端 | `https://gitee.com/skyter10086/duckula.git`，分支 `master` |
 | HEAD | 见 `git log --oneline -1` |
-| 规模 | `lib/` 36 个模块、约 8700 行；`t/` 53 个文件、1860 项断言 |
-| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 → 0.51.2 IPC 临时视图命名 → 0.51.3 输入临时表复用 + 测试脚本 → 0.52.0 静默出错收口 → 0.52.1 入口补齐 + Excel 兜底 → 0.53.0 Series 聚合下推 + 驱动修复 → 0.54.0 Rakuish 边界五件契约 → 0.54.1 version() 入口 |
+| 规模 | `lib/` 36 个模块、约 8700 行；`t/` 54 个文件、1880 项断言 |
+| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 → 0.51.2 IPC 临时视图命名 → 0.51.3 输入临时表复用 + 测试脚本 → 0.52.0 静默出错收口 → 0.52.1 入口补齐 + Excel 兜底 → 0.53.0 Series 聚合下推 + 驱动修复 → 0.54.0 Rakuish 边界五件契约 → 0.54.1 version() 入口 → 0.55.0 输入文件只扫一次（issue IKYJSY） |
 
 ### 约定（作者明确要求，别破）
 
 1. 每次改动**同时**递增 `META6.json` 与 `lib/Duckula.rakumod` 的 `$VERSION`
    —— 漏一个就会出现"装的还是老版本"。
 2. README 的「状态」段加一条（按版本倒序）；`ARCHITECTURE.md` 加一节
-   （现有最后一节是 §8.64，接着编 §8.65）。改公开 API 后记得跑
+   （现有最后一节是 §8.65，接着编 §8.66）。改公开 API 后记得跑
    `tools\check-cookbook.raku`，书里 87 个代码块要全绿。
 3. 中文 commit message，标题带 `feat(...)` / `fix(...)` / `perf(...)` /
    `refactor(...)` / `docs(...)` 前缀和版本号。
@@ -51,7 +51,7 @@ v0.52.1 是 51 文件 1769 项 0 失败（57.6s），v0.53.0 是 52 文件 1811 
 ```powershell
 cd C:\Users\Administrator\duckula
 C:\rakudo\bin\raku.exe tools\run-tests.raku
-# 期望结尾：files: 53  ok: 1860  not-ok: 0  failed files: 0
+# 期望结尾：files: 54  ok: 1880  not-ok: 0  failed files: 0
 ```
 
 也可以只跑几个文件：`C:\rakudo\bin\raku.exe tools\run-tests.raku t/17-arrow-read.rakutest t/49-input-tables.rakutest`。
@@ -135,8 +135,9 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 | 0.52.0 | 静默出错收口（§8.61） | iloc 不再把同名数据列当行号；unpivot 默认保留 NULL 行；asof 时间键容差改毫秒；sql-literal 保留微秒；read-arrow `:name` 撞名报错；缓存指纹加 ctime；Excel 原生失败兜底；未知命名参数报错 |
 | 0.52.1 | 入口补齐 + Excel 兜底回归（§8.61.9） | Session.sql / Session.execute、LazyFrame.sql、resample().agg、Expr 的 over / cum-* / shift / diff / rank / rolling-* 共 14 处补 reject-named；read-excel 兜底用 write-xlsx 造夹具锁住 |
 | 0.53.0 | Series 聚合下推 + 驱动修复（§8.62） | 五个聚合改走 SQL（1M 行 0.80–5.37 s → 0.006–0.061 s）；HUGEINT 求和从错值变正确、DECIMAL 从 `Num` 变精确 `Rat`、文本/时间 min/max 从 Any 变真值；NaN 按 pandas skipna、空集 sum=0；DB::DuckDB 1.4.3 修 `ColumnView.!agg` 三个 bug；`t/51` 42 项 |
-| 0.54.1 | version() 入口（§8.64） | 新导出 `version(--> Version)`（`use Duckula; version() >= v0.54.0` 即可做版本门槛）；`t/00` 加一条 META6 ↔ `$VERSION` 同步断言，堵住"两个版本文件漏改一个"；`t/00` 7 项 |
 | 0.54.0 | Rakuish 边界五件契约（§8.63） | `columns-typed` 转正并冻结契约；IPC 的 TIMESTAMPTZ / DATE / 微秒做 native+纯 Raku+DuckDB 三路回归；`head(n)` 惰性确认（`explain` 含 LIMIT）；SQL 类型 ↔ dtype ↔ Arrow 格式映射表进文档；新开 `append-arrow`（读进临时表 → 严格比列名集合 → `INSERT BY NAME`，表不存在/列集不符/sandbox 各有明确报错）；`read-arrow` 签名冻结；`t/52` 44 项 |
+| 0.54.1 | version() 入口（§8.64） | 新导出 `version(--> Version)`（`use Duckula; version() >= v0.54.0` 即可做版本门槛）；`t/00` 加一条 META6 ↔ `$VERSION` 同步断言，堵住"两个版本文件漏改一个"；`t/00` 7 项 |
+| 0.55.0 | 输入文件只扫一次（§8.65，issue IKYJSY） | `read-csv` / `read-parquet` / `read-json` / `read-excel`（原生）第一次执行就把结果落进连接级 TEMP TABLE，Frame 指向表而不是文件：派生查询不再重扫盘，文件改名/删除后仍能算；同指纹复用同一张表、文件改写才换新表（旧 Frame 保持旧内容）；`scan-*` 仍惰性；`t/53` 18 项 |
 
 更早的 0.1.0–0.37.0 见 README「状态」段。**明确不要动的**：
 
@@ -226,14 +227,24 @@ Raku 解码器读原生文件（可空布尔/LIST）—— 都在 `t/48` 最后�
 - **原生 IPC 的临时视图名不能按 Session 生成**：0.51.2 起用进程级自增
   `__duckula_ipc_<n>`（`Frame.rakumod` 的 `$IPC-VIEW-SEQ`）。按 Session 命名时
   同一会话连续/并发调用会撞 `CREATE TEMP VIEW`，崩溃残留也会挡住下一次。
-- **输入临时表名由「指纹」派生，不是每读一次自增**（0.51.3 起）。`read-arrow`
-  的键是 `arrow:<engine>:<绝对路径|大小|mtime>`，`read-excel` 还带
-  `sheet|header|all-varchar` 和 `python`/`raku` reader。同一文件重复读是
-  `CREATE OR REPLACE` 同一张表（旧 Frame 仍能读旧内容，因为它的 SQL 早生成了）；
-  文件被改写则指纹变、换新表。映射表在模块级 `%INPUT-TABLE-NAMES`，赋值必须用
-  `//=` —— 写成 `%h{$k} // $expr` 是"取值"，不会写回，症状是每次读都建新表。
-  引擎也进键是故意的：native 与纯 Raku 的 INTERVAL 类型映射不同，混用会掩盖
-  差异（`t/17` 的 native vs 兜底对比要的是两张表）。
+- **输入临时表名由「指纹」派生，不是每读一次自增**（0.51.3 起；0.55.0 起
+  `read-csv` / `read-parquet` / `read-json` / `read-excel` 统一走
+  `Session.!read-file`）。`read-arrow` 的键是
+  `arrow:<engine>:<绝对路径|大小|mtime>`；`read-*` 的键是
+  `csv:`/`parquet:`/`json:`/`excel-native:` + `input-fingerprint`（绝对路径、
+  字节数、mtime）再加 reader 选项（sheet / format / all-varchar 等）。
+  同一文件重复读复用同一张表；文件被改写则指纹变、换新表。
+  映射表是模块级 `%INPUT-NAMES`，赋值必须用 `//=` —— 写成 `%h{$k} // $expr`
+  是"取值"，不会写回，症状是每次读都建新表。引擎也进键是故意的：native 与
+  纯 Raku 的 INTERVAL 类型映射不同，混用会掩盖差异（`t/17` 要的就是两张表）。
+- **`read-*` 现在把结果物化进临时表**（0.55.0，§8.65）：`relation-sql` 是
+  `SELECT * FROM "__duckula_input_<n>"`，派生查询不再重扫文件。指纹 =
+  绝对路径 + 字节数 + mtime，同指纹复用同一张表（`%INPUT-NAMES//=`），文件改写
+  才换新表；旧 Frame 保持旧内容的快照语义。`scan-*` 保持惰性，一行不读。
+  代价是数据在内存里多住一份 —— 超大文件用 `scan-*` 或磁盘库。
+- **`DB::DuckDB::Result` 没有 `.rows`**（0.55.0 踩到）：`Session` 内部用
+  `self.conn.query(...)` 拿到的 Result 只能用 `.arrays` / `.column-views`；
+  要按行读就得先 `self.sql(...)` 变成 Frame，再 `.rows`。
 - **`drop-views` 默认保护活对象引用的视图**，要全清得 `:force`。保护靠视图名
   引用计数，而计数在 `DESTROY` 里归还 —— Rakudo 普通对象常常到进程退出才
   finalize，所以默认保护可能"多保护一段时间"，这是有意为之（见 §8.57）。
@@ -322,6 +333,7 @@ t/49-input-tables.rakutest       输入临时表复用（同文件/文件改写/
 t/51-v0530-aggregates.rakutest     Series 五个聚合的语义与类型契约（42 项）
 t/52-rakuish-boundary.rakutest    Rakuish 边界的五件契约（columns-typed / IPC /
                                  head 惰性 / dtype 映射 / append-arrow，44 项）
+t/53-input-scan.rakutest          read-* 只扫一次（落临时表 / 指纹复用 / 快照语义 / 18 项）
 ARCHITECTURE.md                  设计档案，§8.x 每节一个决策 + 实测数字
 README.md                        面向用户；「状态」段按版本倒序累积
 COOKBOOK.md                      场景手册（87 个代码块，全部实跑校验过）

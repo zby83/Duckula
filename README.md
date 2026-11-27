@@ -429,6 +429,18 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.55.0**：读文件只扫一次（issue #IKYJSY）——
+  - `read-csv` / `read-parquet` / `read-json` / `read-excel`（原生路径）第一次执行时
+    把结果落进一张连接级 `TEMP TABLE`，返回的 Frame 指向那张表。派生查询
+    （`to-table` / `filter` / `with-column` / `agg` ...）不再重新扫盘；
+  - 同一文件（路径 + 字节数 + mtime 相同）重复读复用同一张表，临时表不会累积；
+    文件改写后才换新表，**旧 Frame 保持旧内容的快照语义**；
+  - 文件被移走/改名后，已读到的 Frame 照常派生——以前会报
+    `IO Error: No files found that match the pattern ...`；
+  - `scan-csv` / `scan-parquet` / `scan-json` / `scan-excel` **完全不变**（仍是惰性，
+    一行不读、一张表不建）；代价是读进来的数据在内存里多住一份，超大文件请用 `scan-*`；
+  - `t/53-input-scan.rakutest` 18 项回归，全套 54 文件 1880 项。
+
 - **v0.54.1**：给下游一个能问的版本入口 ——
   - 新导出 `version()`（`our sub version(--> Version)`）：`use Duckula` 后
     直接 `version() >= v0.54.0` 就能做版本门槛，不用再靠

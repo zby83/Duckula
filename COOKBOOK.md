@@ -299,6 +299,18 @@ say $df.elems;      # 10
 - 空单元格 → NULL，不是空串。
 - 路径按 Raku 的当前目录解析；带空格或引号没问题（Duckula 自己拼 literal）。
 
+**坑**
+
+- `read-*` 只扫一次文件：第一次读就把结果落进会话里的临时表，之后 `filter` /
+  `to-table` / `agg` 查的都是那张表，不再重扫盘。所以文件被改名、删掉之后，
+  已经读到的 Frame 照常能派生（v0.55.0 起；以前会报
+  `No files found that match the pattern`）。
+- 这是**快照**语义：文件在后台被改写，不影响已读到的 Frame。要读新内容就重新
+  `read-csv`——路径 + 字节数 + mtime 变了才会开新表，没变就复用同一张。
+- 代价是数据在内存里多住一份。超大文件只做一次转换时，用
+  `scan-csv(...).collect` 这条惰性路径（一行不读、一张表不建），或者把库放在
+  磁盘上（`Duckula::Session.new(:db<file.duckdb>)`）。
+
 ### 3.2 Parquet / JSON
 
 ```raku

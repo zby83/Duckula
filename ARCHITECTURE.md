@@ -3596,6 +3596,105 @@ our sub version(--> Version) is export { Version.new($VERSION) }
 
 测试：`t/00-load.rakutest` 7 项，全套 53 文件 **1860 项**。
 
+## 8.65 输入文件只扫一次：read-* 落临时表（v0.55.0，issue IKYJSY）
+
+### 8.65.1 问题：Frame 的真相是 `relation-sql`，而它是"重新执行"的
+
+`Session.read-csv` / `read-parquet` / `read-json` / `read-excel`（原生路径）返回的
+Frame，`relation-sql` 里是一条**自包含的读文件语句**：
+
+```sql
+SELECT * FROM read_csv_auto('/data/orders.csv')
+```
+
+`rows` / `head` 之所以能出数，是因为 `Session.sql` 在构造时 `conn.query` 执行过它
+一次。但那只是"看过一眼"——Frame 保存的不是数据，是 SQL 文本。于是：
+`to-table`、`filter`、`with-column`、`GroupBy.agg` 任何 **派生查询**再执行
+`relation-sql` 时，DuckDB 会把**文件从头再扫一遍**。
+
+issue IKYJSY 量到的代价：148 MB / 83.7 万行 xlsx，`read-excel` 12.5 s，
+紧接着 `.with-column(...).to-table(...)` 又 12.7 s；而先 `CREATE TABLE AS SELECT`
+物化一次，后面的 cast + to-table 只要 0.2 s。**真正致命的是语义不一致**：
+
+```raku
+my $df = $d.read-csv('orders.csv');   # 读过一次，rows 可用
+'orders.csv'.IO.rename('orders-old.csv');
+$df.to-table('t');                    # IO Error: No files found that match the pattern
+```
+
+数据明明已经在内存里（`$df.rows` 还是 100 万行），派生查询却报文件不存在。
+
+### 8.65.2 修法：读进来就落一张连接级 TEMP TABLE
+
+选的是 issue 里的**方案①**：read-* 第一次执行时 `CREATE TEMP TABLE … AS <读文件 SQL>`，
+返回的 Frame 指向**那张表**而不是文件。
+
+```raku
+# Session.rakumod
+my Int $INPUT-SEQ = 0;
+my %INPUT-NAMES;
+
+sub input-fingerprint(Str:D $path --> Str) {
+    my $io = $path.IO;
+    $io.absolute ~ "\0" ~ $io.s ~ "\0" ~ $io.modified.Str;
+}
+
+sub input-table-name(Str:D $key --> Str) {
+    %INPUT-NAMES{$key} //= ('__duckula_input_' ~ (++$INPUT-SEQ));
+}
+
+method !read-file(Str:D $key, Str:D $source-sql --> Duckula::Frame) {
+    my Str $table = input-table-name($key);
+    my $res = self.conn.query(
+        'SELECT count(*) FROM duckdb_tables() WHERE table_name = ?', $table);
+    my Int $exists = $res.arrays[0][0].Int;
+    self.execute('CREATE TEMP TABLE ' ~ quote-ident($table) ~ ' AS ' ~ $source-sql)
+        unless $exists;
+    self.sql('SELECT * FROM ' ~ quote-ident($table));
+}
+```
+
+读文件的 SQL 本身没变（还是绑定参数 + `render-bindings` 固化成自包含文本），
+只是从"每次派生都执行它"变成"只执行一次，结果进表"。
+
+| 选择 | 为什么 |
+|---|---|
+| 连接级 `TEMP TABLE`，不是 `TABLE` | 会话结束自动消失，不污染用户库；同名重读要复用，所以必须活到会话结束 |
+| 指纹 = 绝对路径 + 字节数 + mtime | 同一文件重复读要复用到同一张表，否则临时表会随读的次数无限膨胀 |
+| 表名按指纹派生并记在 `%INPUT-NAMES` | 表名固定便于排查（`__duckula_input_3`）；`//=` 保证同一指纹只分配一次 |
+| `CREATE TABLE IF NOT EXISTS` 不用，改查 `duckdb_tables()` | DuckDB 的 `IF NOT EXISTS` 在"表存在但列不同"时仍然报错，显式查更可控 |
+
+### 8.65.3 由此确定的行为（都是可观察的）
+
+- `read-csv(...).relation-sql` 现在是 `SELECT * FROM "__duckula_input_1"`，
+  **不含** `read_csv_auto`，也不含输入路径。
+- 同一路径 + 同字节数 + 同 mtime 的第二次 `read-csv` → **同一张表**，临时表数不变。
+- 文件被改写（size/mtime 变）→ 指纹变 → 新表；**旧 Frame 仍读到旧内容**，
+  这正是"物化的快照语义"，和 `scan-*` 的"每次执行都读当前文件"形成对照。
+- 文件被改名/删除后，已读到的 Frame 照常 `filter` / `to-table`——不再有
+  `IO Error: No files found that match the pattern`。
+- `scan-csv` / `scan-parquet` / `scan-json` / `scan-excel` **完全不变**：仍是惰性
+  计划，`explain` 里仍能看到 `read_csv_auto`，一行不读、一张表不建。
+
+代价写在明处：读进来的数据在**内存里多住一份**（临时表 + DuckDB 缓冲）。这正是
+`scan-*` 存在的理由——只做一次转换（`scan-csv(...).collect.to-table(...)`）时，
+惰性路径与物化路径都只扫一次，但惰性路径不会把数据留在内存。超大文件或内存紧时，
+用 `scan-*` 或直接把库放在磁盘上（`Session.new(:db<file.duckdb>)`）。
+
+`read-excel` 的两条路径语义现在一致了：纯 Raku 兜底（`Duckula::ExcelRead`）
+本来就先建临时表，原生路径这次也补齐（issue 里点出的"语义不一致"已消除）。
+
+### 8.65.4 回归测试
+
+`t/53-input-scan.rakutest`（18 项）覆盖：落表而非文件、重复读复用、
+文件移走后 `to-table` 与 `filter` 仍成功、文件改写后新旧快照并存、
+`read-parquet` / `read-json` 同路径、`scan-csv` 仍惰性且不建表。
+另改了三处既有契约断言：`t/05`（relation-sql 形态 + 复用）、
+`t/28`（JSON 同理）、`t/12`（`scan-csv` 与 `read-csv` 的对比改成按城市排序后比较——
+分组行序本来就不保证，物化前后更不该依赖它）。
+
+测试：`t/53-input-scan.rakutest` 18 项，全套 54 文件 **1880 项**。
+
 ---
 
 
