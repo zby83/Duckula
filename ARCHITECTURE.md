@@ -3360,6 +3360,106 @@ Could not convert string 'oops' to DOUBLE`。`read-excel` 捕获后退回纯 Rak
 sql-literal 5 + read-arrow 4 + reject-named 18 + read-excel 4），全套 51 文件
 **1769 项**。
 
+### 8.62 Series 聚合回到 SQL，并修掉 ColumnView 的三个聚合 bug（v0.53.0）
+
+#### 1. 为什么又下推：§8.50 的取舍有前提是错的
+
+§8.50 记录 0.43.0 把 `Series.sum/min/max/mean/count` 下推、0.45.0 又撤回，
+理由是"类型正确 + 不触发物化"。复核这条取舍时量了 1,000,000 行的一列：
+
+| 列类型 | ColumnView 路径 | SQL 路径（下推后） |
+|---|---|---|
+| BIGINT | 0.80 s | 0.061 s |
+| HUGEINT | 2.22 s，**值错** | 0.006 s，值对 |
+| DECIMAL(18,3) | 2.06 s，Num 有浮点误差 | 0.006 s，Rat 精确 |
+| DOUBLE | 5.37 s（1M 行含 NULL） | 0.006 s |
+
+"不触发物化"只对**整列取值**成立；聚合只返回一行，不会搬数据。真正的问题
+是"类型正确"那一半 —— ColumnView 的聚合本身有 bug，而且不是偶发。
+
+#### 2. DB::DuckDB 侧：`ColumnView.!agg` 的三个缺陷（1.4.3 修）
+
+`lib/DB/DuckDB/ColumnView.rakumod` 的 `!agg` 以前：
+
+1. **128 位类型读错字。** HUGEINT / UHUGEINT / DECIMAL(>18 位) 的元素是
+   两个 64 位字，`nativecast(CArray[uint64])` 之后 `$ca[$k]` 只拿到低字，
+   于是求和把"低字/高字"混在一起：0..9 的 HUGEINT 列 `sum()` 得 **10**
+   （真值 45），×1000 得 10000；负值高字全 1，`sum()` 能给出
+   **147573952589676412914**（1.4e20 的越界垃圾）。`at()` / `int64()` 是对的
+   （按 `2*off`、`2*off+1` 读并对高字做符号扩展），只有 `!agg` 走错了。
+2. **非 raw 列直接返回 Any。** VARCHAR / DATE / TIMESTAMP 列不是 raw，
+   `!agg` 第一行 `return Any unless $!raw` 就把它们全挡掉了：文本列的
+   `.min` / `.max` 永远是 Any（SQL 明明给得出 `"a"` / `"2024-01-01"`）。
+3. **DECIMAL 走浮点累加器。** `$is-int = !is-float && tid != DECIMAL` 把
+   DECIMAL 排除在整数累加之外，累加器从 `0e0` 起步，精度在缩放前就丢了；
+   `mean` 还会把 Any 除进数字上下文，打一行 "Use of uninitialized value"。
+
+修法：128 位按字对还原（与 `int64` 同一套符号扩展）；非 raw 列改走
+`!agg-decoded`，用 `cmp` 比较（注意 Raku 的 `<=` / `>=` 对 Str 会 numify 成
+Failure，`max` 因此以前会返回最小值）；DECIMAL 用 Int 累加、最后一次性缩放；
+`mean` 在 `sum` 未定义时返回 Any。`t/06-column-view.rakutest` 加了一节
+（61 项里的 43–61），把 128 位求和、文本/时间 min/max、可空列、全 NULL 列
+都钉住。
+
+#### 3. Duckula 侧：五个聚合下推，语义对齐 pandas
+
+`lib/Duckula/Series.rakumod` 新增三个私有方法：
+
+- `!sql-type`：`$!frame.dtypes{$!name}`（裸 Series 给空串）；
+- `!agg-sql($fn, :$zero-if-null)`：拼 `fn(col)`，浮点列追加
+  `FILTER (WHERE NOT isnan(col))`，`COALESCE(expr, 0)` 可选，最后走
+  `!scalar`；
+- `!require-numeric($agg)`：非数值列 `die Duckula::X::Series`，消息带
+  `cast it to a numeric type first (cast('x' => 'DOUBLE'))`。
+
+`count` / `sum` / `min` / `max` / `mean` 全部改成走 SQL（裸 Series 保留
+ColumnView 退路）。几个刻意的语义选择：
+
+- **NaN 当缺失值**（pandas 的 skipna）：DuckDB 把 NaN 当作可排序的值，
+  无过滤时 `SUM` 传播 NaN、`MAX` 返回 NaN；`FILTER (WHERE NOT isnan(...))`
+  让 `[1.5, NaN, NULL]` 的五个聚合都给 `1.5`，`count` 给 1。
+- **空集/全 NULL 的 `sum` 给 0**（pandas 的单位元），`min` / `mean` 给 Any。
+  以前空表 sum 给 Any，全 NULL 给 0，两条路径不一致。
+- **`count` 也下推**：pandas 的 `count` 不计 NaN，而 `ColumnView.count` 只
+  看 NULL 位，NaN 会被算进去。
+- **`mean` 对 BOOLEAN 用 `avg(CAST(col AS BIGINT))`**：DuckDB 没有
+  `avg(BOOLEAN)`，而 pandas 的 bool 列平均是 True 的比例。
+
+类型契约（与 `GroupBy.agg` 走同一条 `column-decode`）：
+
+| 列类型 | sum | min / max | mean |
+|---|---|---|---|
+| 整数 / HUGEINT | Int | Int | Num |
+| DECIMAL | Rat（精确） | Rat | Num |
+| FLOAT / DOUBLE | Num | Num | Num |
+| VARCHAR / DATE / TIMESTAMP | 报错（`Duckula::X::Series`） | Str | 报错 |
+| BOOLEAN | Int（True 的个数） | Bool | Num（比例） |
+| 全 NULL / 空集 | 0 | Any | Any |
+
+`!scalar` 也改了：不再造派生 Frame 走 `Frame.rows`，而是直接
+`$f.session.conn.query($sql)` 再用 `column-decode` 解码。原因有两条 ——
+聚合结果只有一行，走 rows 会触发 `Frame.materialize` 计数器（`t/44`
+守着"取列不物化"），而且白建一个 Frame。
+
+#### 4. Arrow::IPC 的边界：维持现状，写进约定
+
+结论是**保留独立包**（`Arrow::IPC` 仍是硬依赖），理由与 §8.58 第 6 节一致：
+
+1. 无 arrow 扩展时它是唯一的读写路径（`arrow-available` 为 False 的机器
+   只能靠 Raku 编解码），依赖方向不能反过来；
+2. `Rakuish` 等下游直接 `use Arrow::IPC`，把它并回 Duckula 会让这些包拖着
+   整个 Duckula + DB::DuckDB + libduckdb；
+3. 零依赖（只有 FlatBuffers + IPC + C data 六模块），和 DuckDB 驱动没有耦合。
+
+要补的只是文档约定（不是代码）：`Arrow::IPC` 的 `Result` 不能与 Duckula 的
+`Frame` 共享（`Frame` 必须拥有独立 `Result`，见踩坑清单）；原生
+`to-arrow-ipc` 与纯 Raku 编码器产出的字节不保证相等，只保证互相可读 ——
+测试只断言"能读回同样的值"，不断言字节相等（`t/48` §11/§12、`t/11`、
+`t/39`、`t/40` 都是这个口径）。
+
+测试：`t/51-v0530-aggregates.rakutest` 42 项，`t/06-column-view.rakutest`
+61 项（DB-DuckDB 仓库），全套 52 文件 **1811 项**。
+
 ---
 
 ## 9. SQL 入口与混合查询

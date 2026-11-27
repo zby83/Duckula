@@ -1,32 +1,32 @@
-# Duckula 交接说明（2026-11-27，v0.52.1）
+# Duckula 交接说明（2026-11-27，v0.53.0）
 
 接手对象：继续做 Duckula（Raku 的 DataFrame 库，DuckDB 做执行引擎）的同学。
-本文描述 **0.52.0 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
+本文描述 **0.53.0 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
 
 ---
 
 ## 0. 一句话现状
 
-`C:\Users\Administrator\duckula` 在 **v0.52.1**，工作区干净、与
-`origin/master` 一致，全套测试 **51 文件 1769 项 0 失败**。
+`C:\Users\Administrator\duckula` 在 **v0.53.0**，工作区干净、与
+`origin/master` 一致，全套测试 **52 文件 1811 项 0 失败**。
 0.49.0 修完 P0（十组静默错误），0.50.0 修完 P1（生命周期 / 沙箱 / join /
 IPC 写失败的原子性），0.51.0 修完 P2（排序合并、辅助列名、复合聚合、空集
 sum、Excel 自闭合标签与 zip bomb），0.51.1 补上了**原生 IPC 路径的验证**
 （本机 arrow 扩展已可用），0.51.2 修掉原生 IPC 临时视图的**命名冲突**并记录
 xlsx 的两条格式边界，0.51.3 把读入的临时表改成**按输入指纹命名并复用**
-（同一个文件重复读不再攒表），并加了 `tools/run-tests.raku` 测试脚本。0.52.0 把一批"静默出错"改成当场报错（§8.61：iloc 行号、unpivot NULL 行、asof 毫秒容差、sql-literal 微秒、read-arrow `:name` 撞名、缓存指纹 ctime、Excel 原生兜底、未知命名参数）。
+（同一个文件重复读不再攒表），并加了 `tools/run-tests.raku` 测试脚本。0.52.0 把一批"静默出错"改成当场报错（§8.61：iloc 行号、unpivot NULL 行、asof 毫秒容差、sql-literal 微秒、read-arrow `:name` 撞名、缓存指纹 ctime、Excel 原生兜底、未知命名参数）。0.53.0 是两条设计取舍的收口：`Series` 五个聚合**重新下推**到 SQL（1M 行 0.80–5.37 s → 0.006–0.061 s，HUGEINT 从错值变正确、DECIMAL 从 `Num` 变精确 `Rat`），为此修掉 `DB::DuckDB` 1.4.3 里 `ColumnView.!agg` 的三个 bug；`Arrow::IPC` 维持独立包边界，只补了两条使用约定（§8.62）。
 WSL 已恢复（FedoraLinux-45 / moar-2026.11），`t/40` 跑通 6/6，**旧的段错误
-未能复现**；v0.52.1 又在 WSL 里同步 `origin/master`（`fbc5d16`）跑了**全套**：
-51 文件 1769 项 0 失败、57.6s，与 Windows 本机一致。剩余是两个设计取舍
-（Series 聚合下推、Arrow::IPC 边界）与 CI 接线，见 §3。
+未能复现**；v0.52.1 在 WSL 里同步 `origin/master` 跑了**全套**：
+51 文件 1769 项 0 失败、57.6s，与 Windows 本机一致。剩余只有 CI 接线与
+版本对齐，见 §3。
 
 | 项 | 值 |
 |---|---|
 | 仓库 | `C:\Users\Administrator\duckula`（git bash 里 `~/duckula`） |
 | 远端 | `https://gitee.com/skyter10086/duckula.git`，分支 `master` |
 | HEAD | 见 `git log --oneline -1` |
-| 规模 | `lib/` 36 个模块、约 8600 行；`t/` 51 个文件、1769 项断言 |
-| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 → 0.51.2 IPC 临时视图命名 → 0.51.3 输入临时表复用 + 测试脚本 → 0.52.0 静默出错收口 → 0.52.1 入口补齐 + Excel 兜底 |
+| 规模 | `lib/` 36 个模块、约 8700 行；`t/` 52 个文件、1811 项断言 |
+| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 → 0.51.2 IPC 临时视图命名 → 0.51.3 输入临时表复用 + 测试脚本 → 0.52.0 静默出错收口 → 0.52.1 入口补齐 + Excel 兜底 → 0.53.0 Series 聚合下推 + 驱动修复 |
 
 ### 约定（作者明确要求，别破）
 
@@ -49,7 +49,7 @@ WSL 已恢复（FedoraLinux-45 / moar-2026.11），`t/40` 跑通 6/6，**旧的�
 ```powershell
 cd C:\Users\Administrator\duckula
 C:\rakudo\bin\raku.exe tools\run-tests.raku
-# 期望结尾：files: 51  ok: 1769  not-ok: 0  failed files: 0
+# 期望结尾：files: 52  ok: 1811  not-ok: 0  failed files: 0
 ```
 
 也可以只跑几个文件：`C:\rakudo\bin\raku.exe tools\run-tests.raku t/17-arrow-read.rakutest t/49-input-tables.rakutest`。
@@ -60,7 +60,7 @@ C:\rakudo\bin\raku.exe tools\run-tests.raku
 | 依赖 | 版本 |
 |---|---|
 | Rakudo / MoarVM | Windows 版，`C:\rakudo` |
-| DB::DuckDB | 1.4.1（引擎 `library_version` = v2.0.0，2026-11-27 实测） |
+| DB::DuckDB | 1.4.3（引擎 `library_version` = v2.0.0，2026-11-27 实测；1.4.3 修的是 `ColumnView.!agg`，见 §8.62） |
 | Alien::Libduckdb | 1.2.2 |
 | Arrow::IPC | 0.1.3（0.1.3 修了可空 BOOLEAN 的 IPC 写出，必须 >= 0.1.3） |
 | Compress::Zlib::Raw | 2.0.0（META6 要求 `1.0.1+`） |
@@ -77,7 +77,7 @@ C:\rakudo\bin\raku.exe tools\run-tests.raku
   Ubuntu），内核 6.18.58.1-microsoft-standard-WSL2，`HOME=/home/zby`。Raku
   在 `~/.rakubrew/versions/moar-2026.11/bin/raku`（Rakudo/MoarVM 2026.11），
   zef 在同版本 `share/perl6/site/bin/zef`。依赖已装齐（Alien::Libduckdb
-  1.2.2、DB::DuckDB 1.4.1、Arrow::IPC 0.1.3、Compress::Zlib::Raw 2.0.0、
+  1.2.2、DB::DuckDB 1.4.3、Arrow::IPC 0.1.3、Compress::Zlib::Raw 2.0.0、
   DB 0.5）。本地 checkout：`~/duckula` 停在 8eac01b（v0.51.1，尚未同步到
   0.51.3）、`~/Alien-Libduckdb`、`~/DB-DuckDB`、`~/arrow-ipc`。
   `t/40-ipc-bounds.rakutest` 在该环境 **6/6 通过，旧的段错误未复现**。
@@ -121,12 +121,14 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 | 0.51.3 | 输入临时表按指纹复用（§8.60） | 同一文件重复读复用同一张临时表（表名由路径+大小+mtime 派生，引擎/reader 进键），会话内不再累积表；新增 `tools/run-tests.raku` 与 `t/49` |
 | 0.52.0 | 静默出错收口（§8.61） | iloc 不再把同名数据列当行号；unpivot 默认保留 NULL 行；asof 时间键容差改毫秒；sql-literal 保留微秒；read-arrow `:name` 撞名报错；缓存指纹加 ctime；Excel 原生失败兜底；未知命名参数报错 |
 | 0.52.1 | 入口补齐 + Excel 兜底回归（§8.61.9） | Session.sql / Session.execute、LazyFrame.sql、resample().agg、Expr 的 over / cum-* / shift / diff / rank / rolling-* 共 14 处补 reject-named；read-excel 兜底用 write-xlsx 造夹具锁住 |
+| 0.53.0 | Series 聚合下推 + 驱动修复（§8.62） | 五个聚合改走 SQL（1M 行 0.80–5.37 s → 0.006–0.061 s）；HUGEINT 求和从错值变正确、DECIMAL 从 `Num` 变精确 `Rat`、文本/时间 min/max 从 Any 变真值；NaN 按 pandas skipna、空集 sum=0；DB::DuckDB 1.4.3 修 `ColumnView.!agg` 三个 bug；`t/51` 42 项 |
 
 更早的 0.1.0–0.37.0 见 README「状态」段。**明确不要动的**：
 
 - 算子层（filter / join / groupby 一律翻译成 SQL 交给 DuckDB，别在 Raku 里重写）；
-- `Series.sum / min / max / mean / count` 走 `ColumnView`（0.43 的下推试过，
-  0.45 因类型语义回退，见 §8.50）；
+- `Series.sum / min / max / mean / count` 走 SQL 下推（`Series.rakumod` 的
+  `!agg-sql` + `!scalar`）。别退回 `ColumnView` 聚合：§8.50 的"类型正确"
+  前提已被证伪，实测慢 30–900 倍且 HUGEINT 值错（§8.62）；
 - `Arrow.from-frame` 的**独立** query（它必须拥有自己的 Result，`free` 才安全）。
 
 ---
@@ -154,13 +156,19 @@ wsl -d FedoraLinux-45 -e bash -lc 'cd ~/duckula && ~/.rakubrew/versions/moar-202
 `tools/run-tests.raku`，**Gitee Go 配置尚未提交**，接的时候照 `.github` 那份
 改路径即可。
 
-### P2：两个设计取舍（不是 bug）
+### P2：两条设计取舍（已在 0.53.0 收口）
 
-- `Series` 聚合是否重新下推（§8.50 的取舍：要重做需先对齐 DECIMAL、空值、
-  额外查询三件事）；
-- `Arrow::IPC` 的长期边界（§8.58 末节）：目前保留为独立包 —— 离线/无 arrow
-  扩展时是唯一读写路径，Rakuish 也直接依赖它，且它零依赖。即便本机现在
-  arrow 扩展可用，也不建议并回 Duckula（会让 Rakuish 反向依赖 Duckula）。
+- **`Series` 聚合**：0.45.0 的"回退 ColumnView"作废，五个聚合改回 SQL 下推。
+  依据是 1M 行实测（BIGINT 0.80 s→0.061 s、HUGEINT 2.22 s 且值错→0.006 s、
+  DECIMAL 2.06 s `Num`→0.006 s 精确 `Rat`、DOUBLE 5.37 s→0.006 s）与
+  pandas 语义对齐（NaN 走 `FILTER (WHERE NOT isnan(...))`、空集 sum=0、
+  `BOOLEAN` 的 mean 用 `avg(CAST(col AS BIGINT))`）。**前提是驱动先修好**：
+  `DB::DuckDB` 1.4.3 修了 `ColumnView.!agg` 的 128 位字对、非 raw 列
+  min/max、DECIMAL 精度三处。细节见 §8.62。
+- **`Arrow::IPC` 边界**：维持独立的硬依赖包，不并回 Duckula —— 离线/无
+  arrow 扩展时它是唯一读写路径，`Rakuish` 等下游直接依赖它，且它零依赖。
+  只补两条文档约定：`Frame` 必须拥有独立 `Result`；原生编码器与纯 Raku
+  编码器只保证互相可读，不保证字节相等。
 
 ### 已完成的验证（0.51.1）
 
@@ -243,6 +251,22 @@ Raku 解码器读原生文件（可空布尔/LIST）—— 都在 `t/48` 最后�
   DB::DuckDB 模块号（1.4.1）不等于引擎版本；碰语句语法差异先看这个。
 - **PowerShell 5.1 的 `Set-Content -Encoding utf8` 会写 BOM**；改仓库里的
   UTF-8 文件用 .NET `UTF8Encoding($false)`，否则 diff 里多出 `EF BB BF`。
+- **`ColumnView.!agg` 在 DB::DuckDB 1.4.2 及以前对 128 位列是错的**：HUGEINT /
+  UHUGEINT / DECIMAL(>18 位) 的元素是两个 64 位字，`nativecast(CArray[uint64])`
+  之后 `$ca[$k]` 只拿到低字，求和把"低字/高字"混在一起（0..9 的 HUGEINT 列
+  `sum` 得 10，负值给 1.4e20 的垃圾）。1.4.3 起按 `$ca[$k*2]` / `$ca[$k*2+1]`
+  字对还原，写这类聚合代码时别再用 `$ca[$k]`。窄整数与 128 位可以用
+  `$!width == 16` 区分（DECIMAL 的 width 来自 `raw-width(decimal-internal-type)`）。
+- **Raku 的 `<=` / `>=` 对 Str 会 numify 成 Failure**：`"a" <= "b"` 返回
+  `Failure.new(X::Str::Numeric)`，不是布尔。字符串比较用 `cmp`
+  （`Order::Less` / `Order::More`）；踩过这个坑的 `max` 会静默返回最小值。
+- **浮点列聚合要自己排除 NaN**：DuckDB 把 NaN 当可排序值，不写
+  `FILTER (WHERE NOT isnan(col))` 时 `SUM` 传播 NaN、`MAX` 返回 NaN；pandas 的
+  语义是 skipna。`BOOLEAN` 列没有 `avg` 候选函数（`Binder Error`），要
+  `avg(CAST(col AS BIGINT))`。
+- **`Series` 聚合别走 `Frame.rows`**：会触发 `Frame.!materialize` 的计数器
+  （`t/44` 守着"取列不物化"），还白建一个派生 Frame。`Series.!scalar` 直接
+  `$f.session.conn.query($sql)` + `column-decode`，一条 SQL 一行结果。
 
 ---
 

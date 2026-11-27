@@ -424,6 +424,29 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.53.0**：`Series` 的五个聚合（`sum` / `min` / `max` / `mean` / `count`）
+  回到 SQL，并修掉驱动里让这条路以前不可信的三个 bug ——
+  - **性能与正确性双修**：1,000,000 行的一列，`Series.sum` 从
+    `ColumnView` 路径的 0.80–5.37 s 降到 0.006–0.061 s；HUGEINT 以前求和
+    是**错的**（0..9 的和算出 10，负值算出 1.4e20 的垃圾），DECIMAL 以前
+    返回有浮点误差的 `Num`，现在是精确的 `Rat`；
+  - **驱动 `DB::DuckDB` 1.4.3**：`ColumnView.!agg` 三个缺陷 —— 128 位类型
+    （HUGEINT / UHUGEINT / DECIMAL(>18 位)）只读了低 64 位字；VARCHAR /
+    DATE / TIMESTAMP 这类非 raw 列的 `min` / `max` 一律 Any；DECIMAL 用
+    浮点累加器丢精度，`mean` 还会打 "Use of uninitialized value"；
+  - **pandas 语义**（`skipna`）：浮点列的聚合带
+    `FILTER (WHERE NOT isnan(col))`，`[1.5, NaN, NULL]` 的五个聚合都返回
+    `1.5`、`count` 返回 1；空集/全 NULL 的 `sum` 给 0，`min`/`mean` 给 Any；
+    `BOOLEAN` 列的 `mean` 是 True 的比例（`avg(CAST(col AS BIGINT))`，
+    DuckDB 没有 `avg(BOOLEAN)`）；
+  - **非数值列报错而不是算错**：`VARCHAR` / `DATE` / `TIMESTAMP` 上调用
+    `sum` / `mean` 报 `Duckula::X::Series` 并提示先 `cast`，`min` / `max`
+    照常可用；
+  - **Arrow::IPC 边界维持现状**（独立包、硬依赖、零依赖），只把两条使用约定
+    写进文档：`Frame` 必须拥有独立 `Result`；原生编码器与纯 Raku 编码器只
+    保证互相可读，不保证字节相等。
+  `t/51` 42 项（新增），DB-DuckDB `t/06` 扩到 61 项，ARCHITECTURE 增 §8.62，
+  全套 52 文件 **1811 项**。
 - **v0.52.1**：v0.52.0 的两处收尾 ——
   - **`*@` slurpy 入口补齐 `reject-named`**：`Session.sql` / `Session.execute`、
     `LazyFrame.sql`、`resample().agg`，以及 `Expr` 的 `over` / `cum-sum` /
