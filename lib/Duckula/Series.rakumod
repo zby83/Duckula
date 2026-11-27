@@ -68,6 +68,15 @@ my sub series-binop(Str:D $op, $a, $b) {
     $s.apply-expr($e);
 }
 
+# 聚合下推的类型判定（v0.53.0）。用 DuckDB 的物理类型串，因为 DECIMAL 的
+# 精度写在类型名里（`DECIMAL(18,3)`），只能靠前缀判断。
+my constant $FLOAT-SQL = set <FLOAT DOUBLE REAL>;
+my constant $NUMERIC-SQL = set <
+    TINYINT SMALLINT INTEGER BIGINT HUGEINT
+    UTINYINT USMALLINT UINTEGER UBIGINT
+    FLOAT DOUBLE REAL BOOLEAN
+>;
+
 #| 一列数据：DB::DuckDB::ColumnView 的薄包装 + Frame 算子的代理。
 #|
 #| 两层职责（v0.19.0 起）：
@@ -142,15 +151,30 @@ class Duckula::Series does Iterable {
     }
 
     #| 在来源 Frame 上跑一条只有一行的聚合 SQL，取回标量。
-    #| 走 Frame.rows（RowsView 解码链路已处理 HUGEINT→Int、DECIMAL→Rat
-    #| 还原，统计结果不该以十进制字符串漏出来），不触发 Frame.materialize
-    #| 计数器 —— rows() 是 RowsView 惰性路径，列表化只调自己的内部解码。
+    #|
+    #| 不造派生 Frame、也不走 `Frame.rows`：聚合结果只有一行，走 rows 会
+    #| 触发 Frame.materialize 计数器（t/44 守着「取列不物化」），还会白建
+    #| 一个 Frame。这里直接查连接，再用 `column-decode` 解码 —— 同一条
+    #| 解码链路保证 HUGEINT→Int、DECIMAL→Rat，不会漏出十进制字符串。
     method !scalar(Str:D $agg --> Mu) {
         my $f = self!source-frame;
         my Str $q = $f.relation-sql;
-        my $r = $f.derived("SELECT $agg AS __duckula_agg FROM ($q) AS __duckula_src");
-        my @rows = $r.rows;
-        @rows.elems ?? @rows[0][0] !! Any;
+        my Str $sql = "SELECT $agg AS __duckula_agg FROM ($q) AS __duckula_src";
+        my $res = $f.session.conn.query($sql);
+
+        if $res.can('column-views') {
+            my $views = $res.column-views.List;
+            if $views.elems {
+                my @vals = column-decode($views[0]);
+                return @vals.elems ?? @vals[0] !! Any;
+            }
+        }
+
+        # ColumnView 被 DB_DUCKDB_NO_COLUMN_VIEW=1 关掉时的退路：和
+        # Frame 的物化退路一样拿 arrays 的原值（不额外猜测类型）。
+        my @arrays = $res.arrays.List;
+        return Any unless @arrays.elems;
+        @arrays[0].elems ?? @arrays[0][0] !! Any;
     }
 
     #| 造一个「函数调用」Expr：fn("col", 参数...)。
@@ -163,14 +187,64 @@ class Duckula::Series does Iterable {
     }
 
     # ============================================================
-    # 读值与聚合（原始职责，直接代理 ColumnView）
+    # 读值与聚合（读值代理 ColumnView，聚合下推到 SQL —— v0.53.0）
     # ============================================================
+    #
+    # 为什么要改：DB::DuckDB 的 `ColumnView.!agg` 把 128 位类型（HUGEINT /
+    # DECIMAL(>18 位)）当 `CArray[uint64]` 的 word 数组来读，求和时读到的
+    # 是「低字 / 高字」而不是值 —— 0..9 的 HUGEINT 列 sum 得 10（真值 45），
+    # 负值还能读出 1.4e20 这种越界垃圾。同一段代码还把 VARCHAR / DATE /
+    # TIMESTAMP 当整数加（`$is-int` 只看"不是 float 也不是 DECIMAL"），这些
+    # 列的 min/max 一直是 Any。所以聚合不能再走 ColumnView，而 SQL 侧本来
+    # 就有 crate 好的解码链路：RowsView 会把 HUGEINT→Int、DECIMAL→Rat 还原
+    # （`!scalar` 的注释、§8.62）。
 
-    #| 元素个数（含 NULL）。
+    #| 元素个数（含 NULL）。元数据，不需要查询。
     method elems(--> Int) { $!view.elems }
 
-    #| 非 NULL 的个数。
-    method count(--> Int) { $!view.count }
+    #| 非 NULL 的个数。pandas 把 NaN 也算缺失，所以浮点列先过滤 NaN；
+    #| 空表 / 全 NULL 列给 0。
+    method count(--> Int) {
+        return $!view.count unless $!frame.defined;
+        self!agg-sql('count');
+    }
+
+    #| 这一列的 DuckDB 物理类型串；裸 Series（无来源 Frame）给空串。
+    method !sql-type(--> Str) {
+        my $f = $!frame;
+        return '' unless $f.defined;
+        ($f.dtypes{$!name} // '').Str;
+    }
+
+    #| 走一条只有一行的聚合 SQL。浮点列加 `FILTER (WHERE NOT isnan(x))`：
+    #| NaN 在 pandas 里是缺失值，不参与 sum/min/max/count/mean，而 DuckDB
+    #| 把 NaN 当一个能排序的值（SUM 传播 NaN、MAX 返回 NaN）。
+    method !agg-sql(Str:D $fn, Bool :$zero-if-null = False --> Mu) {
+        my Str $col-sql = col($!name).render;
+        my Str $t = self!sql-type;
+        my Str $expr = $fn ~ '(' ~ $col-sql ~ ')';
+        # DuckDB 没有 avg(BOOLEAN)，但 pandas 的 bool 列平均是「True 的比例」，
+        # 所以先转 BIGINT 再平均（sum/min/max 对 BOOLEAN 原生可用）。
+        $expr = 'avg(CAST(' ~ $col-sql ~ ' AS BIGINT))'
+            if $fn eq 'avg' && $t eq 'BOOLEAN';
+        $expr ~= ' FILTER (WHERE NOT isnan(' ~ $col-sql ~ '))' if $FLOAT-SQL{$t};
+        $expr = 'COALESCE(' ~ $expr ~ ', 0)' if $zero-if-null;
+        self!scalar($expr);
+    }
+
+    #| sum / mean 只对数值列成立。以前 ColumnView 对 VARCHAR 列静默返回
+    #| Any（mean 甚至返回 0.0 并打一行 "uninitialized value" 警告），现在
+    #| 报错并指出补救办法。
+    method !require-numeric(Str:D $agg --> Nil) {
+        my Str $t = self!sql-type;
+        return if $t eq '';
+        return if $NUMERIC-SQL{$t} || $t.starts-with('DECIMAL')
+               || $t.starts-with('NUMERIC');
+        die Duckula::X::Series.new(
+            reason => "$agg is undefined for Series '$!name' of dtype '$t'; "
+                    ~ "cast it to a numeric type first (cast('$!name' => 'DOUBLE'))"
+        );
+    }
 
     #| 整列取成 List。内部走 Duckula::Decode.column-decode：
     #|   - HUGEINT / DECIMAL / NUMERIC 列的 ColumnView.to-list() 对负值
@@ -184,15 +258,36 @@ class Duckula::Series does Iterable {
     #| 所以 Series.to-list() 现在和 Frame.rows 走同一份解码逻辑，类型一致。
     method to-list(Bool :$typed = False --> List) { column-decode($!view) }
 
-    #| SUM，跳过 NULL。整数列返回 Int，浮点列返回 Num。
-    method sum(--> Mu) { $!view.sum }
+    #| SUM，跳过 NULL 与 NaN（pandas 的 skipna）。整数列 → Int，DECIMAL →
+    #| Rat（精确，与 GroupBy.agg(sum) 走同一条 rows 解码），浮点 → Num；
+    #| 空表 / 全 NULL 列给 0（pandas 的单位元语义；全 NULL 的 ColumnView
+    #| 以前也给 0，空表给 Any，这里统一）。
+    method sum(--> Mu) {
+        return $!view.sum unless $!frame.defined;
+        self!require-numeric('sum');
+        self!agg-sql('sum', :zero-if-null);
+    }
 
-    method min(--> Mu) { $!view.min }
+    #| 最小值。任何可比较类型都成立（字符串 / 日期按字典序），返回值走
+    #| rows 解码：Int / Rat / Num / 文本。全 NULL 与空表给 Any。
+    method min(--> Mu) {
+        return $!view.min unless $!frame.defined;
+        self!agg-sql('min');
+    }
 
-    method max(--> Mu) { $!view.max }
+    #| 最大值，类型与语义同 min。
+    method max(--> Mu) {
+        return $!view.max unless $!frame.defined;
+        self!agg-sql('max');
+    }
 
-    #| sum / count，全 NULL 时返回 Any。
-    method mean(--> Mu) { $!view.mean }
+    #| sum / count（AVG 下推）。整数列也给 Num（pandas 的 float64 语义）；
+    #| 全 NULL 与空表给 Any。
+    method mean(--> Mu) {
+        return $!view.mean unless $!frame.defined;
+        self!require-numeric('mean');
+        self!agg-sql('avg');
+    }
 
     #| 第 $i 个值（0 基），越界返回 Any，NULL 也是 Any。
     method at(Int $i --> Mu) { $!view.at($i) }

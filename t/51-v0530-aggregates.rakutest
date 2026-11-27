@@ -1,0 +1,120 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+# v0.53.0：Series 聚合下推的回归清单（ARCHITECTURE §8.62）。
+#
+# 为什么整批改下推：DB::DuckDB 的 `ColumnView.!agg` 把 128 位类型（HUGEINT /
+# DECIMAL >18 位）当 uint64 字数组来读，HUGEINT 列 0..9 求和得 10（真值 45），
+# 负值还能读出 1.4e20 的越界垃圾；VARCHAR/DATE/TIMESTAMP 列的 min/max 一直是
+# Any；DECIMAL 走浮点累加器丢精度。同一批断言同时钉住"下推后结果正确"和
+# "类型与 GroupBy 一致"。
+plan 42;
+
+my $d = duckula;
+
+# 基础数值表：10 行，覆盖整数 / 128 位 / 定点 / 浮点 / 全 NULL。
+my $f = $d.sql(q{
+    SELECT i::HUGEINT                               AS huge,
+           (i::BIGINT * 1000000)                    AS big,
+           (i::DECIMAL(38,6) * 1234)                AS dec6,
+           (i::DECIMAL(6,2) * 1.5)                  AS dec2,
+           (i % 2 = 0)                              AS bo,
+           CASE WHEN i % 5 = 0 THEN NULL ELSE (i * 11)::BIGINT END AS nullable
+    FROM range(10) r(i)});
+
+my $huge = $f.column('huge');
+
+# --- 128 位：三个聚合都必须读完整的一对 64 位字 -------------------------
+is $huge.sum, 45, 'HUGEINT 求和完整（修前是 10）';
+isa-ok $huge.sum, Int, 'HUGEINT 求和是 Int';
+is $huge.min, 0, 'HUGEINT min';
+is $huge.max, 9, 'HUGEINT max';
+is $huge.mean, 4.5e0, 'HUGEINT mean 是 Num';
+is $huge.count, 10, 'HUGEINT count';
+
+# 负值的 128 位补码：修前这里是 1.47e20 的垃圾值。
+my $neg = $d.sql(q{SELECT (-(i::HUGEINT)) AS h FROM range(10) r(i)}).column('h');
+is $neg.sum, -45, '负 HUGEINT 求和';
+is $neg.min, -9, '负 HUGEINT min';
+is $neg.max, 0, '负 HUGEINT max';
+
+# 超过 int64 的总和：0..4999 * 1e12 = 12497500000000000000
+my $hk = $d.sql(q{SELECT (i::HUGEINT * 1000000000000) AS h FROM range(0, 5000) r(i)}).column('h');
+is $hk.sum, 12_497_500_000_000_000_000, '超 int64 的 HUGEINT 求和精确';
+
+# --- 定点：不能经过浮点累加器 -------------------------------------------
+my $dec = $f.column('dec6');
+is $dec.sum, 55530.Rat, 'DECIMAL(38,6) 求和精确（Rat）';
+isa-ok $dec.sum, Rat, 'DECIMAL 求和是 Rat，不是 Num';
+is $dec.min, 0.Rat, 'DECIMAL min';
+is $dec.max, 11106.Rat, 'DECIMAL max';
+is $dec.mean, 5553e0, 'DECIMAL mean 是 Num';
+is $dec.sum, $f.derived('SELECT sum(dec6) AS v FROM (' ~ $f.relation-sql ~ ') x').rows[0][0],
+   'Series.sum 与 rows 解码路径结果一致';
+
+# --- BIGINT：类型与数值 -------------------------------------------------
+my $big = $f.column('big');
+is $big.sum, 45_000_000, 'BIGINT 求和';
+isa-ok $big.sum, Int, 'BIGINT 求和是 Int';
+
+# --- 文本 / 日期 / 时间戳：min/max 有值，sum/mean 报错 -------------------
+my $t = $d.sql(q{
+    SELECT * FROM (VALUES
+        ('b'::VARCHAR, DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05'),
+        ('d'::VARCHAR, DATE '2024-03-05', TIMESTAMP '2024-03-05 06:07:08'),
+        ('a'::VARCHAR, DATE '2023-12-31', TIMESTAMP '2023-12-31 00:00:01'))
+    AS x(v, d, ts)});
+is $t.column('v').min, 'a', 'VARCHAR min 是值（修前是 Any）';
+is $t.column('v').max, 'd', 'VARCHAR max 是值（修前是 Any）';
+is $t.column('d').min, '2023-12-31', 'DATE min 是文本';
+is $t.column('d').max, '2024-03-05', 'DATE max 是文本';
+is $t.column('ts').min, '2023-12-31 00:00:01', 'TIMESTAMP min 是文本';
+is $t.column('ts').max, '2024-03-05 06:07:08', 'TIMESTAMP max 是文本';
+
+# 不能求和时要报错并给出补救办法，而不是静默 Any。
+sub dies-series(&code, Str:D $needle --> Bool) {
+    my Bool $hit = False;
+    {
+        code();
+        CATCH { default { $hit = ($_ ~~ Duckula::X::Series) && .message.contains($needle) } }
+    }
+    $hit;
+}
+ok dies-series({ $t.column('v').sum }, 'cast it to a numeric type first'),
+   'VARCHAR 求和报 Duckula::X::Series';
+ok dies-series({ $t.column('d').mean }, 'cast it to a numeric type first'),
+   'DATE 求平均报 Duckula::X::Series';
+
+# --- BOOLEAN：sum 计数，mean 是比例，min/max 是 Bool ---------------------
+my $bo = $f.column('bo');
+is $bo.sum, 5, 'BOOLEAN 求和 = True 的个数';
+is $bo.mean, 0.5e0, 'BOOLEAN 平均 = True 的比例（修前 Binder Error）';
+isa-ok $bo.min, Bool, 'BOOLEAN min 是 Bool';
+
+# --- 浮点：NaN 按 pandas 当缺失值跳过 -----------------------------------
+my $nan = $d.sql(q{
+    SELECT * FROM (VALUES (1.5::DOUBLE), (CAST('nan' AS DOUBLE)), (NULL::DOUBLE)) t(x)}).column('x');
+is $nan.sum, 1.5e0, 'NaN 不参与 sum';
+is $nan.min, 1.5e0, 'NaN 不参与 min';
+is $nan.max, 1.5e0, 'NaN 不参与 max';
+is $nan.mean, 1.5e0, 'NaN 不参与 mean';
+is $nan.count, 1, 'NaN 与 NULL 都不计入 count';
+
+# --- NULL 与空表的单位元 ---------------------------------------------
+my $nul = $f.column('nullable');
+is $nul.count, 8, 'nullable 列 count 跳过 NULL';
+is $nul.sum, (^10).grep(* % 5 != 0).sum * 11, 'nullable 列 sum 跳过 NULL';
+
+my $allnull = $d.sql(q{SELECT NULL::BIGINT AS v FROM range(3)}).column('v');
+is $allnull.sum, 0, '全 NULL 列 sum = 0';
+ok !$allnull.min.defined, '全 NULL 列 min = Any';
+ok !$allnull.mean.defined, '全 NULL 列 mean = Any';
+
+my $empty = $d.sql(q{SELECT NULL::BIGINT AS v WHERE 1 = 0}).column('v');
+is $empty.sum, 0, '空表 sum = 0';
+is $empty.count, 0, '空表 count = 0';
+ok !$empty.min.defined, '空表 min = Any';
+
+$d.close;
