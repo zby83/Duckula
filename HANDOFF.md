@@ -177,10 +177,27 @@ wsl -d FedoraLinux-45 -e bash -lc 'cd ~/duckula && ~/.rakubrew/versions/moar-202
 
 ### P1.5：CI 接线
 
-仓库里已有 `.github/workflows/ci.yml`（镜像用）。Gitee 的流水线要在 Gitee Go
-界面里配置，读的是仓库根的 `.workflow/` 目录；当前只提供可执行的
-`tools/run-tests.raku`，**Gitee Go 配置尚未提交**，接的时候照 `.github` 那份
-改路径即可。
+仓库里有**两份**配置：
+
+- `.github/workflows/ci.yml`：GitHub Actions 镜像（setup-raku + zef + 测试）。
+- `.workflow/duckula-ci.yml`：Gitee Go 流水线（`build@gcc`，Ubuntu 20.04）。
+
+Gitee Go 没有 Raku 模板，所以流水线是「自定义」类型：从 rakudo.org 下载
+`rakudo-moar-2026.11-01-linux-x86_64-gcc.tar.gz`（自带 zef；实测最高
+GLIBC_2.14，20.04 兼容），`eval scripts/set-env.sh` 进 PATH，再从 gitee
+fork 装 `Alien::Libduckdb` / `DB::DuckDB` / `Arrow::IPC`，raku.land 装
+`Compress::Zlib::Raw` 与 `DB`，最后跑 `raku tools/run-tests.raku`。
+
+启用步骤（界面里新建，无需模板）：仓库页 → 服务 → Gitee Go → 新建流水线 →
+选「自定义 / 空白」→ 名称填 `duckula-ci`、触发勾 push 到 master → 保存；
+然后把 `.workflow/duckula-ci.yml` 的内容粘进流水线配置（若 Gitee 已生成
+同名 yml，直接用仓库这份覆盖）。首次建好先手动点一次「运行」，看日志确认
+Rakudo 下载与依赖安装都通。
+
+唯一的网络风险：Alien::Libduckdb 的预编译 `libduckdb` 包来自 GitHub
+release，Gitee 共享 runner 访问 GitHub 可能慢/断；脚本已预装
+cmake/ninja/zlib，失败时会自动回退源码构建（5–20 分钟），仍在 200 分钟
+免费额度内。
 
 ### P2：两条设计取舍（已在 0.53.0 收口）
 

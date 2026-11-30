@@ -1,0 +1,64 @@
+# Duckula 的 Gitee Go 流水线（自定义类型，不依赖语言模板）。
+#
+# 怎么建：仓库页 -> 服务 -> Gitee Go -> 新建流水线 -> 选「自定义 / 空白」，
+# 名称填 duckula-ci、触发方式勾 push 到 master。创建后 Gitee 会在仓库根生成
+# .workflow/<name>.yml；把本文件内容粘进去（或先提交本文件、再在流水线页
+# 点「更新配置 / 从仓库读取」）。
+#
+# 用的镜像：build@gcc 插件（Ubuntu 20.04，自带 git/wget/zip/unzip/p7zip/jq）。
+# Raku 不在镜像里，所以这里从 rakudo.org 下官方的 Linux x86_64 发行包：
+# 该包自带 zef，且实测最高只依赖 GLIBC_2.14（20.04 是 2.31，兼容）。
+#
+# 依赖从 gitee 上的 fork 装，避开 GitHub；最后一条命令跑全套测试
+# （tools/run-tests.raku 逐文件执行 t/*.rakutest，失败时退出码非 0）。
+version: '1.0'
+name: duckula-ci
+displayName: Duckula CI（Rakudo v2026.11）
+
+triggers:
+  push:
+    branches:
+      precise:
+        - master
+  pr:
+    branches:
+      precise:
+        - master
+
+stages:
+  - stage: test
+    displayName: 全套测试
+    strategy: naturally
+    trigger: auto
+    steps:
+      - step: build@gcc
+        name: rakudo_tests
+        displayName: 安装 Rakudo + 依赖，跑 t/
+        gccVersion: 10.3
+        commands: |
+          set -euo pipefail
+
+          # 1) Rakudo v2026.11（自带 zef；最高 GLIBC 2.14，20.04 可用）
+          RK=rakudo-moar-2026.11-01-linux-x86_64-gcc
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o /tmp/rakudo.tar.gz "https://rakudo.org/dl/rakudo/${RK}.tar.gz"
+          mkdir -p /opt/rakudo
+          tar xzf /tmp/rakudo.tar.gz -C /opt/rakudo
+          eval "$(/opt/rakudo/${RK}/scripts/set-env.sh)"
+          raku -v
+          zef --version
+
+          # 2) Alien::Libduckdb 优先下预编译包；失败会回退源码构建，
+          #    所以把 cmake/ninja/zlib 装上（装不上也不致命）
+          (apt-get update -qq && apt-get install -y -qq cmake ninja-build zlib1g-dev pkg-config) >/dev/null 2>&1 \
+            || sudo -n bash -c 'apt-get update -qq && apt-get install -y -qq cmake ninja-build zlib1g-dev pkg-config' >/dev/null 2>&1 \
+            || echo "WARN: apt 装 cmake 失败，Alien 只能走预编译包"
+
+          # 3) 依赖：三个走 gitee fork，其余走 raku.land
+          zef install --/test https://gitee.com/skyter10086/Alien-Libduckdb.git
+          zef install --/test https://gitee.com/skyter10086/DB-DuckDB.git
+          zef install --/test https://gitee.com/skyter10086/arrow-ipc.git
+          zef install --/test Compress::Zlib::Raw DB
+
+          # 4) 全套测试（Windows/WSL 之外的第一道远端门禁）
+          raku tools/run-tests.raku
