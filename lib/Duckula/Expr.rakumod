@@ -14,11 +14,12 @@ use Duckula::X::Frame;
 #| （`Use of Nil in string context` + `Cannot unbox a type object (Nil) to a str`），
 #| 而不是给个正常的 "undeclared" 报错。同 §8.4 里记的前向引用坑。
 my constant %AGG-SUFFIX = (
-    sum   => 'sum',
-    avg   => 'mean',
-    min   => 'min',
-    max   => 'max',
-    count => 'count',
+    sum    => 'sum',
+    avg    => 'mean',
+    min    => 'min',
+    max    => 'max',
+    count  => 'count',
+    median => 'median',
 );
 
 #| 累积窗口的帧子句。
@@ -106,6 +107,36 @@ class Duckula::Expr {
     method min(--> Duckula::Expr)   { self!aggregate('min') }
     method max(--> Duckula::Expr)   { self!aggregate('max') }
     method count(--> Duckula::Expr) { self!aggregate('count') }
+    method median(--> Duckula::Expr) { self!aggregate('median') }
+
+    #| 逐元素函数。窗口/聚合标志照常传播：`sum(:v).abs` 仍是聚合，
+    #| `rank().abs` 仍是窗口，`with-column` 的锚定判断不受影响。
+    method abs(--> Duckula::Expr) {
+        Duckula::Expr.new(
+            sql          => "abs({$!sql})",
+            columns      => $!columns,
+            is-aggregate => $!is-aggregate,
+            window       => $!window,
+        );
+    }
+
+    method round(Int $digits = 0 --> Duckula::Expr) {
+        Duckula::Expr.new(
+            sql          => "round({$!sql}, {$digits.Int})",
+            columns      => $!columns,
+            is-aggregate => $!is-aggregate,
+            window       => $!window,
+        );
+    }
+
+    #| 空值判定。`col('x').is-null` 得到布尔 Expr，可直接进 `filter`。
+    method is-null(--> Duckula::Expr) {
+        Duckula::Expr.new(sql => "({$!sql} IS NULL)", columns => $!columns);
+    }
+
+    method is-not-null(--> Duckula::Expr) {
+        Duckula::Expr.new(sql => "({$!sql} IS NOT NULL)", columns => $!columns);
+    }
 
     #| 布尔取反：`col('flag').not`
     method not(--> Duckula::Expr) {

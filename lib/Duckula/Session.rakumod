@@ -218,7 +218,8 @@ class Duckula::Session {
     #|
     #| 路径走 sql-literal（文件名里带单引号也安全，已实测 `tmp-o'rders.csv`）。
     #| 文件只扫一次，内容落到临时表；同一文件重复读复用那张表。
-    method read-csv(Str:D $path --> Duckula::Frame) {
+    method read-csv(Str:D $path, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'read-csv');
         self!read-file(
             'csv:' ~ input-fingerprint($path),
             'SELECT * FROM read_csv_auto(' ~ sql-literal($path) ~ ')'
@@ -226,7 +227,8 @@ class Duckula::Session {
     }
 
     #| 读 Parquet。与 `read-csv` 一样只扫一次、结果进临时表。
-    method read-parquet(Str:D $path --> Duckula::Frame) {
+    method read-parquet(Str:D $path, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'read-parquet');
         self!read-file(
             'parquet:' ~ input-fingerprint($path),
             'SELECT * FROM read_parquet(' ~ sql-literal($path) ~ ')'
@@ -252,8 +254,10 @@ class Duckula::Session {
         Str :$alias = 'duckula_ext',
         Bool:D :$read-only = True,
         Bool :$unsafe = False,
+        *%extra,
         --> Duckula::Frame
     ) {
+        reject-named(%extra, 'read-sql');
         Duckula::SqlDb::attach-db(self, $db, $alias, :$read-only) if $db.defined;
         self.sql($sql, |@args, :$unsafe);
     }
@@ -310,7 +314,8 @@ class Duckula::Session {
     method list-dbs(--> List) { Duckula::SqlDb::list-dbs(self) }
 
     #| 惰性读 CSV：只建计划节点，一行都不读。`collect` 时才真正扫文件。
-    method scan-csv(Str:D $path --> Duckula::LazyFrame) {
+    method scan-csv(Str:D $path, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'scan-csv');
         Duckula::LazyFrame.new(
             session => self,
             plan    => plan-source('SELECT * FROM read_csv_auto(?)', $path),
@@ -318,7 +323,8 @@ class Duckula::Session {
     }
 
     #| 惰性读 Parquet。
-    method scan-parquet(Str:D $path --> Duckula::LazyFrame) {
+    method scan-parquet(Str:D $path, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'scan-parquet');
         Duckula::LazyFrame.new(
             session => self,
             plan    => plan-source('SELECT * FROM read_parquet(?)', $path),
@@ -338,8 +344,10 @@ class Duckula::Session {
         Str :$records,
         Int :$maximum-depth,
         Bool :$ignore-errors,
+        *%extra,
         --> Duckula::Frame
     ) {
+        reject-named(%extra, 'read-json');
         my Str $src = Duckula::IO::json-source-sql(
             :$format, :$records, :$maximum-depth, :$ignore-errors
         );
@@ -358,8 +366,10 @@ class Duckula::Session {
         Str :$records,
         Int :$maximum-depth,
         Bool :$ignore-errors,
+        *%extra,
         --> Duckula::LazyFrame
     ) {
+        reject-named(%extra, 'scan-json');
         Duckula::LazyFrame.new(
             session => self,
             plan    => plan-source(
@@ -386,8 +396,10 @@ class Duckula::Session {
         Str :$sheet,
         Bool:D :$header = True,
         Bool:D :$all-varchar = False,
+        *%extra,
         --> Duckula::Frame
     ) {
+        reject-named(%extra, 'read-excel');
         die Duckula::X::Frame.new(
             reason => 'read-excel needs file-system access, but this session is sandboxed'
         ) if $!sandboxed;
@@ -422,8 +434,10 @@ class Duckula::Session {
         Str :$sheet,
         Bool:D :$header = True,
         Bool:D :$all-varchar = False,
+        *%extra,
         --> Duckula::LazyFrame
     ) {
+        reject-named(%extra, 'scan-excel');
         my $frame = self.read-excel($path, :$sheet, :$header, :$all-varchar);
         Duckula::LazyFrame.new(
             session => self,
@@ -432,7 +446,8 @@ class Duckula::Session {
     }
 
     #| 只看 xlsx 骨架：所有 sheet 名 + 行列数，不建临时表。
-    method describe-excel(Str:D $path --> Hash) {
+    method describe-excel(Str:D $path, *%extra --> Hash) {
+        reject-named(%extra, 'describe-excel');
         die Duckula::X::Frame.new(
             reason => 'describe-excel needs file-system access, but this session is sandboxed'
         ) if $!sandboxed;
@@ -461,7 +476,8 @@ class Duckula::Session {
     #| 路径；`name` / `native` 是具名且带默认值，以后要加新能力只会加具名
     #| 参数，不会改这两个键的名字或类型。
     method read-arrow(Str:D $path, Str :$name,
-                      Bool :$native = True --> Duckula::Frame) {
+                      Bool :$native = True, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'read-arrow');
         die Duckula::X::Frame.new(
             reason => 'read-arrow needs file-system access, but this session is sandboxed'
         ) if $!sandboxed;
@@ -554,7 +570,8 @@ class Duckula::Session {
     #|
     #|   $s.describe-arrow('out.arrow');
     #|   # {format => file, batches => 2, rows => 4096, fields => [...]}
-    method describe-arrow(Str:D $path --> Hash) {
+    method describe-arrow(Str:D $path, *%extra --> Hash) {
+        reject-named(%extra, 'describe-arrow');
         die Duckula::X::Frame.new(
             reason => 'describe-arrow needs file-system access, but this session is sandboxed'
         ) if $!sandboxed;

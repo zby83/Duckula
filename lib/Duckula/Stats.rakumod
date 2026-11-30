@@ -66,6 +66,34 @@ our sub norm-stat-cols($cols, @names, Str:D $op --> List) is export {
     @raw.List;
 }
 
+my constant %NUMERIC-EXACT = set <
+    TINYINT SMALLINT INTEGER BIGINT HUGEINT
+    UTINYINT USMALLINT UINTEGER UBIGINT UHUGEINT
+    FLOAT REAL DOUBLE
+>;
+
+#| 只放行数值列。cov/corr/skew/kurt 直接把列塞进 DuckDB 聚合，
+#| 遇到 VARCHAR 以前抛 `Binder Error: No function matches ...`（还带一长串
+#| 候选函数），看不出是哪一列的问题；这里提前给出列名与类型。
+our sub require-numeric(@cols, %types, Str:D $op --> Nil) is export {
+    my @bad;
+    for @cols -> $c {
+        my $d = %types{$c.Str};
+        next unless $d.defined;
+        # Frame.dtypes / LazyFrame.schema 给的是 DuckDB 类型名字符串；
+        # 也兼容直接传 Duckula::Dtype 对象的调用方。
+        my Str $t = $d ~~ Str:D ?? $d.uc.trim !! $d.sql-type.uc.trim;
+        next if %NUMERIC-EXACT{$t}
+             || $t.starts-with('DECIMAL') || $t.starts-with('NUMERIC');
+        @bad.push: "'$c' ($t)";
+    }
+    return unless @bad;
+    die Duckula::X::Frame.new(
+        reason => "$op needs numeric columns, got {@bad.join(', ')}; "
+                ~ "pass :columns to pick the numeric ones"
+    );
+}
+
 #| 起一个不撞用户列名的辅助列名。
 my sub aux-name(Str:D $base, @known --> Str) {
     my Set $taken = Set.new(@known.map(*.Str));

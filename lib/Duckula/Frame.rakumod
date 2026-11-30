@@ -668,6 +668,23 @@ class Duckula::Frame {
                        && $!row-index-col eq $name
                        && $has{$name};
 
+        # 越界下标以前静默丢行（`iloc([9])` 在 3 行表上得到 0 行），
+        # 与 pandas 的 IndexError 相反；这里先按总行数校验一遍。
+        # 复用已有行号列时 `:name` 选的是**行号值**不是位置（`filter` 之后
+        # 仍要能按原行号取回，见 t/23），不做位置越界校验。
+        if !$reuse && ($rows ~~ Int:D || $rows ~~ Positional:D) {
+            my Int $total = self.elems;
+            # 空表保持旧语义：返回空（t/23 明确断言 head(0).iloc(-1) 为空）。
+            if $total > 0 {
+                my @want = $rows ~~ Int:D ?? ($rows,) !! $rows.List;
+                for @want -> $i {
+                    die Duckula::X::Frame.new(
+                        reason => "iloc: position $i is out of bounds for $total rows"
+                    ) unless $i >= -$total && $i < $total;
+                }
+            }
+        }
+
         if !$reuse && !$has{$name} {
             my $src = self.with-row-index(:$name);
             return $src.derived(iloc-sql($src.relation-sql, $name, $rows,
@@ -915,13 +932,13 @@ class Duckula::Frame {
             );
         }
 
-        # 覆盖已有列时必须先把它 EXCLUDE 掉。`SELECT *, expr AS "v"` 会产出
+        # 覆盖已有列时必须先把旧列剔掉。`SELECT *, expr AS "v"` 会产出
         # 两个同名的 v，之后 `$df.column('v')` 只拿得到第一个（旧值），
         # 而 gist 里看起来"新值好像生效了"—— 这种静默错最难查。
+        # 用显式投影而不是 `* EXCLUDE (...)`：EXCLUDE 会把新列补到末尾，
+        # 列序被悄悄改掉（`(a, b, c)` 覆盖 b 变成 `(a, c, b)`）。
         my Set $known = self.names.Set;
-        my Str $head = ($n ∈ $known)
-            ?? 'SELECT * EXCLUDE (' ~ quote-ident($n) ~ '), '
-            !! 'SELECT *, ';
+        my Bool $replace = $n ∈ $known;
 
         my Str $rn = '';
         my Str $src;
@@ -940,7 +957,15 @@ class Duckula::Frame {
             $src = "FROM ({$!relation-sql}) AS __duckula_with";
         }
 
-        my Str $sql = $head ~ $expr ~ ' AS ' ~ quote-ident($n) ~ ' ' ~ $src;
+        my @items = self.names.map(-> $c {
+            $replace && $c eq $n
+                ?? ($expr ~ ' AS ' ~ quote-ident($n))
+                !! quote-ident($c)
+        });
+        @items.push: $expr ~ ' AS ' ~ quote-ident($n) unless $replace;
+        @items.push: quote-ident($rn) if $e.window.defined;
+
+        my Str $sql = 'SELECT ' ~ @items.join(', ') ~ ' ' ~ $src;
 
         if $e.window.defined {
             $sql = 'SELECT * EXCLUDE (' ~ quote-ident($rn) ~ ') FROM (' ~ $sql
@@ -1276,11 +1301,14 @@ class Duckula::Frame {
 
         my @items = fill-items(@cols, $mode, :$value, :$seq);
 
-        # `* EXCLUDE (cols)` 把那几列剔掉、再由 items 用新表达式补回来。
-        # 子集等于全部列时 EXCLUDE 会把 `*` 清空，只剩 items —— 合法，但这里
-        # 仍照写，为的是让两条路径（有锚 / 无锚）共用同一段投影。
-        my Str $proj = 'SELECT * EXCLUDE (' ~ quoted-list(@cols) ~ '), '
-                     ~ @items.join(', ');
+        # 用显式投影按原列序拼回去。以前是 `* EXCLUDE (cols), items...`，
+        # 被填的列会被补到末尾（`(a, b, c)` 填 b 变成 `(a, c, b)`）——
+        # 静默改列序，`select('a','b')` 之后就对不上了。
+        my %new;
+        for @cols.keys -> $i { %new{@cols[$i].Str} = @items[$i] }
+        my @proj = @names.map({ %new{$_}.defined ?? %new{$_} !! quote-ident($_) });
+        @proj.push: quote-ident($seq) if $win;
+        my Str $proj = 'SELECT ' ~ @proj.join(', ');
 
         my Str $src = $win
             ?? '(SELECT *, row_number() OVER () AS ' ~ quote-ident($seq)
@@ -1534,6 +1562,7 @@ class Duckula::Frame {
     method !stats-matrix(Str:D :$fn!, Str:D :$method = 'pearson',
                          :$columns! --> Duckula::Frame) {
         my @cols = norm-stat-cols($columns, self.names, $fn);
+        require-numeric(@cols, self.dtypes, $fn);
         # 行标签列不能撞上原列名，否则矩阵里会有两个同名列。
         my Set $taken = self.names.Set;
         my Str $label = 'index';
@@ -1546,10 +1575,12 @@ class Duckula::Frame {
     #| 每列偏度 / 超额峰度，返回单行 Frame（列名保持原样）。
     method skew(:$columns --> Duckula::Frame) {
         my @cols = norm-stat-cols($columns, self.names, 'skew');
+        require-numeric(@cols, self.dtypes, 'skew');
         self.derived(row-stats-sql($!relation-sql, @cols, 'skewness'));
     }
     method kurt(:$columns --> Duckula::Frame) {
         my @cols = norm-stat-cols($columns, self.names, 'kurt');
+        require-numeric(@cols, self.dtypes, 'kurt');
         self.derived(row-stats-sql($!relation-sql, @cols, 'kurtosis'));
     }
 

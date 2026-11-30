@@ -429,6 +429,24 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.56.0**：边界与入口一致性（剩下的一批"静默"）——
+  - `Expr` 补 `median` / `abs` / `round` / `is-null` / `is-not-null`
+    （以前 `col('v').is-null` 直接 `No such method`），聚合与窗口元数据照旧传播；
+  - `LazyFrame` 补 `elems` / `size` / `shape` / `dtypes` / `column` /
+    `where` / `mask` / `map` / `apply` / `applymap`：惰性计划里拿不到物理类型，
+    这些方法统一以 `collect` 为代价（文档与注释里标明是物化点）；
+  - `Series.ewm(:alpha(0.5))` 的签名从 `Num` 放宽到 `Real`，Rat 不再被类型检查拒绝；
+  - `read-csv` / `read-parquet` / `read-json` / `read-excel` 及 `scan-*` /
+    `describe-*` 入口拒绝未知命名参数（Raku method 默认会静默吞掉）；
+  - `fill-nulls` / `with-column` 改显式投影，被填/被覆盖的列不再被挪到末尾；
+  - `iloc` 重复下标返回重复行（`[2,2]` 两行），越界下标报错而不是静默丢行；
+    复用已标记行号列时 `:name` 选的是行号值，不按位置校验（`t/23` 契约）；
+  - `cov` / `corr` / `skew` / `kurt` 遇非数值列直接报出列名与类型，
+    提示用 `:columns` 选数值列，不再抛裸 `Binder Error`；
+  - `sql-literal(Instant/Duration/Blob)` 明确报错（以前分别拼出 `Instant:...`、
+    裸数字、`[1, 2, 3]`）；`duckula()` 在默认会话 `close` 后重建新会话；
+  - `t/54-v0560-hardening.rakutest` 35 项回归，全套 55 文件 1915 项。
+
 - **v0.55.0**：读文件只扫一次（issue #IKYJSY）——
   - `read-csv` / `read-parquet` / `read-json` / `read-excel`（原生路径）第一次执行时
     把结果落进一张连接级 `TEMP TABLE`，返回的 Frame 指向那张表。派生查询

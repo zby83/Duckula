@@ -3697,6 +3697,115 @@ method !read-file(Str:D $key, Str:D $source-sql --> Duckula::Frame) {
 
 ---
 
+## 8.66 边界与入口一致性（v0.56.0）
+
+0.52.0 收的是"会算错数"的静默问题；这一版收的是"API 面缺一块或多吞一个参数"
+的边角。共同原则没变：**能保语义就保，保不了就当场报错**，不留给用户一个
+看起来成功、实际没生效的结果。
+
+### 8.66.1 Expr 补常用方法
+
+新增 `median`（聚合）、`abs`、`round(digits)`、`is-null`、`is-not-null`。
+`abs` / `round` 继续传播 `is-aggregate` 与 `window`（`sum(x).abs` 仍是聚合，
+`rank().round` 仍是窗口）；`is-null` / `is-not-null` 是行级谓词，只带列依赖。
+
+一个 Raku 坑值得记：`%AGG-SUFFIX` 少了 `median` 键时，`$base_%AGG-SUFFIX{$fn}`
+在**字符串插值**里拿到 `Nil`，表现不是 "undeclared"，而是
+`Use of Nil in string context` 警告 + 结果仍然正确——很容易漏掉。新增聚合时必须
+同时补 `%AGG-SUFFIX`。
+
+### 8.66.2 LazyFrame 的"先 collect 再 lazy"桥
+
+`elems` / `size` / `shape` / `dtypes` / `column` / `where` / `mask` / `map` /
+`apply` / `applymap` 在 `LazyFrame` 上一律实现为 `self.collect.<op>.lazy`。
+原因：计划树里只有 SQL 文本，没有物理类型；`where` 要按列类型决定
+`TRY_CAST`，`map` 要逐值过 Raku，都必须先物化。注释与 ARCH 都把它标成
+**物化点**，与纯计划算子（`filter` / `select` / `head`）区分开。
+
+`column` 的返回类型**不能**写 `--> Duckula::Series`：`LazyFrame` 刻意不
+`use Duckula::Series`（前向引用），写了会让 resolver 在编译期崩成
+`Cannot unbox a type object (Nil) to a str`，而不是正常的 "undeclared"。
+
+### 8.66.3 Series.ewm 接受 Rat
+
+`ewm` 的 `:alpha` / `:halflife` 从 `Num` 改成 `Real`：`ewm(:alpha(1/2))` 的
+`0.5` 是 Rat，`Num` 签名会报 `Type check failed ... expected Num but got Rat`。
+内部仍归一成 `Num` 递推。
+
+### 8.66.4 入口拒绝未知命名参数
+
+Raku 的 **method 会静默忽略未知命名参数**——即使签名里没有 `*@` slurpy，
+`$df.select('a', :bogus(1))` 也照样成功（sub 才会报 `Unexpected named
+argument`）。所以 0.52.0 之后新加的入口必须显式 `*%extra` + `reject-named`：
+0.56.0 补齐了 `read-csv` / `read-parquet` / `read-json` / `scan-json` /
+`read-excel` / `scan-excel` / `describe-excel` / `read-arrow` /
+`describe-arrow` / `scan-csv` / `scan-parquet` / `read-sql`，以及
+`LazyFrame` 的 `where` / `mask` / `map` / `apply` / `applymap`。
+`reject-named` 在 `Duckula::Clean` 里，消息形如
+`read-excel: unknown named argument(s): bogus`，且在**文件访问之前**触发。
+
+### 8.66.5 投影保列序
+
+`fill-nulls` 与 `with-column` 以前都用 `SELECT * EXCLUDE (cols), expr`：
+被处理的列会被补到末尾，`(a,b,c)` 填 `b` 得到 `(a,c,b)`，之后再按位置取列
+就全错。现在改成按 `self.names` 逐列拼显式投影，被覆盖/被填的列留在原位。
+窗口表达式仍在末尾追加私有行号列、外层再 `EXCLUDE` 掉。
+
+### 8.66.6 iloc：重复下标与越界
+
+- 重复下标：谓词写法 `q = 2 OR q = 2` 天然去重，所以检测到重复时改走
+  `VALUES (i, pos)` 位置表 JOIN `row_number()`。注意位置是 **0 基**而
+  `row_number()` 是 **1 基**：`rn = CASE WHEN i < 0 THEN n + i + 1 ELSE i + 1 END`。
+  第一版漏了 `+1`，`iloc([2,2])` 取到的是第 2 行（下标 1），回归测试当场抓住。
+- 越界：`Frame.iloc` / `LazyFrame.iloc` 先按总行数校验并 die
+  `iloc: position N is out of bounds for M rows`。两个例外：
+  - 空表保持旧契约返回空（`t/23` 明确断言 `head(0).iloc(-1)` 为空）；
+  - 复用已标记的行号列（`with-row-index` 之后 `filter`，再 `iloc(3, name=>'rn')`）
+    时 `:name` 选的是**行号值**，不是位置，不做位置校验——否则 `filter` 后
+    按原行号取回会误报越界。
+
+### 8.66.7 统计只收数值列
+
+`cov` / `corr` / `skew` / `kurt` 以前把 VARCHAR 列直接塞进
+`covar_samp/corr/skewness/kurtosis`，DuckDB 抛一长串
+`Binder Error: No function matches ...`，看不出哪一列的问题。现在
+`Stats.require-numeric` 先按 `Frame.dtypes` / `LazyFrame.schema` 校验，
+报 `covar_samp needs numeric columns, got 'name' (VARCHAR); pass :columns to
+pick the numeric ones`。`require-numeric` 同时接受类型名字符串与
+`Duckula::Dtype`。
+
+### 8.66.8 sql-literal 的类型收口
+
+`Instant` / `Duration` / `Blob` 显式 die，并给替代方案：
+
+- `Instant.Str` 是 `Instant:1700000037`，拼进 SQL 是非法记号 → 先转 `DateTime`
+  或用数值 epoch；
+- `Duration` 会被当裸数字，单位只有调用方知道；
+- `Blob` 落进 Positional 分支变成 `[1, 2, 3]`（LIST），不是 BLOB → 用十六进制
+  字符串或 VARCHAR 参数。
+
+### 8.66.9 duckula() 默认会话
+
+`duckula()` 以前只做 `$default //= Session.new`，`close` 之后仍返回已关闭对象
+（之后所有查询报 `session is closed`）。现在 `!$default.defined || $default.closed`
+就重建。
+
+### 8.66.10 记录但不修
+
+- `to-json` 写 0 行得到 `[\n\t\n]`，`read-json` 回读列名是 `("json",)`——
+  JSON 空文件没有 schema，无法无损恢复，属格式限制（写侧没有可写的列信息）。
+- `LazyFrame` 的 `where` / `mask` 等以物化换正确性：需要纯计划路径时用
+  `filter`。
+
+### 8.66.11 回归测试
+
+`t/54-v0560-hardening.rakutest` 35 项：Expr 五个方法、ewm Rat、
+LazyFrame 十个方法与未知命名拒绝、`read-excel` 拒绝未知命名、
+fill-nulls / with-column 列序、iloc 重复与越界、空表契约、cov/corr 报错与
+`:columns`、sql-literal 三类拒绝、`duckula()` 重建。全套 55 文件 **1915 项**。
+
+---
+
 
 ## 9. SQL 入口与混合查询
 

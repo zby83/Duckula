@@ -57,7 +57,7 @@ use Duckula::Session;
 #|   Arrow::IPC 0.1.1+：修 timestamptz 的 ipc-buf 非法 FlatBuffers（v0.35.1，issue IKXKJW）
 unit module Duckula;
 
-our $VERSION = '0.55.0';
+our $VERSION = '0.56.0';
 
 #| 本模块的版本，作为 `Version` 对象返回（`v0.54.1` 这种形态）。
 #|
@@ -72,6 +72,12 @@ my Duckula::Session $default;
 
 #| 默认会话，首次调用时创建（一个进程一个连接）。
 #| 需要隔离或多连接时，直接 `Duckula::Session.new`。
+#|
+#| 默认会话被 `close` 之后**重新建一个**：以前 `$default //= ...` 会把已关闭的
+#| Session 一直返回下去，后续每个 `duckula().sql(...)` 都报连接已关闭，
+#| 用户只能重启进程。
 sub duckula(--> Duckula::Session) is export {
-    $default //= Duckula::Session.new;
+    $default = Duckula::Session.new
+        if !$default.defined || $default.closed;
+    $default;
 }

@@ -1,0 +1,116 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::SQL;
+
+# v0.56.0 加固的回归清单（ARCHITECTURE §8.66）。
+#
+# 这一版收的是 0.52.0 之后剩下的"边界与入口一致性"：
+#   - Expr 缺常用方法（median / abs / round / is-null / is-not-null），
+#     `col('v').is-null` 以前直接 No such method；
+#   - LazyFrame 缺 elems/shape/column/where/mask/map，`elems` 落到 Mu 返回 1；
+#   - Series.ewm(:alpha(0.5)) 以前被 `Num` 签名拒绝（Rat 不匹配）；
+#   - read-* 入口的未知命名参数以前被 Raku method 静默吞掉；
+#   - fill-nulls / with-column 以前用 `* EXCLUDE (...), expr` 拼投影，
+#     被处理的列会被补到末尾，静默改列序；
+#   - iloc 重复下标去重、越界静默丢行；
+#   - cov/corr 遇 VARCHAR 抛裸 Binder Error；
+#   - sql-literal(Instant/Duration/Blob) 拼出非法或错误类型的 SQL；
+#   - duckula() 在默认会话 close 之后仍返回已关闭对象。
+
+plan 35;
+
+my $d = duckula;
+my $src = $d.sql(q{select * from (values (1,'a',10),(2,'b',20),(3,'c',NULL)) t(id, name, v)});
+my $mixed = $d.sql(q{select * from (values (1,'a'),(2,'b')) t(id, name)});
+
+sub rows($f) { $f.rows.List }
+
+sub dies-frame(&code, Str:D $needle --> Bool) {
+    my Bool $hit = False;
+    {
+        code();
+        CATCH { default { $hit = ($_ ~~ Duckula::X::Frame) && .message.contains($needle) } }
+    }
+    $hit;
+}
+
+sub dies-with(&code, Str:D $needle --> Bool) {
+    my Bool $hit = False;
+    {
+        code();
+        CATCH { default { $hit = .message.contains($needle) } }
+    }
+    $hit;
+}
+
+# ============ Expr 新增方法 ============
+is +$src.agg(col('v').median).rows.List[0][0], 15, 'Expr.median 忽略 NULL';
+is-deeply $src.with-column((col('id') - 2).abs, name => 'd').column('d').to-list.Array,
+    [1, 0, 1], 'Expr.abs 逐行绝对值';
+is-deeply $src.with-column((col('v') / 3).round(1), name => 'r').column('r').to-list.Array,
+    [3.3e0, 6.7e0, Any], 'Expr.round(1) 保留一位小数';
+is $src.filter(col('v').is-null).elems, 1, 'Expr.is-null 选出空值行';
+is $src.filter(col('v').is-not-null).elems, 2, 'Expr.is-not-null 排除空值行';
+
+# ============ Series.ewm 接受 Rat ============
+my $ewm = $src.column('id').ewm(:alpha(1/2)).mean;
+is $ewm.elems, 3, 'ewm(:alpha(0.5)) 不再被 Num 签名拒绝';
+is-approx $ewm.to-list.List[0], 1, 'ewm 第一项 = 1';
+is-approx $ewm.to-list.List[1], 5/3, 'ewm 第二项 = 5/3';
+is-approx $ewm.to-list.List[2], 17/7, 'ewm 第三项 = 17/7';
+
+# ============ LazyFrame 补齐的 API ============
+my $lf = $src.lazy;
+is $lf.elems, 3, 'LazyFrame.elems 不再返回 1';
+is $lf.size, 9, 'LazyFrame.size = 行数 × 列数';
+is-deeply $lf.shape.List, (3, 3), 'LazyFrame.shape';
+is-deeply $lf.dtypes.keys.sort.List, <id name v>, 'LazyFrame.dtypes 复用 schema';
+is-deeply $lf.column('name').to-list.List, <a b c>, 'LazyFrame.column 取出 Series';
+is-deeply rows($lf.where(col('id') > 1).collect), rows($src.where(col('id') > 1)),
+    'LazyFrame.where 与 eager 一致';
+is-deeply rows($lf.mask(col('id') > 1).collect), rows($src.mask(col('id') > 1)),
+    'LazyFrame.mask 与 eager 一致';
+is-deeply $lf.map(-> $x { $x * 2 }, column => 'id').collect.column('id').to-list.Array,
+    [2, 4, 6], 'LazyFrame.map 逐元素映射';
+ok dies-frame({ $lf.where(col('id') > 1, :bogus<1>).collect }, 'where: unknown named argument'),
+    'LazyFrame.where 拒绝未知命名参数';
+
+# ============ read-* 入口拒绝未知命名参数 ============
+ok dies-frame({ $d.read-excel('nope.xlsx', :bogus(1)) }, 'read-excel: unknown named argument'),
+    'read-excel 拒绝未知命名参数（先于文件访问）';
+
+# ============ 投影保持列序 ============
+my $filled = $src.fill-nulls('v', value => 0);
+is-deeply $filled.names.List, <id name v>, 'fill-nulls 保持列序';
+is-deeply rows($filled).Array, [[1, 'a', 10], [2, 'b', 20], [3, 'c', 0]], 'fill-nulls 填值正确';
+
+my $replaced = $src.with-column(col('v') * 2, name => 'v');
+is-deeply $replaced.names.List, <id name v>, 'with-column 覆盖同名列保持列序';
+is-deeply rows($replaced).Array, [[1, 'a', 20], [2, 'b', 40], [3, 'c', Any]], 'with-column 覆盖值正确';
+
+# ============ iloc：重复下标与越界 ============
+is $src.iloc([2, 2]).elems, 2, 'iloc 重复下标返回重复行';
+is-deeply rows($src.iloc([2, 2])).Array, [[3, 'c', Any, 2], [3, 'c', Any, 2]], 'iloc 重复行内容一致';
+ok dies-frame({ $src.iloc([9]) }, 'out of bounds'), 'iloc 越界报错而不是静默丢行';
+is $src.head(0).iloc(-1).elems, 0, '空表上的 iloc 仍返回空（旧契约）';
+
+# ============ 统计：非数值列友好报错 ============
+ok dies-frame({ $mixed.cov }, 'needs numeric columns'), 'cov 对 VARCHAR 列报出列名';
+ok dies-frame({ $mixed.lazy.corr }, 'needs numeric columns'), 'lazy corr 同样报出列名';
+is-approx +$mixed.cov(:columns(['id'])).rows.List[0][1], 0.5, 'cov(:columns) 只取数值列';
+
+# ============ sql-literal 类型收口 ============
+ok dies-with({ sql-literal(now) }, 'unsupported SQL literal: Instant'), 'Instant 不再拼非法字面量';
+ok dies-with({ sql-literal(Duration.new(90)) }, 'unsupported SQL literal: Duration'), 'Duration 不再当裸数字';
+ok dies-with({ sql-literal(Blob.new(1, 2)) }, 'unsupported SQL literal: Blob'), 'Blob 不再变 LIST';
+
+# ============ duckula() 默认会话 close 后重建 ============
+my $old = duckula;
+$old.close;
+my $d2 = duckula;
+ok $d2.WHICH ne $old.WHICH, 'close 后 duckula() 返回新会话';
+is +$d2.sql('select 42 as x').rows.List[0][0], 42, '新会话可正常查询';
+
+done-testing;

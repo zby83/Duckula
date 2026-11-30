@@ -104,6 +104,23 @@ multi sub sql-literal(Positional:D $value --> Str) is export {
     '[' ~ $value.map({ sql-literal($_) }).join(', ') ~ ']';
 }
 
+#| Instant / Duration / Blob 没有无损的 SQL 字面量写法：
+#|   - Instant 的 `.Str` 是 `Instant:1700000037`，拼进 SQL 是非法记号；
+#|   - Duration 会被当成裸数字（单位是秒还是别的，只有调用方知道）；
+#|   - Blob 会落进 Positional 分支变成 `[1, 2, 3]`（LIST），不是 BLOB。
+#| 与其猜，不如明确拒绝，让调用方转成 DateTime / 数字 / 十六进制字符串。
+multi sub sql-literal(Instant:D $value --> Str) is export {
+    die "unsupported SQL literal: Instant (use a DateTime or a numeric epoch instead)";
+}
+
+multi sub sql-literal(Duration:D $value --> Str) is export {
+    die "unsupported SQL literal: Duration (use a number with an explicit unit)";
+}
+
+multi sub sql-literal(Blob:D $value --> Str) is export {
+    die "unsupported SQL literal: Blob (use a hex string or a VARCHAR parameter)";
+}
+
 multi sub sql-literal($value --> Str) is export {
     die "unsupported SQL literal: {$value.raku}";
 }

@@ -123,6 +123,37 @@ our sub iloc-sql(Str:D $sql, Str:D $name, $rows, @names = (),
     my Str $pred = iloc-predicate($rows, $name, $nq);
     my Str $order = iloc-order($rows, $name, $nq);
 
+    # 重复下标要重复出行（pandas 的 `iloc[[1, 1]]` 返回两行）。谓词写法
+    # `q = 1 OR q = 1` 天然去重，所以有重复时改走「VALUES 位置表 JOIN 行号」：
+    # 每个请求位置一行，按请求顺序输出。
+    if $rows ~~ Positional:D && $rows.List.elems != $rows.List.unique.elems {
+        my Str $rn = '__duckula_rn';
+        $rn ~= '_' while $rn ∈ $known || $rn eq $n;
+        my Str $pos = '__duckula_pos';
+        $pos ~= '_' while $pos ∈ $known || $pos eq $n || $pos eq $rn;
+        my @vals = $rows.List.kv.map(-> $p, $i {
+            '(' ~ $i.Int ~ ', ' ~ $p.Int ~ ')'
+        });
+        my Str $vals = '(VALUES ' ~ @vals.join(', ') ~ ') AS p('
+                     ~ quote-ident('i') ~ ', ' ~ quote-ident('pos') ~ ')';
+        my @excl;
+        @excl.push: quote-ident($drop) if $drop.defined && $drop ne $n;
+        @excl.push: quote-ident($n);
+        @excl.push: quote-ident($rn);
+        @excl.push: quote-ident($pos);
+        my Str $excl = @excl.unique.join(', ');
+        return 'SELECT * EXCLUDE (' ~ $excl ~ ') FROM ('
+          ~ 'SELECT b.*, p.' ~ quote-ident('pos') ~ ' AS ' ~ quote-ident($pos)
+          ~ ' FROM (SELECT *, row_number() OVER () AS ' ~ quote-ident($rn)
+          ~ ', count(*) OVER () AS ' ~ $nq
+          ~ ' FROM (' ~ $sql ~ ') AS __duckula_iloc_dup_base) AS b'
+          ~ ' JOIN ' ~ $vals
+          ~ ' ON b.' ~ quote-ident($rn) ~ ' = CASE WHEN p.' ~ quote-ident('i')
+          ~ ' < 0 THEN b.' ~ $nq ~ ' + p.' ~ quote-ident('i') ~ ' + 1'
+          ~ ' ELSE p.' ~ quote-ident('i') ~ ' + 1 END'
+          ~ ') AS __duckula_iloc_dup ORDER BY ' ~ quote-ident($pos);
+    }
+
     'SELECT * EXCLUDE (' ~ $drop-sql ~ ') FROM ('
       ~ 'SELECT *, count(*) OVER () AS ' ~ $nq
       ~ ' FROM (' ~ $sql ~ ') AS __duckula_iloc_base'

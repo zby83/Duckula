@@ -704,8 +704,8 @@ class Duckula::Series does Iterable {
     #| DuckDB 没有 EWMA 窗口函数，这里在 Raku 里递推后写回，属于非向量化路径。
     method ewm(
         Int :$span,
-        Num :$alpha,
-        Num :$halflife,
+        Real :$alpha,
+        Real :$halflife,
         Bool :$adjust = True,
         Int :$min-periods = 1,
         --> Duckula::Ewm

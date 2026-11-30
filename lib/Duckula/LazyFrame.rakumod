@@ -92,6 +92,24 @@ class Duckula::LazyFrame {
         @!names-cache.List;
     }
 
+    #| 行数。必须执行计划，所以这是惰性路径的物化点（与 `collect.elems` 等价）。
+    method elems(--> Int) { self.collect.elems }
+
+    #| 行数 × 列数（pandas 的 `DataFrame.size`）。
+    method size(--> Int) { self.elems * self.names.elems }
+
+    #| `(行数, 列数)`（pandas 的 `DataFrame.shape`）。
+    method shape(--> List) { (self.elems, self.names.elems).List }
+
+    #| 列名 → Duckula::Dtype；语义与 `Frame.dtypes` 一致，代价是执行一次 DESCRIBE。
+    method dtypes(--> Hash) { self.schema }
+
+    #| 取一列成 Series；惰性路径只能先 `collect`。返回类型不写
+    #| `Duckula::Series` —— 本模块刻意不 use Series（前向引用会崩 resolver）。
+    method column(Str:D $name) {
+        self.collect.column($name);
+    }
+
     #| 真的执行。等价于 `duckula.sql(计划渲染出的 SQL)`，但参数走绑定。
     method collect() {
         my ($sql, $params) = self!compiled;
@@ -251,6 +269,32 @@ class Duckula::LazyFrame {
         self.filter($expr, |@args);
     }
 
+    #| `where` / `mask` 需要每列的类型做 `TRY_CAST`，而计划树里拿不到物理
+    #| 类型（`schema` 本身要执行一次 DESCRIBE），所以这两步在惰性路径上是
+    #| **物化点**：先 `collect` 成 Frame、做完再 `.lazy` 回去。结果语义与
+    #| eager 版本完全一致（t/12 的 eager/lazy 对账）。行数与列序不变。
+    multi method where($cond, $other = Any, *@args, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'where');
+        self.collect.where($cond, $other, |@args).lazy;
+    }
+
+    multi method mask($cond, $other = Any, *@args, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'mask');
+        self.collect.mask($cond, $other, |@args).lazy;
+    }
+
+    #| 闭包映射要走 Raku 侧计算，天然是物化点；语义同 `Frame.map`。
+    method map(&fn, Str:D :$column! --> Duckula::LazyFrame) {
+        self.collect.map(&fn, :$column).lazy;
+    }
+
+    #| 语义同 `Frame.apply`；闭包在 Raku 里跑，所以先 `collect`。
+    method apply(&fn, Int:D :$axis = 0 --> Duckula::LazyFrame) {
+        self.collect.apply(&fn, :$axis).lazy;
+    }
+
+    method applymap(&fn --> Duckula::LazyFrame) { self.apply(&fn, :axis(0)) }
+
     # ---------------------------------------------------------------- 逻辑索引
     # 与 Frame 同语义：行号是一列显式投影，不藏元数据。能进 Plan 树的
     # with-row-index 走 plan-project；iloc 因为要重排/计数，包成 Source 节点。
@@ -289,6 +333,20 @@ class Duckula::LazyFrame {
         my Bool $reuse = $!row-index-col.defined
                        && $!row-index-col eq $name
                        && $has{$name};
+
+        # 与 Frame.iloc 保持一致的越界校验（复用行号列时选的是行号值，
+        # 不按位置校验）；惰性路径为此先数一次行数。
+        if !$reuse && ($rows ~~ Int:D || $rows ~~ Positional:D) {
+            my Int $total = self.elems;
+            if $total > 0 {
+                my @want = $rows ~~ Int:D ?? ($rows,) !! $rows.List;
+                for @want -> $i {
+                    die Duckula::X::Frame.new(
+                        reason => "iloc: position $i is out of bounds for $total rows"
+                    ) unless $i >= -$total && $i < $total;
+                }
+            }
+        }
 
         if !$reuse && !$has{$name} {
             my $src = self.with-row-index(:$name);
@@ -972,6 +1030,7 @@ class Duckula::LazyFrame {
     method !stats-source(Str:D :$fn!, Str:D :$method = 'pearson',
                          :$columns! --> Duckula::LazyFrame) {
         my @cols = norm-stat-cols($columns, self.names, $fn);
+        require-numeric(@cols, self.schema, $fn);
         my Set $taken = self.names.Set;
         my Str $label = 'index';
         $label ~= '_' while $label ∈ $taken;
@@ -984,12 +1043,14 @@ class Duckula::LazyFrame {
 
     method skew(:$columns --> Duckula::LazyFrame) {
         my @cols = norm-stat-cols($columns, self.names, 'skew');
+        require-numeric(@cols, self.schema, 'skew');
         my ($sql, $params) = self!compiled;
         self!derive(plan-source(row-stats-sql($sql, @cols, 'skewness'),
                                 |$params.List));
     }
     method kurt(:$columns --> Duckula::LazyFrame) {
         my @cols = norm-stat-cols($columns, self.names, 'kurt');
+        require-numeric(@cols, self.schema, 'kurt');
         my ($sql, $params) = self!compiled;
         self!derive(plan-source(row-stats-sql($sql, @cols, 'kurtosis'),
                                 |$params.List));
