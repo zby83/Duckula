@@ -3807,6 +3807,90 @@ fill-nulls / with-column 列序、iloc 重复与越界、空表契约、cov/corr
 ---
 
 
+## 8.67 字符串裁剪、拼接与主键助手（v0.57.0）
+
+用 Duckula 复刻一个真实医保结算脚本时，统计与窗口算子都够用，卡住的全是"字符串
+上的小动作"：去空格、按分隔符拼 key、给每行一个主键。这些在 pandas/Polars 里是
+一行，在 Duckula 里当时只能退回 `sql-expr`，等于把列白名单与标志传播自己重做一遍。
+0.57.0 把它们收进 Expr 与 helpers。
+
+### 8.67.1 trim 家族
+
+`trim` / `ltrim` / `rtrim` 都走私有 `!str-trim(Str:D $fn, *@chars)`：
+
+```raku
+method trim(*@chars --> Duckula::Expr) { self!str-trim('trim',  |@chars) }
+method ltrim(*@chars --> Duckula::Expr) { self!str-trim('ltrim', |@chars) }
+method rtrim(*@chars --> Duckula::Expr) { self!str-trim('rtrim', |@chars) }
+```
+
+语义对齐 DuckDB：`trim(x)` 只去**空格**（Tab / 换行保留，与 `$s.str.strip` 的
+Unicode 空白不同）；`trim(x, '_ ')` 按字符集去。字符集参数收成**一个**字面量：
+
+```raku
+my Str $chars = @flat.map(*.Str).join;
+my Str $extra = $chars.chars ?? ', ' ~ sql-literal($chars) !! '';
+```
+
+所以 `trim('_', ' ')` 与 `trim('_ ')` 等价，都是 `trim("code", '_ ')`；空字符集
+不生成第二参数（`trim('')` 就是 `trim(x)`），避免 DuckDB 报空字符集错误。
+单个 Positional 会先展平，`trim(('_', '.'))` 也能用。
+
+### 8.67.2 为什么不叫 `cat`
+
+需求里写的是"字符串连接运算符（或 cat 算子）"，但 `Series.cat` 已经是 Categorical
+访问器（`$s.cat.codes` 那套）。同名会给 `col('a').cat(...)` 与 `$s.cat` 制造
+"同名不同物"，读者没法从名字判断拿不拿得到 Frame。因此：
+
+- 方法形态 `Expr.str-cat(*@others, :$sep)`；
+- 函数形态 `concat-str(*@parts, :$sep)`，与 DuckDB 的 `concat` 同名同义。
+
+两者互相转发（`str-cat` 就是 `concat-str(self, ...)`），语义完全一致。
+
+### 8.67.3 concat-str 的 NULL 语义
+
+直接落到 DuckDB 原生函数，不自己造 `IS NULL` 规则：
+
+| 参数 | SQL | `('a', NULL, 'b')` |
+|---|---|---|
+| 无分隔符 | `concat(...)` | `'ab'` |
+| 有分隔符 | `concat_ws(<sep>, ...)` | `'a/b'` |
+
+`concat_ws` 只在**非 NULL 段之间**插分隔符，所以 `concat-str('a', NULL, 'b', :sep('/'))`
+不会出现 `a//b` 或 `a/` 这种尾巴。要保留 NULL 语义的自己 `case-when`。
+
+零参数直接 die（`concat-str() needs at least one argument`），不静默返回 `''`。
+
+### 8.67.4 列依赖与标志传播
+
+`concat-str` 逐个 `coerce` 参数（非 Expr 变 `lit`），把每段的 `columns` 并起来，
+`is-aggregate` / `window` 用 `||` 合并——这样 `agg(concat-str(col('city').max))`
+仍被认成聚合，`with-column(concat-str(col('v').rank...))` 仍会锚行序。列白名单也
+照旧生效：拼一个不存在的列会在建算子时就 die，而不是等 DuckDB 报错。
+
+`uuid` / `uuid-v7` 是纯函数节点（`sql => 'uuid()'` / `'uuidv7()'`，label 都是
+`uuid`，无列依赖）。**它们是 volatile 的**：DuckDB 每次执行都重新生成，所以
+`with-column(uuid())` 的结果不物化就不能多次读。文档里写明"要多次读同一批主键
+就先 `to-table`"。
+
+### 8.67.5 is-null / is-not-null 的标志传播
+
+0.56.0 加这两个方法时只带了 `columns`，漏了 `is-aggregate` 与 `window`。
+后果是 `agg(col('v').sum.is-null)` 被 `agg` 当成非聚合拒掉，`with-column` 里
+`col('v').rank.is-not-null` 也不锚行序（报"窗口表达式需要锚定"）。0.57.0 改成
+透传两个标志位，与 `abs` / `round` 的做法一致。`round(digits)` 本身在 0.56.0
+已有，这一版没有改它。
+
+### 8.67.6 回归测试
+
+`t/55-v0570-string-helpers.rakutest` 30 项：trim 三兄弟的值与渲染、字符集/列表/
+空集/Tab 语义、concat-str 的 NULL 与两种渲染、位置化列表、零参 die、str-cat 等价、
+uuid 唯一性与重生成、v4/v7 形态、is-null 两个标志、列白名单、`version()` 门槛。
+全套 56 文件 **1945 项**全绿。
+
+COOKBOOK 的 §10.5 补了 trim，新增 §10.7 讲拼接与主键；`tools/check-cookbook.raku`
+从 87 块涨到 88 块，全绿。
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /

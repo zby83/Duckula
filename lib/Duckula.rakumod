@@ -55,9 +55,11 @@ use Duckula::Session;
 #|   依赖 DB::DuckDB 1.2.2+ / Alien::Libduckdb 1.2.1+：原生 read_xlsx/COPY XLSX
 #|   全程可用，Python 快路径降级为仅无扩展时的可选加速（v0.35.0）
 #|   Arrow::IPC 0.1.1+：修 timestamptz 的 ipc-buf 非法 FlatBuffers（v0.35.1，issue IKXKJW）
+#|   Expr 补 trim / ltrim / rtrim / str-cat，helpers 补 concat-str /
+#|   uuid / uuid-v7（v0.57.0）
 unit module Duckula;
 
-our $VERSION = '0.56.0';
+our $VERSION = '0.57.0';
 
 #| 本模块的版本，作为 `Version` 对象返回（`v0.54.1` 这种形态）。
 #|

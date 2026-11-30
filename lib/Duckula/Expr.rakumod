@@ -130,12 +130,27 @@ class Duckula::Expr {
     }
 
     #| 空值判定。`col('x').is-null` 得到布尔 Expr，可直接进 `filter`。
+    #|
+    #| `is-aggregate` / `window` 一并带过去：`sum(v).is-null` 仍是聚合，
+    #| `rank().is-null` 仍是窗口（v0.57.0 起；以前这两个标志被丢掉，
+    #| `agg(col('v').sum.is-null)` 会被当成非聚合拒绝，`with-column` 也不给
+    #| 窗口表达式钉行序锚点）。
     method is-null(--> Duckula::Expr) {
-        Duckula::Expr.new(sql => "({$!sql} IS NULL)", columns => $!columns);
+        Duckula::Expr.new(
+            sql          => "({$!sql} IS NULL)",
+            columns      => $!columns,
+            is-aggregate => $!is-aggregate,
+            window       => $!window,
+        );
     }
 
     method is-not-null(--> Duckula::Expr) {
-        Duckula::Expr.new(sql => "({$!sql} IS NOT NULL)", columns => $!columns);
+        Duckula::Expr.new(
+            sql          => "({$!sql} IS NOT NULL)",
+            columns      => $!columns,
+            is-aggregate => $!is-aggregate,
+            window       => $!window,
+        );
     }
 
     #| 布尔取反：`col('flag').not`
@@ -176,6 +191,41 @@ class Duckula::Expr {
 
     method length(--> Duckula::Expr) {
         Duckula::Expr.new(sql => "length({$!sql})", columns => $!columns);
+    }
+
+    # ---- 字符串裁剪（v0.57.0）
+    # Series 侧早就有 `$s.str.strip` / `lstrip` / `rstrip`，但 Frame 级派生列
+    # 以前只能在 `sql-expr` 里手拼 `trim(...)`。这里补齐同名能力。
+
+    #| 去掉两端空白。SQL 的 `trim` 默认只去**空格**（不含 Tab / 换行），
+    #| 与 `$s.str.strip` 一致，也是 pandas `str.strip()` 的默认行为。
+    #| 传字符集时只去这些字符（可多个）：`col('code').trim('_')` 生成
+    #| `trim("code", '_')`，`col('s').trim('_ ')` 生成 `trim("s", '_ ')`。
+    method trim(*@chars --> Duckula::Expr)  { self!str-trim('trim',  |@chars) }
+    method ltrim(*@chars --> Duckula::Expr) { self!str-trim('ltrim', |@chars) }
+    method rtrim(*@chars --> Duckula::Expr) { self!str-trim('rtrim', |@chars) }
+
+    method !str-trim(Str:D $fn, *@raw --> Duckula::Expr) {
+        my @flat = @raw.elems == 1 && @raw[0] ~~ Positional
+            ?? @raw[0].List
+            !! @raw.List;
+        # 字符集作为字符串字面量拼进 SQL（`sql-literal` 已处理引号转义）；
+        # 空字符集等价于不过滤字符，直接省掉第二个参数。
+        my Str $chars = @flat.map(*.Str).join;
+        my Str $extra = $chars.chars ?? ', ' ~ sql-literal($chars) !! '';
+        Duckula::Expr.new(
+            sql     => $fn ~ '(' ~ $!sql ~ $extra ~ ')',
+            columns => $!columns,
+        );
+    }
+
+    #| 字符串拼接（pandas 的 `Series.str.cat` / Polars 的 `pl.concat_str`）：
+    #|   col('province').str-cat('/').str-cat(col('city'))
+    #|   col('code').str-cat(col('name'), :sep('-'))
+    #| 空值按空串处理（DuckDB `concat` / `concat_ws` 语义），不像 `||`
+    #| 那样一遇 NULL 整个结果就是 NULL。
+    method str-cat(*@others, Str :$sep = '' --> Duckula::Expr) {
+        concat-str(self, |@others, :$sep);
     }
 
     # ---- 时区与 Period（v0.29.0）：让 with-column 也能用
@@ -799,6 +849,57 @@ sub greatest(*@vals --> Duckula::Expr) is export { func-list('greatest', |@vals,
 
 #| `coalesce(a, b, ...)`；比起 Frame.fill-nulls 更适合嵌在别的表达式里。
 sub coalesce(*@vals --> Duckula::Expr) is export { func-list('coalesce', |@vals, :min(1)) }
+
+#| 拼接字符串（v0.57.0）：`concat-str(col('a'), '-', col('b'))`。
+#|
+#| 对应 pandas 的 `Series.str.cat` / Polars 的 `pl.concat_str`。名字**不叫
+#| `cat`**：`Series.cat` 已经是分类（Categorical）访问器，同名会误导。
+#|
+#| 为什么不用 SQL 的 `||`：`'a' || NULL` 的结果是 NULL，打标签时一个空字段
+#| 会把整条备注吞掉。DuckDB 的 `concat`（无分隔符）/ `concat_ws`（有分隔符）
+#| 都把 NULL 当空串，语义更像 pandas 的 `str.cat(na_rep='')`。
+#| 分隔符本身是受信任的字面量（走 `sql-literal` 转义）。
+sub concat-str(*@parts, Str :$sep = '' --> Duckula::Expr) is export {
+    # 允许 `cat((col('a'), col('b')))` 这种位置化列表写法，和 least/greatest 一致。
+    my @flat = @parts.elems == 1 && @parts[0] ~~ Positional
+        ?? @parts[0].List
+        !! @parts.List;
+    die Duckula::X::Frame.new(reason => 'concat-str() needs at least one argument')
+        unless @flat.elems;
+
+    my @e = @flat.map({ coerce($_) });
+    my Set $cols = Set.new;
+    my Str $w;
+    my Bool $agg = False;
+    for @e -> $e {
+        $cols = $cols ∪ $e.columns;
+        $agg = True if $e.is-aggregate;
+        $w = $e.window if !$w.defined && $e.window.defined;
+    }
+    my Str $sql = $sep.chars
+        ?? 'concat_ws(' ~ sql-literal($sep) ~ ', ' ~ @e.map(*.render).join(', ') ~ ')'
+        !! 'concat(' ~ @e.map(*.render).join(', ') ~ ')';
+    Duckula::Expr.new(
+        sql          => $sql,
+        columns      => $cols,
+        is-aggregate => $agg,
+        window       => $w,
+    );
+}
+
+#| 随机 UUID（DuckDB `uuid()`，v4 语义）。
+#|
+#| **只在执行时生成**：派生 Frame 未物化时每次执行（`.rows` / `.to-csv` …）
+#| 都会重跑 SQL，于是拿到不同的 id。要稳定的主键先 `to-table` 物化一次。
+sub uuid(--> Duckula::Expr) is export {
+    Duckula::Expr.new(sql => 'uuid()', label => 'uuid');
+}
+
+#| 时间有序的 UUIDv7（DuckDB `uuidv7()`）：前缀是毫秒时间戳，大体按生成
+#| 顺序递增，做聚簇主键比 v4 友好。依赖 DuckDB 版本支持（1.4.x 实测可用）。
+sub uuid-v7(--> Duckula::Expr) is export {
+    Duckula::Expr.new(sql => 'uuidv7()', label => 'uuid');
+}
 
 #| `expr IN (SELECT ...)`。子查询作为受信任片段传入（走 Guard 的单语句 / 占位符检查），
 #| 左侧列的白名单照常保留。

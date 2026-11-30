@@ -339,6 +339,14 @@ $df.filter(isin-subquery(col('v'), 'SELECT col0 FROM (VALUES (2),(3))'));
 $df.with-column(lag-default(col('v'), 1, 'g', :order-by<v>, :default(-1)).alias('prev'));
 $df.with-column(sql-expr('row_number() OVER (PARTITION BY "g" ORDER BY "v")',
                          'g', 'v', :window('OVER (PARTITION BY "g" ORDER BY "v")')).alias('rn'));
+
+# 34. 字符串裁剪 / 拼接 / 主键（v0.57.0）
+$df.with-column(col('city').trim.alias('c'));              # trim / ltrim / rtrim
+$df.with-column(col('code').trim('_').alias('code2'));     # 只去指定字符
+$df.with-column(concat-str(col('city'), '/', col('kind')).alias('k'));  # NULL 当空串
+$df.with-column(col('city').str-cat('-', col('kind')).alias('k2'));     # 方法形态
+$df.with-column(uuid().alias('id'));                       # 随机 UUID（v4）
+$df.with-column(uuid-v7().alias('id'));                    # 时间有序 UUIDv7
 ```
 
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
@@ -429,6 +437,10 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 
 ## 状态
 
+- **v0.57.0**：字符串与主键算子——
+  - `Expr` 补 `trim` / `ltrim` / `rtrim`（可带字符集，缺省只去空格）与 `str-cat`
+  - helpers 补 `concat-str` / `uuid` / `uuid-v7`
+  - `is-null` / `is-not-null` 透传聚合与窗口标志（`agg(col('v').sum.is-null)` 之前会被拒）
 - **v0.56.0**：边界与入口一致性（剩下的一批"静默"）——
   - `Expr` 补 `median` / `abs` / `round` / `is-null` / `is-not-null`
     （以前 `col('v').is-null` 直接 `No such method`），聚合与窗口元数据照旧传播；

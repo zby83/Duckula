@@ -1129,6 +1129,7 @@ say $df.drop('kind', 'ts').names;          # ("id" "city" "amount")
 my $clean = $df.with-columns(
     col('city').upper.alias('city_u'),
     col('city').length.alias('len'),
+    col('city').trim.alias('city_t'),
 );
 ```
 
@@ -1136,6 +1137,9 @@ my $clean = $df.with-columns(
 
 - Frame 级的字符串函数全在 Expr 上：`upper` `lower` `contains` `starts-with` `length`。
 - 处理中文别用 `lower`/`upper` 当「大小写」语义，它只对 ASCII 有意义。
+- `trim` 缺省只去空格（Tab/换行保留，和 `$s.str.strip` 同语义）；要按字符集去用
+  `trim('_')` 或 `trim('_', ' ')`（多段会拼成一个字符集字符串），`ltrim` / `rtrim`
+  （v0.57.0）只去一侧。
 
 ### 10.6 按阈值截断
 
@@ -1147,6 +1151,27 @@ my $trim = $df.with-column(case-when(col('amount') < 0, 0, col('amount') > 300, 
 
 - `clip` 是 Series 方法；Frame 级用 Expr 的 `case-when` 或 `least`/`greatest`（后两者的签名按版本可能不同，最稳的是 `case-when`）。
 - 截断不会改 NULL 行。
+
+### 10.7 拼接字符串与生成本行主键
+
+```raku
+my $k = $df.with-columns(
+    concat-str(col('city'), '-', col('kind')).alias('ck'),      # NULL 当空串
+    col('city').str-cat('/', col('kind')).alias('ck2'),          # 方法形态，等价
+    concat-str(col('city'), col('kind'), :sep('|')).alias('ck3'),# 分隔符版（concat_ws）
+    uuid().alias('row_id'),                                      # 随机 UUIDv4
+    uuid-v7().alias('row_id7'),                                  # 时间有序 UUIDv7
+);
+say $k.select(<ck ck2 ck3>).rows[0];   # ["北京-A", "北京/A", "北京|A"]
+```
+
+**关键点**
+
+- `concat-str` 与 `str-cat` 都会跳过 NULL（不产生 "北京-" 这种尾巴），DuckDB 的
+  `concat` / `concat_ws` 语义；`concat_ws` 只在非 NULL 段之间插分隔符。
+- `uuid()` / `uuid-v7()` 是 DuckDB 原生函数，**每次执行重新生成**：直接
+  `to-csv` / `to-excel` 落盘没问题；要多次读同一批主键就先 `to-table` 物化。
+- 不要把这个 operator 叫 `cat` —— `Series.cat` 是 Categorical 访问器，名字会撞。
 
 ---
 
