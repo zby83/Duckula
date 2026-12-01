@@ -403,7 +403,10 @@ class Duckula::Frame {
         # 原生路径：DB::DuckDB.to-arrow-ipc 是 C++ 侧直接出 IPC，比
         # Raku 侧 Arrow::IPC 编码快一个数量级。建临时 VIEW 包装
         # relation-sql → 取 IPC Buf → 写文件 → DROP VIEW。
-        if $!session.conn.arrow-available {
+        # 原生 to-arrow-ipc 只产出 **stream** 形式（DB::DuckDB 文档写明），
+        # 因此 file 形式必须走 Raku 编码器，否则写出的是没有 magic/footer
+        # 的 stream 字节，外部读取器会当成 stream。
+        if $format eq 'stream' && $!session.conn.arrow-available {
             my $viewname = '__duckula_ipc_' ~ (++$IPC-VIEW-SEQ);
             $!session.conn.execute("CREATE TEMP VIEW $viewname AS ($!relation-sql)");
             # 临时文件 + 改名：编码中途失败不会留下半截文件，也不会毁掉旧文件。
@@ -411,7 +414,10 @@ class Duckula::Frame {
             my $ok = False;
             try {
                 my $buf = $!session.conn.to-arrow-ipc($viewname);
-                $buf.io.spurt($tmp);
+                # `to-arrow-ipc` 返回 Blob（不可变），Blob 没有 `.io`；
+                # 以前写 `$buf.io.spurt(...)` 必抛、被 CATCH 吞掉后静默回退到
+                # Raku 编码（慢一个数量级）。用 IO::Path.spurt 接收 Blob。
+                $tmp.IO.spurt($buf);
                 $ok = True;
             }
             CATCH { }
@@ -438,22 +444,29 @@ class Duckula::Frame {
     #| 比 Raku 侧 Arrow::IPC 编码快一个数量级。原生不可用时自动退
     #| 到 Raku 编码。
     #|
-    #| `format` 参数只在 Raku 兜底时生效（原生总是返回 DuckDB 产的 IPC）。
+    #| `format` 为 `stream` 时优先走原生（快一个数量级）；`file` 形式原生
+    #| 不产出，始终走 Raku 编码器。
     method ipc-buf(Str:D :$format = 'stream' --> Buf) {
         die Duckula::X::Frame.new(
             reason => "ipc-buf: unknown format '$format' (expected file or stream)"
         ) unless $format eq 'file' || $format eq 'stream';
         # VIEW 名字不能有特殊字符 —— DuckDB 标识符只允许 [A-Za-z0-9_]
-        if $!session.conn.arrow-available {
+        # 原生 to-arrow-ipc 只产出 **stream** 形式（DB::DuckDB 文档写明），
+        # 因此 file 形式必须走 Raku 编码器，否则写出的是没有 magic/footer
+        # 的 stream 字节，外部读取器会当成 stream。
+        if $format eq 'stream' && $!session.conn.arrow-available {
             my $viewname = '__duckula_ipc_' ~ (++$IPC-VIEW-SEQ);
             $!session.conn.execute("CREATE TEMP VIEW $viewname AS ($!relation-sql)");
-            my Buf $result;
+            # 原生返回 Blob 而不是 Buf；以前声明成 Buf 会在赋值处类型检查失败，
+            # 同样被 CATCH 吞掉、静默回退。声明 Blob 两者都能接（Buf ~~ Blob）。
+            my Blob $result;
             try {
                 $result = $!session.conn.to-arrow-ipc($viewname);
             }
             CATCH { }
             $!session.conn.execute("DROP VIEW IF EXISTS $viewname");
-            return $result if $result.defined;
+            # 公共 API 是 Buf（可变、可直接切）；原生给 Blob，转一下。
+            return $result.Buf if $result.defined;
         }
         # 兜底：Raku 编码路径
         my $a = self.arrow;
@@ -982,8 +995,11 @@ class Duckula::Frame {
     #|       (col('amount') / col('dept_total')).alias('share'),
     #|   );
     #|
-    #| 后一个表达式能看到前一个刚加的列 —— 因为每一步都是「新的 SELECT 套在
-    #| 上一层外面」，不是同时投影。
+    #| 后一个表达式能看到前一个刚加的列。实现上把**互不依赖**的表达式合并进
+    #| 同一条 SELECT：连续 N 个 `with-column` 会套 N 层子查询，SQL 长度按平方
+    #| 增长（120 列约 5.6 万字符、构建 5.7 秒）；合并后只套一层。依赖关系
+    #| （引用或覆盖了同一批里刚产生的列）出现时自动断开、另起一层，因此语义
+    #| 与逐个调用完全一致。
     multi method with-columns(*@exprs, *%extra --> Duckula::Frame) {
         reject-named(%extra, 'with-columns');
         my @flat = @exprs.elems == 1 && @exprs[0] ~~ Positional
@@ -991,10 +1007,98 @@ class Duckula::Frame {
             !! @exprs.List;
 
         my $f = self;
-        for @flat -> $e {
-            $f = $f.with-column($e);
+        my @batch;
+        my Set $visible = $f.names.Set;
+        my Set $added = Set.new;
+        my Set $overwritten = Set.new;
+
+        for @flat -> Duckula::Expr $e {
+            my Str $n = ($e.as // '').Str;
+            my Set $cols = $e.columns.Set;
+            my Bool $safe = @batch.elems == 0
+                || ($cols ⊆ $visible
+                    && ($cols ∩ $added).elems == 0
+                    && ($cols ∩ $overwritten).elems == 0
+                    && $n ∉ $added
+                    && $n ∉ $overwritten);
+
+            if !$safe {
+                $f = self!merge-with-columns($f, @batch);
+                @batch = ();
+                $visible = $f.names.Set;
+                $added = Set.new;
+                $overwritten = Set.new;
+            }
+
+            @batch.push: $e;
+            $added = $added ∪ set($n) if $n ne '';
+            $overwritten = $overwritten ∪ set($n) if $n ne '' && $n ∈ $visible;
         }
+
+        $f = self!merge-with-columns($f, @batch) if @batch.elems;
         $f;
+    }
+
+    #| 把一批互不依赖的表达式一次投影出去。语义与逐个 `with-column` 相同：
+    #| 同名覆盖留在原位、`bare-agg` 补 `OVER ()`、窗口表达式统一钉行号再排回。
+    method !merge-with-columns(Duckula::Frame:D $f, @exprs --> Duckula::Frame) {
+        return $f unless @exprs.elems;
+
+        my Set $known = $f.names.Set;
+        my Bool $win = @exprs.first({ $_.window.defined }).defined;
+
+        my Str $rn = '';
+        my Str $src;
+        if $win {
+            $rn = '__duckula_ord';
+            $rn ~= '_' while $rn ∈ $known;
+            $src = 'FROM (SELECT *, row_number() OVER () AS ' ~ quote-ident($rn)
+                 ~ ' FROM (' ~ $f.relation-sql ~ ') AS __duckula_win_src) AS __duckula_win';
+        } else {
+            $src = 'FROM (' ~ $f.relation-sql ~ ') AS __duckula_with';
+        }
+
+        my @out-names = $f.names.List;
+        my @items = @out-names.map({ quote-ident($_) });
+
+        for @exprs -> Duckula::Expr $e {
+            my Str $n = ($e.as // '').Str;
+            die Duckula::X::Frame.new(
+                reason => 'with-column needs an alias: '
+                        ~ 'use .alias("name") on the expression or pass :name<name>'
+            ) unless $n ne '';
+
+            $f!check-columns($e.columns, 'with-column');
+
+            my Str $expr = $e.render;
+            if $e.window.defined {
+                # 已经是窗口函数，自带 OVER (…)，不用再动。
+            } elsif $e.bare-agg {
+                $expr ~= ' OVER ()';
+            } elsif $e.is-aggregate {
+                die Duckula::X::Frame.new(
+                    reason => "with-column can't use an aggregate inside a larger "
+                            ~ "expression ('$expr'); put .over() on each aggregate, "
+                            ~ "e.g. (col('x').sum.over / len().over)"
+                );
+            }
+
+            my $idx = @out-names.first($n, :k);
+            if $idx.defined {
+                @items[$idx] = $expr ~ ' AS ' ~ quote-ident($n);
+            } else {
+                @out-names.push: $n;
+                @items.push: $expr ~ ' AS ' ~ quote-ident($n);
+            }
+        }
+
+        @items.push: quote-ident($rn) if $win;
+        my Str $sql = 'SELECT ' ~ @items.join(', ') ~ ' ' ~ $src;
+        if $win {
+            $sql = 'SELECT * EXCLUDE (' ~ quote-ident($rn) ~ ') FROM (' ~ $sql
+                 ~ ') AS __duckula_win_out ORDER BY ' ~ quote-ident($rn);
+        }
+        $f.derived($sql);
     }
 
     #| 按列分组，返回中间对象，必须接 `.agg(...)` 或 `.count`：

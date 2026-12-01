@@ -2651,7 +2651,7 @@ Raku 侧 `Duckula::ArrowIPC` 是自写 FlatBuffers 编码器（0.11.0 起），�
 所以 `write-ipc` / `ipc-buf` 改成"能力探测 + 原生优先"：
 
 ```raku
-if $!session.conn.arrow-available {
+if $format eq 'stream' && $!session.conn.arrow-available {
     my $viewname = "__duckula_ipc_$vn";
     $!session.conn.execute("CREATE TEMP VIEW $viewname AS ($!relation-sql)");
     try { $buf = $!session.conn.to-arrow-ipc($viewname) }
@@ -2664,15 +2664,28 @@ if $!session.conn.arrow-available {
 三个注意点：
 
 1. **`arrow-available` 是能力探测，不是版本探测** —— libduckdb 可以不带
-   `arrow` 扩展编出来。本机就是 `False`，所以原生路径**没在本机验证过**，
-   只有兜底路径被测试覆盖（因此兜底必须留着、且必须继续测）。
+   `arrow` 扩展编出来。本机 0.49 时是 `False`，后来探测时 DuckDB 自动
+   `INSTALL`+`LOAD` 才变 `True`；兜底路径必须留着、且必须继续测。
 2. **VIEW 名要消毒**：DuckDB 标识符只允许 `[A-Za-z0-9_]`，用 Session 的
    `WHICH` 取字母数字再截断，避免会话对象内部表示带特殊字符。
-3. **`format` 参数只对兜底生效**：原生总是 file 格式 IPC。API 文档必须写清，
-   否则 `write-ipc(:format<stream>)` 在有 arrow 扩展的机器上会静默变 file。
+3. **`format` 参数在原生路径只支持 stream**（v0.59.1 起）：`to-arrow-ipc`
+   返回的是 stream 形式的字节，file 形式必须走 Raku 编码器
+   （`write-ipc()` 默认仍写 file）。
+
+**订正（v0.59.1）**：0.47.0 到 0.59.0 这段，原生路径其实**从未生效过**。
+`to-arrow-ipc` 返回的是 `Blob`，`write-ipc` 里写的是 `$buf.io.spurt($tmp)`
+（`Blob` 没有 `.io`，必抛），`ipc-buf` 里写的是 `my Buf $result`（`Blob` 赋给
+`Buf` 类型检查必失败），两处都被 `catch { }` 吞掉，于是**一直静默回退**到
+Raku 编码器 —— 功能正确、性能没拿到，而且 0.47.0 的"已验证"是假的。
+0.59.1 的修法：两处都加 `$format eq 'stream'` 条件，`write-ipc` 用
+`$tmp.IO.spurt($buf)`，`ipc-buf` 内部存 `my Blob $result` 再
+`return $result.Buf`（`Buf ~~ Blob`，`Buf` 的方法调用仍可用）。
+20 万行 × 2 列实测：stream 1,625,384 字节、0.014 s；file（Raku）1,646,522
+字节、0.248 s。
 
 教训：**可选的原生加速要放在能力开关后面，并且保留一条默认被测试的退路**。
-快路径不能变成唯一路径。
+快路径不能变成唯一路径；更要命的是 `catch { }` 会把这个"没生效"藏上十几个
+版本 —— 加速路径至少要有一个断言"它真的走过了"。
 
 ---
 
@@ -4011,6 +4024,58 @@ SELECT (NOT EXISTS (... A EXCEPT B ...)) AND (EXISTS (... B EXCEPT A ...)) AS ok
 中缀或 `&infix:<⊆>($a, $b)` 形式。核心的 `⊆` 实际是 `<=` 的别名（候选很多），
 Frame 版本因为两个参数都更具体而胜出；不要给 `Duckula::Frame` 实现 `Iterable`
 之类的 role，否则会重新引入多候选歧义（同 8.68.2）。
+
+## 8.69 with-columns 合并投影（v0.59.1）
+
+`with-columns` 的 API 语义是"按顺序加列，后一个表达式能看到前一个刚加的列"。
+0.52 之前的实现是惰性循环：`$f = $f.with-column($e)`，每列套一层 Project
+（eager）或一层计划节点（lazy），渲染出的 SQL 是**嵌套**的：
+
+```sql
+SELECT a, v, __e1 AS b, __e2 AS w
+FROM (SELECT a, v, (a + 1) AS __e1, (v * 2) AS __e2 FROM ...)
+```
+
+代价是平方级：每层子查询都要重算内层所有表达式。实测 eager N=120 列时
+build **5.659 s**、SQL 56054 字符、**120 个 SELECT**；N=800 直接挂（>5 分钟）。
+lazy 同样：N=120 build 2.728 s。
+
+修法：把**互不依赖**的表达式合成一层。判断放在批次累加处（eager/lazy 各一份）：
+
+```raku
+my Bool $safe = @batch.elems == 0
+    || ($cols ⊆ $visible
+        && ($cols ∩ $added).elems == 0
+        && ($cols ∩ $overwritten).elems == 0
+        && $n ∉ $added
+        && $n ∉ $overwritten);
+```
+
+- `$cols ⊆ $visible`：表达式只引用批开始前就存在的列；
+- `$cols ∩ $added`：不引用本批刚新增的列；
+- `$cols ∩ $overwritten`：不引用本批刚覆盖的列（覆盖后的值才是语义上的值）；
+- `$n ∉ $added/$overwritten`：本批内不重复定义同一个别名（否则语义是"后者覆盖
+  前者"，合并会撞别名）。
+
+不安全就 flush 一批（`!merge-with-columns($f, @batch)`）重开。所以
+`(v*2).alias(w), (w+1).alias(x)` 仍是两层，而 `(a+1).alias(b), (v*2).alias(w)`
+是一层 —— **语义不变，层数才变**。
+
+合并后的 SELECT（eager）：按 `names` 顺序生成显式投影，覆盖列留在原位
+（这与 `with-column` 单列覆盖一致，不能退化成 `* EXCLUDE`）；有窗口表达式时
+末尾加 `__duckula_ord` 再外层 `EXCLUDE` + `ORDER BY`。lazy 则生成一个
+`plan-project`：无窗口用 `('* EXCLUDE (...)', |@items)`，有窗口用
+`anchored => True` + `anchor => $rn`。
+
+效果：eager N=120 build **0.017 s**、SQL 2615 字符、**1 个 SELECT**，执行
+0.051 s；lazy N=120 build 0.013 s、collect 0.1 s。N=800 不再挂。
+
+没做成 `:together` 开关：默认就要快，而"语义可能变慢"的用户用的是
+`with-column` 逐列写；同一个 `with-columns` 上再分快慢两套语义，只会让
+文档和测试都翻倍。
+
+回归：`t/57-with-columns.rakutest` 12 项（独立表达式/依赖断开/覆盖后引用/
+覆盖保序/裸聚合/窗口行序/lazy 一致/两个错误路径）。
 
 ## 9. SQL 入口与混合查询
 

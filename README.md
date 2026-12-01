@@ -475,6 +475,14 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 
 ## 状态
 
+- **v0.59.1**：两处修复——
+  - `with-columns` 把互不依赖的表达式合并成一层 SELECT（依赖出现时自动断开，
+    语义不变）：120 列 build 从 5.659 s 降到 0.017 s，SQL 从 120 个 SELECT /
+    56054 字符降到 1 个 / 2615 字符；`t/57-with-columns.rakutest` 12 项回归；
+  - `write-ipc(:format<stream>)` / `ipc-buf` 的原生 `to-arrow-ipc` 路径
+    **真的生效了**（0.47–0.59.0 一直因 `Blob` 用法错被 `catch` 吞掉、静默回退）；
+    file 格式仍走 Raku 编码器，20 万行 × 2 列 stream 路径 0.014 s。
+
 - **v0.59.0**：SetOps 补表级包含判断——
   - `$a ⊆ $b` / `⊂` / `⊇` / `⊃` / `⊄` / `⊅` 返回 Bool，SQL 用
     `NOT EXISTS (A EXCEPT B)`（真包含再加 `EXISTS (B EXCEPT A)`），差集不物化；

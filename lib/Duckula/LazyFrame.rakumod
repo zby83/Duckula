@@ -545,6 +545,9 @@ class Duckula::LazyFrame {
         ));
     }
 
+    #| 一次加多列（Polars 的 `with_columns`）。语义与逐个 `with-column` 相同，
+    #| 但把**互不依赖**的表达式合并进同一个计划节点：否则 N 列会套 N 层
+    #| Project，渲染出的 SQL 长度按平方增长。
     multi method with-columns(*@exprs, *%extra --> Duckula::LazyFrame) {
         reject-named(%extra, 'with-columns');
         my @flat = @exprs.elems == 1 && @exprs[0] ~~ Positional
@@ -552,10 +555,92 @@ class Duckula::LazyFrame {
             !! @exprs.List;
 
         my $f = self;
-        for @flat -> $e {
-            $f = $f.with-column($e);
+        my @batch;
+        my Set $visible = $f.names.Set;
+        my Set $added = Set.new;
+        my Set $overwritten = Set.new;
+
+        for @flat -> Duckula::Expr $e {
+            my Str $n = ($e.as // '').Str;
+            my Set $cols = $e.columns.Set;
+            my Bool $safe = @batch.elems == 0
+                || ($cols ⊆ $visible
+                    && ($cols ∩ $added).elems == 0
+                    && ($cols ∩ $overwritten).elems == 0
+                    && $n ∉ $added
+                    && $n ∉ $overwritten);
+
+            if !$safe {
+                $f = $f!merge-with-columns(@batch);
+                @batch = ();
+                $visible = $f.names.Set;
+                $added = Set.new;
+                $overwritten = Set.new;
+            }
+
+            @batch.push: $e;
+            $added = $added ∪ set($n) if $n ne '';
+            $overwritten = $overwritten ∪ set($n) if $n ne '' && $n ∈ $visible;
         }
+
+        $f = $f!merge-with-columns(@batch) if @batch.elems;
         $f;
+    }
+
+    #| 一批互不依赖的表达式 → 一个 Project 节点。锚定/覆盖规则与 `with-column` 一致。
+    method !merge-with-columns(@exprs --> Duckula::LazyFrame) {
+        my Set $known = self.names.Set;
+        my Bool $win = @exprs.first({ $_.window.defined }).defined;
+
+        my Str $rn = '';
+        if $win {
+            $rn = '__duckula_ord';
+            $rn ~= '_' while $rn ∈ $known;
+        }
+
+        my @items;
+        my @replace;
+        for @exprs -> Duckula::Expr $e {
+            my Str $n = ($e.as // '').Str;
+            die Duckula::X::Frame.new(
+                reason => 'with-column needs an alias: '
+                        ~ 'use .alias("name") on the expression or pass :name<name>'
+            ) unless $n ne '';
+
+            self!check-columns($e.columns, 'with-column');
+
+            my Str $expr = $e.render;
+            if $e.window.defined {
+                # 已经是窗口函数，自带 OVER (…)，不用再动。
+            } elsif $e.bare-agg {
+                $expr ~= ' OVER ()';
+            } elsif $e.is-aggregate {
+                die Duckula::X::Frame.new(
+                    reason => "with-column can't use an aggregate inside a larger "
+                            ~ "expression ('$expr'); put .over() on each aggregate, "
+                            ~ "e.g. (col('x').sum.over / len().over)"
+                );
+            }
+
+            my Str $alien = quote-ident($n);
+            @replace.push: $alien if $n ∈ $known;
+            @items.push: $expr ~ ' AS ' ~ $alien;
+        }
+
+        my Str $exclude = @replace.elems ?? @replace.join(', ') !! '';
+
+        if $win {
+            return self!derive(plan-project(
+                $!plan,
+                items    => @items.List,
+                anchored => True,
+                exclude  => $exclude,
+                anchor   => $rn,
+            ));
+        }
+
+        my Str $head = $exclude ne '' ?? '* EXCLUDE (' ~ $exclude ~ ')' !! '*';
+        self!derive(plan-project($!plan, items => ($head, |@items).List));
     }
 
     #| 分组，返回中间对象（和 eager 路径是同一个类）。

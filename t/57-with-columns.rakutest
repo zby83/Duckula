@@ -1,0 +1,72 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+# `with-columns` 把互不依赖的表达式合并成一层 SELECT（v0.59.1），
+# 依赖出现时自动断开，语义与逐个 `with-column` 完全一致。
+
+my $d = duckula;
+my $base = $d.sql(q{select 1 as a, 10 as v union all select 2, 20});
+
+# ---------------------------------------------------------------- 合并
+my $wide = $base.with-columns(
+    (col('a') + 1).alias('b'),
+    (col('v') * 2).alias('w'),
+    (col('a') + col('v')).alias('s'),
+);
+is $wide.names.List, ('a', 'v', 'b', 'w', 's'), '独立表达式：列序按参数顺序';
+is-deeply $wide.rows.map(*.Array).List,
+    ([1, 10, 2, 20, 11], [2, 20, 3, 40, 22]), '独立表达式：值正确';
+is ($wide.relation-sql.match('SELECT', :g)).elems, 1,
+    '独立表达式合并成一条 SELECT';
+
+# ---------------------------------------------------------------- 依赖断开
+my $dep = $base.with-columns(
+    (col('v') * 2).alias('w'),
+    (col('w') + 1).alias('x'),
+);
+is-deeply $dep.rows.map(*.Array).List,
+    ([1, 10, 20, 21], [2, 20, 40, 41]), '引用刚加的列：拿到新值';
+is ($dep.relation-sql.match('SELECT', :g)).elems, 2,
+    '引用刚加的列时断开成两层';
+
+# 覆盖列之后引用它：应看到覆盖后的值
+my $rep = $base.with-columns(
+    (col('a') + 10).alias('a'),
+    (col('a') * 2).alias('b'),
+);
+is-deeply $rep.rows.map(*.Array).List,
+    ([11, 10, 22], [12, 20, 24]), '覆盖后引用：用覆盖后的值';
+
+# 覆盖列留在原位
+is $base.with-columns((col('v') * 2).alias('v')).names.List,
+    ('a', 'v'), '覆盖同名列不改变列序';
+
+# ---------------------------------------------------------------- 聚合与窗口
+my $agg = $base.with-columns(
+    col('v').sum.alias('s'),
+    (col('v') / col('s')).alias('share'),
+);
+is-deeply $agg.rows.map(*.[3].Rat).List, (1 / 3, 2 / 3),
+    '裸聚合广播后再引用：占比正确';
+
+my $win = $base.with-columns(
+    col('v').rank(:desc).alias('r'),
+    (col('v') + 1).alias('w'),
+);
+is-deeply $win.rows.map(*.Array).List,
+    ([1, 10, 2, 11], [2, 20, 1, 21]), '窗口与普通列混合：行序不变';
+
+# ---------------------------------------------------------------- lazy 一致
+my $lz = $base.lazy.with-columns(
+    (col('v') * 2).alias('w'),
+    (col('w') + 1).alias('x'),
+);
+is-deeply $lz.collect.rows.map(*.Array).List,
+    ([1, 10, 20, 21], [2, 20, 40, 41]), 'lazy：依赖断开语义一致';
+
+# ---------------------------------------------------------------- 错误仍然报
+dies-ok { $base.with-columns(col('v') * 2) }, '缺别名仍然报错';
+dies-ok { $base.with-columns((col('v').sum + 1).alias('z')) },
+    '聚合混在算式里仍然报错';
