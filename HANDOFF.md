@@ -18,7 +18,7 @@ xlsx 的两条格式边界，0.51.3 把读入的临时表改成**按输入指纹
 WSL 已恢复（FedoraLinux-45 / moar-2026.11），`t/40` 跑通 6/6，**旧的段错误
 未能复现**；v0.52.1 与 v0.53.0 都在 WSL 里同步 `origin/master` 跑了**全套**：
 v0.52.1 是 51 文件 1769 项 0 失败（57.6s），v0.53.0 是 52 文件 1811 项 0 失败
-（64.5s），v0.54.0 是 53 文件 1855 项 0 失败（56.5s），v0.54.1 是 53 文件 1860 项 0 失败（73.4s），v0.55.0 是 54 文件 1880 项 0 失败（56.3s），v0.56.0 是 55 文件 1915 项 0 失败（74.6s），与 Windows 本机一致
+（64.5s），v0.54.0 是 53 文件 1855 项 0 失败（56.5s），v0.54.1 是 53 文件 1860 项 0 失败（73.4s），v0.55.0 是 54 文件 1880 项 0 失败（56.3s），v0.56.0 是 55 文件 1915 项 0 失败（74.6s），v0.58.0 是 57 文件 1969 项 0 失败（88.6s），与 Windows 本机一致
 （WSL 的 DB::DuckDB 已装到 1.4.3）。剩余只有 CI 接线，见 §3。
 
 | 项 | 值 |
@@ -139,6 +139,8 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 | 0.54.1 | version() 入口（§8.64） | 新导出 `version(--> Version)`（`use Duckula; version() >= v0.54.0` 即可做版本门槛）；`t/00` 加一条 META6 ↔ `$VERSION` 同步断言，堵住"两个版本文件漏改一个"；`t/00` 7 项 |
 | 0.55.0 | 输入文件只扫一次（§8.65，issue IKYJSY） | `read-csv` / `read-parquet` / `read-json` / `read-excel`（原生）第一次执行就把结果落进连接级 TEMP TABLE，Frame 指向表而不是文件：派生查询不再重扫盘，文件改名/删除后仍能算；同指纹复用同一张表、文件改写才换新表（旧 Frame 保持旧内容）；`scan-*` 仍惰性；`t/53` 18 项 |
 | 0.56.0 | 边界与入口一致性（§8.66） | Expr 补 median/abs/round/is-null/is-not-null；LazyFrame 补 elems/size/shape/dtypes/column/where/mask/map/apply/applymap（物化桥）；Series.ewm 收 Real；read-*/scan-*/describe-* 拒绝未知命名；fill-nulls/with-column 保列序；iloc 重复下标出行、越界报错；cov/corr 非数值列报列名；sql-literal 拒绝 Instant/Duration/Blob；duckula() close 后重建；`t/54` 35 项 |
+| 0.57.0 | 字符串与主键助手（§8.67） | Expr 补 trim / ltrim / rtrim / str-cat；helpers 补 concat-str / uuid / uuid-v7；修 is-null / is-not-null 丢聚合与窗口标志；`t/55` 30 项 |
+| 0.58.0 | Raku 集合算子（§8.68） | 新增可选层 `Duckula::SetOps`：`∈` / `∉` 按 pandas `isin` 处理 NULL 并编译成 `IN` / `NOT`（RHS 可为 List/Array/Range/Seq/Set/Bag/Mix/Series）；`∪` / `⊎` / `∩` / `∖` / `⊍` 走 SQL 集合运算，要求同会话、列名集合一致；不 `use` 不影响核心 API；`t/56` 24 项 |
 
 更早的 0.1.0–0.37.0 见 README「状态」段。**明确不要动的**：
 
@@ -159,13 +161,13 @@ ok**，进程正常退出，旧的段错误没能复现。当时记录的两个�
 抓出 / MoarVM 回归）都无从验证；**不要再盲改代码**。要做的是：每次发版在
 WSL 里把全套跑一遍，哪次复现了再按现场查。
 
-WSL 里同步并复跑（`~/duckula` 已在 v0.56.0 的提交 `fa76e89` 上；同步步骤要先
+WSL 里同步并复跑（`~/duckula` 已在 v0.58.0 的提交 `cb4f5d3` 上；同步步骤要先
 `git -C ~/duckula fetch && git -C ~/duckula reset --hard origin/master`，
 而 `~/DB-DuckDB` 同理 —— **v0.53.0 起 WSL 里也要装 1.4.3**，否则驱动侧
 的聚合修复不生效）。WSL 连 gitee 间歇性卡死时，直接拿 Windows 侧仓库做本地
 fetch：`cd ~/duckula && git fetch /mnt/c/Users/Administrator/duckula master &&
-git reset --hard FETCH_HEAD`（v0.56.0 就是这样同步的，全套 55 文件 1915 项
-0 失败、74.6s）。
+git reset --hard FETCH_HEAD`（v0.58.0 就是这样同步的，全套 57 文件 1969 项
+0 失败、88.6s）。
 
 ```bash
 wsl -d FedoraLinux-45 -e bash -lc 'cd ~/duckula && ~/.rakubrew/versions/moar-2026.11/bin/raku tools/run-tests.raku'
