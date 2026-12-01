@@ -453,6 +453,16 @@ $a ⊄ $b; $a ⊅ $b;   # 取反
 Bool 判断（一次 `EXISTS` 查询，不物化差集），空表是任何表的子集、重复行不影响
 结果、NULL 与 NULL 视为相等。详见 ARCHITECTURE §8.68。
 
+## 示例
+
+`examples/` 下有三份可直接运行的脚本（数据用 SQL `VALUES` 现造，无外部依赖）：
+
+```powershell
+C:\rakudo\bin\raku.exe -Ilib examples\setops.raku        # ∈ / ∉ / ∪ / ⊎ / ∩ / ∖ / ⊍ / ⊆ / ⊂
+C:\rakudo\bin\raku.exe -Ilib examples\pandas-api.raku    # pandas 风格全套
+C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + collect
+```
+
 ## 设计原则
 
 1. **不写 DuckDB 交互** —— 全部复用 [`DB::DuckDB`](https://gitee.com/skyter10086/DB-DuckDB)
