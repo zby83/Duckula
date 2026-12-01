@@ -120,8 +120,8 @@ multi sub infix:<∉>(Duckula::Expr:D $e, Duckula::Series:D $s --> Duckula::Expr
     );
 }
 
-#| 两个 Frame 的列名集合必须一致；顺序按左表，类型交给 DuckDB。
-sub frame-setop(Duckula::Frame:D $a, Duckula::Frame:D $b, Str:D $op --> Duckula::Frame) {
+#| 两个 Frame 必须同会话、列名集合一致；返回左表列序（结果按它投影）。
+sub same-shape(Duckula::Frame:D $a, Duckula::Frame:D $b, Str:D $op --> List) {
     die Duckula::X::Frame.new(
         reason => "setops: both frames must belong to the same session ($op)"
     ) unless $a.session === $b.session;
@@ -131,6 +131,13 @@ sub frame-setop(Duckula::Frame:D $a, Duckula::Frame:D $b, Str:D $op --> Duckula:
     die Duckula::X::Frame.new(
         reason => "$op needs the same column set; left = [{@an.join(', ')}], right = [{@bn.join(', ')}]"
     ) unless @an.Set eqv @bn.Set;
+
+    @an.List;
+}
+
+#| 两个 Frame 的列名集合必须一致；顺序按左表，类型交给 DuckDB。
+sub frame-setop(Duckula::Frame:D $a, Duckula::Frame:D $b, Str:D $op --> Duckula::Frame) {
+    my @an = same-shape($a, $b, $op);
 
     my Str $left  = 'SELECT ' ~ @an.map({ quote-ident($_) }).join(', ')
                   ~ ' FROM (' ~ $a.relation-sql ~ ') AS __duckula_set';
@@ -157,4 +164,63 @@ multi sub infix:<∖>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Duckula::Fram
 
 multi sub infix:<⊍>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Duckula::Frame) is export {
     frame-setop($a, $b, 'EXCEPT') ∪ frame-setop($b, $a, 'EXCEPT');
+}
+
+# ---------------------------------------------------------------------------
+# 表级包含判断：A ⊆ B / A ⊂ B / A ⊇ B / A ⊃ B / A ⊄ B / A ⊅ B
+#
+# 这些是 Bool，不是新的 Frame：SQL 里用「A 减 B 是否为空」判断包含，
+# 用「B 减 A 是否非空」判断真包含（真包含 = 包含且不相等）。
+# EXCEPT 本身是集合语义（去重、NULL 与 NULL 视为相等），所以重复行不影响
+# 判断，这正是集合包含该有的语义。
+# ---------------------------------------------------------------------------
+
+sub set-diff-sql(Duckula::Frame:D $a, Duckula::Frame:D $b, @names --> Str) {
+    my Str $cols = @names.map({ quote-ident($_) }).join(', ');
+    'SELECT ' ~ $cols ~ ' FROM (' ~ $a.relation-sql ~ ') AS __duckula_sub_a'
+    ~ ' EXCEPT SELECT ' ~ $cols ~ ' FROM (' ~ $b.relation-sql ~ ') AS __duckula_sub_b';
+}
+
+sub subset-sql(Duckula::Frame:D $a, Duckula::Frame:D $b, @names --> Str) {
+    'SELECT NOT EXISTS (SELECT 1 FROM ('
+    ~ set-diff-sql($a, $b, @names)
+    ~ ') AS __duckula_sub) AS ok';
+}
+
+sub proper-subset-sql(Duckula::Frame:D $a, Duckula::Frame:D $b, @names --> Str) {
+    'SELECT (NOT EXISTS (SELECT 1 FROM ('
+    ~ set-diff-sql($a, $b, @names)
+    ~ ') AS __duckula_sub_ab)) AND (EXISTS (SELECT 1 FROM ('
+    ~ set-diff-sql($b, $a, @names)
+    ~ ') AS __duckula_sub_ba)) AS ok';
+}
+
+sub run-bool-sql(Duckula::Frame:D $a, Str:D $sql --> Bool) {
+    $a.session.sql($sql).rows[0][0].Bool;
+}
+
+#| A 的每一行（集合语义）都在 B 里。空表恒真。
+multi sub infix:<⊆>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+    run-bool-sql($a, subset-sql($a, $b, same-shape($a, $b, '⊆')));
+}
+
+#| 真包含：A ⊆ B 且 A ≠ B（集合意义）。相等时恒假。
+multi sub infix:<⊂>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+    run-bool-sql($a, proper-subset-sql($a, $b, same-shape($a, $b, '⊂')));
+}
+
+multi sub infix:<⊇>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+    $b ⊆ $a;
+}
+
+multi sub infix:<⊃>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+    $b ⊂ $a;
+}
+
+multi sub infix:<⊄>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+    !($a ⊆ $b);
+}
+
+multi sub infix:<⊅>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+    !($a ⊇ $b);
 }

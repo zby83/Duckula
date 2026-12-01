@@ -425,7 +425,7 @@ Parquet / CSV / JSON 写文件走 `COPY (<select>) TO 'file'`，DuckDB 自己做
 `collect`：参数渲染成字面量后直接交给 `COPY`，省掉一次取数；`to-excel` 需要
 `collect` 拿列名与数据（Raku 写出）。
 
-### Raku 集合算子（v0.58.0，可选）
+### Raku 集合算子（v0.58.0 / v0.59.0，可选）
 
 `use Duckula::SetOps;` 之后，表达式和表都能用 Raku 自带的集合符号：
 
@@ -440,11 +440,18 @@ $df.filter(col('id') ∉ $orders.column('id'));   # Series 当 RHS → 子查询
 ($a ∩ $b);          # 交集
 ($a ∖ $b);          # 差集
 ($a ⊍ $b);          # 对称差
+
+$a ⊆ $b;            # 包含判断，返回 Bool（v0.59.0）
+$a ⊂ $b;            # 真包含（相等时为假）
+$a ⊇ $b; $a ⊃ $b;   # 反向
+$a ⊄ $b; $a ⊅ $b;   # 取反
 ```
 
 语义与边界：`∈` / `∉` 按 pandas `isin`（RHS 里的 NULL 匹配列里的 NULL，`∉`
 是它的完全取反）；表算子按 Raku 的 Set / Bag（`∪` 去重、`⊎` 保重复），要求两边
-**列名集合一致**、结果列序按左表、行序不保证。详见 ARCHITECTURE §8.68。
+**列名集合一致**、结果列序按左表、行序不保证。`⊆` / `⊂` / `⊆` 家族是集合语义的
+Bool 判断（一次 `EXISTS` 查询，不物化差集），空表是任何表的子集、重复行不影响
+结果、NULL 与 NULL 视为相等。详见 ARCHITECTURE §8.68。
 
 ## 设计原则
 
@@ -458,13 +465,20 @@ $df.filter(col('id') ∉ $orders.column('id'));   # Series 当 RHS → 子查询
 
 ## 状态
 
+- **v0.59.0**：SetOps 补表级包含判断——
+  - `$a ⊆ $b` / `⊂` / `⊇` / `⊃` / `⊄` / `⊅` 返回 Bool，SQL 用
+    `NOT EXISTS (A EXCEPT B)`（真包含再加 `EXISTS (B EXCEPT A)`），差集不物化；
+  - 集合语义：空表是任何表的子集、重复行不影响结果、NULL 与 NULL 视为相等；
+    同样要求同一个 `Session` 与列名集合一致；
+  - `t/56-setops.rakutest` 扩到 40 项。
+
 - **v0.58.0**：`Duckula::SetOps`——Raku 原生集合算子（可选层）——
   - `col('x') ∈ (1,3)` / `∉`：编译成 `IN` / `NOT`，按 pandas `isin` 处理 NULL（NULL 匹配 NULL、
     空集合恒 false）；RHS 可以是 List / Array / Range / Seq / Set / Bag / Mix / Series；
   - `$a ∪ $b`（去重）/ `⊎`（保重复）/ `∩` / `∖` / `⊍`：要求同会话、列名集合一致，
     顺序按左表，类型交给 DuckDB；
   - 只有 `use Duckula::SetOps` 才导出这些算子，核心 API 不变；
-  - `t/56-setops.rakutest` 24 项回归。
+  - `t/56-setops.rakutest` 24 项回归（v0.59.0 扩到 40 项）。
 
 - **v0.57.0**：字符串与主键算子——
   - `Expr` 补 `trim` / `ltrim` / `rtrim`（可带字符集，缺省只去空格）与 `str-cat`

@@ -7,7 +7,7 @@ use Duckula::SetOps;
 # v0.58.0：Raku 原生集合算子的回归（ARCHITECTURE §8.68）。
 #
 # 这一层是**可选语法糖**，核心 API 不受影响：只有 `use Duckula::SetOps` 才导出
-# `∈` / `∉` / `∪` / `⊎` / `∩` / `∖` / `⊍`。
+# `∈` / `∉` / `∪` / `⊎` / `∩` / `∖` / `⊍`，以及表级包含判断 `⊆` / `⊂` / `⊇` / `⊃` / `⊄` / `⊅`。
 #
 # 语义约定：
 #   - 表达式的 `∈` 按 pandas `isin`：RHS 里的 NULL 匹配列里的 NULL；空集合 → 全 false；
@@ -17,7 +17,7 @@ use Duckula::SetOps;
 #   - 表算子按 Raku 的 Set/Bag 语义：`∪` 去重、`⊎` 保留重复、`∩` 交集、`∖` 差集、
 #     `⊍` 对称差；列名集合必须一致，顺序按左表，行序不保证。
 
-plan 24;
+plan 40;
 
 my $d = duckula;
 my $src = $d.sql(q{select * from (values (1,'x'),(2,'y'),(3,'x'),(4,'y'),(CAST(NULL AS INTEGER),'x')) t(a, g)});
@@ -110,6 +110,39 @@ is ($num ∪ $num2).names.List.join(','), 'v',
 is ($src.filter(col('a') < 0) ∪ $src).elems, 5,
     '空表参与 ∪ 不改变行数';
 
+# ---- 表层包含判断：⊆ / ⊂ / ⊇ / ⊃ / ⊄ / ⊅（v0.59.0）----
+my $big = $num ∪ $num2;
+my $dup = $d.sql(q{select * from (values (2),(2)) t(v)});
+
+is ($num ⊆ $big), True,
+    '⊆：真子集返回 True';
+is ($num ⊂ $big), True,
+    '⊂：真包含且不相等返回 True';
+is ($big ⊆ $num), False,
+    '⊆：超集不是子集';
+is ($big ⊇ $num), True,
+    '⊇：是左表的超集';
+is ($num ⊃ $big), False,
+    '⊃：左表不是右表的真超集';
+is ($num ⊆ $num), True,
+    '⊆：集合相等时成立';
+is ($num ⊂ $num), False,
+    '⊂：集合相等时是真包含的反例';
+is ($num.head(0) ⊆ $num), True,
+    '⊆：空表是任何表的子集';
+is ($num.head(0) ⊂ $num), True,
+    '⊂：空表是任何非空表的真子集';
+is ($nulls ⊆ $nulls), True,
+    '⊆：NULL 行按集合语义相等（EXCEPT 视 NULL 与 NULL 相同）';
+is ($nulls ⊂ $nulls), False,
+    '⊂：只有 NULL 的相等集合不是真子集';
+is ($dup ⊆ $num), True,
+    '⊆：重复行不影响集合包含判断';
+is ($num ⊄ $num2), True,
+    '⊄：不包含时返回 True';
+is ($num2 ⊅ $num), True,
+    '⊅：不是超集时返回 True';
+
 # ---- 错误路径 ----
 my $bad = $src.select('a');
 is dies-like({ $bad ∪ $src }, 'same column set'), True,
@@ -119,3 +152,9 @@ my $sess2 = Duckula::Session.new;
 my $foreign = $sess2.sql(q{select * from (values (1)) t(v)});
 is dies-like({ $num ∪ $foreign }, 'same session'), True,
     '跨会话的 Frame 不允许做集合运算';
+
+is dies-like({ $bad ⊆ $src }, 'same column set'), True,
+    '包含判断同样要求列名集合一致';
+
+is dies-like({ $num ⊆ $foreign }, 'same session'), True,
+    '包含判断同样要求同一个 Session';
