@@ -4077,6 +4077,33 @@ my Bool $safe = @batch.elems == 0
 回归：`t/57-with-columns.rakutest` 12 项（独立表达式/依赖断开/覆盖后引用/
 覆盖保序/裸聚合/窗口行序/lazy 一致/两个错误路径）。
 
+## 8.70 多键透视与 melt 别名（v0.60.0）
+
+`pivot` / `pivot-table` 原先把 `:on` / `:columns` 限死成单列（签名是 `Str:D`），
+pandas 的 `pivot_table(index=..., columns=[...], values=...)` 这种多键透视只能先
+手工拼一个复合键列。0.60.0 把键放宽成列表，命名规则固定下来：
+
+- 键值拼平：多键的每个键值按 `_` 连接，如 `quarter=q1, city=BJ` → `q1_BJ`；
+- 值列在前：有多个值列时 `<值列>_<拼平的键>`，如 `amount_q1_BJ`；只有一个值列
+  时省略值列前缀（保持旧行为 `<键>` / `<值列>_<键>`）；
+- NULL 键打成字面 `NULL`（只有 `:keep-nulls` 时才出现），谓词用 `IS NULL`；
+- 拼平后撞名（`('q1','a_b')` 与 `('q1_a','b')` 都成 `q1_a_b`）由 `add-name`
+  加 `_2` 后缀，与原有重名规则一致。
+
+实现上把「取键」抽成 `pivot-key-tuples`（返回 List of Array），旧的单键
+`pivot-keys` 变成它的一层包装（`crosstab` 与单键 `pivot` 继续用它）。
+`pivot-sql` / `pivot-table-sql` 的 `@on` 改收列表，谓词由每一对（键列、键值）
+拼成 `"k1" = 'a' AND "k2" IS NULL`，再交给 `pivot-item`。
+
+`melt` 是 `unpivot` 的 pandas 命名别名：位置参数 `@on` 等价 `:value-vars`，
+`:id-vars` 等价 `:index`，另有 `:var-name` / `:value-name`；`melt` 默认
+`keep-nulls => True`（pandas 行为），与 `unpivot` 共用同一份 `unpivot-sql`。
+两份实现都在 `Frame` 与 `LazyFrame` 上各一套，语义一致。
+
+回归：`t/58-pivot-melt.rakutest` 21 项（melt 两种命名/NULL、单键回归、双键
+单值与多值、NULL 键、拼平撞名、pivot-table 多键多值 + fill-value、lazy 一致、
+三个错误路径）。
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /

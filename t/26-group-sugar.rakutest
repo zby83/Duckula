@@ -159,8 +159,12 @@ is-deeply rows($f.pivot-table(:index<g>, :columns<c>, :values<v>)),
 
 throws-like { $f.pivot-table(:index<g>, :columns<c>, :values<v>, :agg<bogus>) },
     Duckula::X::Frame, 'pivot-table 拒绝未知聚合';
-throws-like { $f.pivot-table(:index<g>, :columns(<c v>), :values<v>) },
-    Duckula::X::Frame, 'pivot-table 要求 columns 是单列';
+my $ptm = $f.pivot-table(:index<g>, :columns(<c g>), :values<v>, :agg<sum>);
+is $ptm.names.Array, ['g','上海_a','上海_b','北京_a','北京_b','广州_b'],
+    'pivot-table 接受多列 columns（0.60.0）';
+is-deeply rows($ptm),
+    [['a',20,Any,10,Any,Any], ['b',Any,15,Any,5,30]],
+    'pivot-table 多列 columns 的值按组内键组合成列';
 throws-like { $f.pivot-table(:index<g>, :columns<c>, :values<nope>) },
     Duckula::X::Frame, 'pivot-table 拒绝不存在的 value 列';
 

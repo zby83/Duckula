@@ -150,6 +150,31 @@ our sub check-unpivot-columns(@on, @index, @names --> Nil) is export {
 #| 这是 reshape 里唯一一个**建算子时就查询数据**的地方 —— 列名必须由数据
 #| 决定，没法只靠 schema。eager / lazy 都走这里，所以两边看到的列集合一致。
 #| 参数（`?`）原样绑定，不拼进 SQL 文本。
+#|
+#| v0.60.0 起支持多键：一个键是一列（`List` 里一个元素），多键是一组列值。
+our sub pivot-key-tuples(
+    $conn,
+    Str:D $rel,
+    @on,
+    @params = (),
+    Bool :$keep-nulls = False
+    --> List
+) is export {
+    my @cols = @on.List;
+    die Duckula::X::Frame.new(reason => 'pivot: need at least one :on column')
+        unless @cols.elems;
+
+    my Str $sel = @cols.map({ quote-ident($_) }).join(', ');
+    my Str $sql = 'SELECT DISTINCT ' ~ $sel ~ ' FROM (' ~ $rel ~ ') AS __duckula_pv';
+    $sql ~= ' WHERE ' ~ @cols.map({ quote-ident($_) ~ ' IS NOT NULL' }).join(' AND ')
+        unless $keep-nulls;
+    $sql ~= ' ORDER BY ' ~ $sel;
+
+    my $res = $conn.query($sql, |@params);
+    $res.arrays.List.map({ .Array }).List;
+}
+
+#| 单键版本的便捷入口（crosstab 和旧的单列 pivot 用）。
 our sub pivot-keys(
     $conn,
     Str:D $rel,
@@ -158,42 +183,36 @@ our sub pivot-keys(
     Bool :$keep-nulls = False
     --> List
 ) is export {
-    my Str $q = quote-ident($on);
-    my Str $sql = 'SELECT DISTINCT ' ~ $q ~ ' FROM (' ~ $rel ~ ') AS __duckula_pv';
-    $sql ~= " WHERE $q IS NOT NULL" unless $keep-nulls;
-    $sql ~= " ORDER BY $q";
-
-    my $res = $conn.query($sql, |@params);
-    $res.arrays.List.map({ .[0] }).List;
+    pivot-key-tuples($conn, $rel, ($on,), @params, :$keep-nulls)
+        .map({ .[0] }).List;
 }
 
-#| 单列的聚合片段：`agg(CASE WHEN "k" = 'v' THEN "x" END) AS "v"`。
+#| 单列的聚合片段：`agg(CASE WHEN <pred> THEN "x" END) AS "v"`。
 #|
-#| `$pred` 是已经渲染好的谓词（含 NULL 值的 `IS NULL`），`$name` 是输出列名。
+#| `$pred` 是已经渲染好、含列名的谓词（单键是 `"k" = 'v'`，多键是
+#| `"k1" = 'a' AND "k2" = 'b'`），`$name` 是输出列名。
 our sub pivot-item(
-    Str:D $on,
-    Str:D $value,
     Str:D $pred,
+    Str:D $value,
     Str:D $agg,
     Str:D $name
     --> Str
 ) is export {
-    my Str $q = quote-ident($on);
-    "{$agg}(CASE WHEN $q $pred THEN " ~ quote-ident($value) ~ ' END) AS '
+    "{$agg}(CASE WHEN $pred THEN " ~ quote-ident($value) ~ ' END) AS '
     ~ quote-ident($name);
 }
 
 #| 生成 pivot 的列集合 + SQL。
 #|
-#| `@keys` 是上一步 DISTINCT 出来的值（可含 Any 表示 NULL）；`@values` 是要
-#| 聚合的列。单值列时输出列就叫分组值；多值列时叫 `<值列>_<分组值>`，避免
-#| 两个值列的同名聚合撞在一起。
+#| `@keys` 是上一步 DISTINCT 出来的键（单键是标量，多键是 List）；`@values` 是
+#| 要聚合的列。单值列时输出列叫分组值（多键用 `_` 拼平，如 `q1_BJ`）；多值列时
+#| 叫 `<值列>_<分组值>`，避免两个值列的同名聚合撞在一起。重名加 `_2` 后缀。
 #|
 #| 输出始终按 `index` 排序 —— 条件聚合本身不保证组顺序，和 `value-counts`
 #| 同理，不补这一刀 eager/lazy 两次跑出的行序可能不同。
 our sub pivot-sql(
     Str:D $rel,
-    Str:D $on,
+    @on,
     @index,
     @values,
     @keys,
@@ -201,6 +220,7 @@ our sub pivot-sql(
     Bool :$keep-nulls = False
     --> Str
 ) is export {
+    my @cols = @on.List;
     my %taken = @index.map({ $_ => True });
     my @items = @index.map({ quote-ident($_) ~ ' AS ' ~ quote-ident($_) });
 
@@ -215,19 +235,22 @@ our sub pivot-sql(
     }
 
     for @keys -> $k {
-        my Bool $is-null = !$k.defined;
-        next if $is-null && !$keep-nulls;
-
-        my Str $pred = $is-null
-            ?? 'IS NULL'
-            !! '= ' ~ sql-literal($k);
-        my Str $key-name = $is-null ?? 'NULL' !! $k.Str;
+        my @key-vals = $k ~~ Positional ?? $k.List !! ($k,);
+        my @preds;
+        my @key-names;
+        for @cols Z @key-vals -> ($c, $v) {
+            @preds.push: quote-ident($c) ~ ' '
+                ~ ($v.defined ?? ('= ' ~ sql-literal($v)) !! 'IS NULL');
+            @key-names.push: $v.defined ?? $v.Str !! 'NULL';
+        }
+        my Str $pred = @preds.join(' AND ');
+        my Str $key-name = @key-names.join('_');
 
         for @values -> $v {
             my Str $name = @values.elems == 1
                 ?? $key-name
                 !! "{$v}_{$key-name}";
-            @items.push: pivot-item($on, $v, $pred, $agg, add-name($name));
+            @items.push: pivot-item($pred, $v, $agg, add-name($name));
         }
     }
 

@@ -161,6 +161,9 @@ say $df.explode('tags', :!keep-empty).rows;    # 切回 DuckDB 原生：空列�
 my $long = $wide.unpivot(<q1 q2>, :index<id>); # id | variable | value
 my $pvt  = $long.pivot(:on<variable>, :index<id>, :values<value>);
 say $pvt.gist;                                 # 分组值成为列名；:agg<count|max|...>
+my $wide2 = $long.pivot(:on(<g quarter>), :index<id>);  # 多键：列名 g_q1 / g_q2
+say $long.melt(<q1 q2>, :index<id>).gist;      # melt 等价 unpivot（pandas 命名）
+say $df.pivot-table(:index<city>, :columns(<quarter kind>), :values<amount>).gist;
 say $pvt.sample(:n(2), :seed(42)).gist;        # 可复现抽样；:frac(0.5) 按比例
 say $df.describe.gist;                         # 每列一行：类型/分位数/空值率等 12 列
 
@@ -352,6 +355,9 @@ $df.with-column(uuid-v7().alias('id'));                    # 时间有序 UUIDv7
 `pivot` 的分组值来自数据，所以在建算子时会先跑一次 `SELECT DISTINCT`（这是唯一
 一个"立刻读数据"的动词，eager / lazy 都一样）；它不用 DuckDB 原生 `PIVOT` ——
 后者被语句分类器判成 MULTI，过不了只读守卫，因此改用条件聚合，列名由我们控制。
+v0.60.0 起 `:on` / `:columns` 可以给多列，列名把键值用 `_` 拼平（`q1_BJ`），
+多个值列时再加值列前缀（`amount_q1_BJ`）；拼平后撞名加 `_2`。`melt` 是
+`unpivot` 的 pandas 命名别名（`:id-vars` / `:value-vars`），默认保留 NULL。
 `describe` 是「每列一行」，与 pandas 的「每个统计量一行」不同，但多了类型、
 近似唯一值数与空值率。
 
@@ -474,6 +480,14 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
    SQL 直写走网关（**DuckDB 解析器判定语句类型** / 写动词扫描 / `enable_external_access=false`）
 
 ## 状态
+
+- **v0.60.0**：多键透视与 `melt`——
+  - `pivot(:on(<quarter city>))` 与 `pivot-table(:columns(<quarter city>))`
+    接受多键；输出列名把键值用 `_` 拼平（`q1_BJ`），多值列再加值列前缀
+    （`amount_q1_BJ`），撞名加 `_2`；NULL 键在 `:keep-nulls` 下命名 `NULL`；
+  - `melt` 成为 `unpivot` 的 pandas 命名别名：`:id-vars` / `:value-vars` /
+    `:var-name` / `:value-name`，默认保留 NULL；
+  - `t/58-pivot-melt.rakutest` 21 项回归。
 
 - **v0.59.1**：两处修复——
   - `with-columns` 把互不依赖的表达式合并成一层 SELECT（依赖出现时自动断开，

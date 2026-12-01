@@ -1520,6 +1520,22 @@ class Duckula::Frame {
         self.derived(unpivot-sql($!relation-sql, @uncols, @idx, $var, $val, :$keep-nulls));
     }
 
+    #| pandas 命名的 `unpivot`：`melt(id-vars => ..., value-vars => ...)`。
+    #|
+    #| 位置参数的 `@on` 与 `:value-vars` 等价，`:id-vars` 与 `:index` 等价；
+    #| 两者同时给时以 `:index` / `:value-vars` 为准（pandas 的命名习惯）。
+    multi method melt(*@on, :$index, :$id-vars, :$value-vars,
+                      Str :$var-name = 'variable', Str :$value-name = 'value',
+                      Bool :$keep-nulls = True, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'melt');
+        my $idx = $index.defined ?? $index !! $id-vars;
+        my @un = @on.elems
+            ?? @on.List
+            !! ($value-vars.defined ?? flatten-args(($value-vars,)) !! ());
+        self.unpivot(|@un, :index($idx), :variable-name($var-name),
+                     :$value-name, :$keep-nulls);
+    }
+
     #| 长表转宽表（pandas 的 `pivot_table` / Polars 的 `pivot`）。
     #|
     #|   $df.pivot(:on<quarter>, :index<id>, :values<amount>);
@@ -1533,7 +1549,7 @@ class Duckula::Frame {
     #| 为什么不用 DuckDB 原生 PIVOT：它被语句分类器判成 MULTI，过不了只读
     #| 守卫；条件聚合达到同样效果，列名还可控（§8.17）。
     method pivot(
-        Str:D :$on!,
+        :$on!,
         :$index,
         :$values,
         Str :$agg = 'sum',
@@ -1543,23 +1559,24 @@ class Duckula::Frame {
         my @names = self.names;
         my @idx = $index.defined ?? flatten-args(($index,)) !! ();
         my @vls = $values.defined ?? flatten-args(($values,)) !! ();
-        need-cols(($on,), @names, 'pivot');
+        my @on-cols = flatten-args(($on,));
+        need-cols(@on-cols, @names, 'pivot');
         need-cols(@idx, @names, 'pivot');
 
         my @vals = @vls.elems
             ?? @vls
-            !! @names.grep({ $_ ne $on && !@idx.Set{$_} }).List;
+            !! @names.grep({ $_ ∉ @on-cols.Set && !@idx.Set{$_} }).List;
         need-cols(@vals, @names, 'pivot');
         die Duckula::X::Frame.new(reason => 'pivot: nothing left to aggregate')
             unless @vals.elems;
 
         # pandas 的默认 aggfunc 叫 'mean'，DuckDB 的聚合函数叫 'avg'。
         my Str $a = check-agg($agg);
-        my @keys = pivot-keys($!session.conn, $!relation-sql, $on,
-                              (), :$keep-nulls);
+        my @keys = pivot-key-tuples($!session.conn, $!relation-sql, @on-cols,
+                                    (), :$keep-nulls);
 
-        self.derived(pivot-sql($!relation-sql, $on, @idx, @vals,
-                                      @keys, $a, :$keep-nulls));
+        self.derived(pivot-sql($!relation-sql, @on-cols, @idx, @vals,
+                               @keys, $a, :$keep-nulls));
     }
 
     #| 频率交叉表（pandas.crosstab）。
@@ -1616,8 +1633,6 @@ class Duckula::Frame {
         my @names = self.names;
         my @idx = flatten-args(($index,));
         my @cols = flatten-args(($columns,));
-        die Duckula::X::Frame.new(reason => 'pivot-table: columns must be a single column')
-            unless @cols.elems == 1;
         need-cols(@idx, @names, 'pivot-table');
         need-cols(@cols, @names, 'pivot-table');
 
@@ -1630,10 +1645,10 @@ class Duckula::Frame {
 
         # pandas 的默认 aggfunc 叫 'mean'，DuckDB 的聚合函数叫 'avg'。
         my Str $a = check-agg($agg.trim.lc eq 'mean' ?? 'avg' !! $agg);
-        my @keys = pivot-keys($!session.conn, $!relation-sql, @cols[0],
-                              (), :$keep-nulls);
+        my @keys = pivot-key-tuples($!session.conn, $!relation-sql, @cols,
+                                    (), :$keep-nulls);
         self.derived(pivot-table-sql(
-            $!relation-sql, @idx, @cols[0], @keys, @vals, $a,
+            $!relation-sql, @idx, @cols, @keys, @vals, $a,
             :$margins, :$fill-value,
         ));
     }

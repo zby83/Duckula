@@ -99,7 +99,7 @@ our sub crosstab-sql(
 our sub pivot-table-sql(
     Str:D $rel,
     @index,
-    Str:D $on,
+    @on,
     @keys,
     @values,
     Str:D $agg,
@@ -107,16 +107,26 @@ our sub pivot-table-sql(
     :$fill-value,
     --> Str
 ) is export {
-    my Str $on-q = quote-ident($on);
+    my @cols = @on.List;
     my @items = @index.map({ quote-ident($_) }).List;
 
     for @keys -> $k {
-        my Str $pred = cell-pred($on-q, $k);
+        my @key-vals = $k ~~ Positional ?? $k.List !! ($k,);
+        my @preds;
+        my @key-names;
+        for @cols Z @key-vals -> ($c, $v) {
+            @preds.push: quote-ident($c) ~ ' '
+                ~ ($v.defined ?? ('= ' ~ sql-literal($v)) !! 'IS NULL');
+            @key-names.push: $v.defined ?? $v.Str !! 'NULL';
+        }
+        my Str $pred = @preds.join(' AND ');
+        my Str $key-name = @key-names.join('_');
+
         for @values -> $v {
             my Str $name = @values.elems == 1
-                ?? cell-name($k)
-                !! "{$v}_{cell-name($k)}";
-            my Str $cell = "{$agg}(CASE WHEN $on-q $pred THEN " ~ quote-ident($v.Str) ~ ' END)';
+                ?? $key-name
+                !! "{$v}_{$key-name}";
+            my Str $cell = "{$agg}(CASE WHEN $pred THEN " ~ quote-ident($v.Str) ~ ' END)';
             $cell = 'coalesce(' ~ $cell ~ ', ' ~ sql-literal($fill-value) ~ ')'
                 if $fill-value.defined;
             @items.push: $cell ~ ' AS ' ~ quote-ident($name);

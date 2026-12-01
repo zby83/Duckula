@@ -994,10 +994,23 @@ class Duckula::LazyFrame {
         ));
     }
 
+    #| pandas 命名的 `unpivot`（语义见 `Frame.melt`）。
+    multi method melt(*@on, :$index, :$id-vars, :$value-vars,
+                      Str :$var-name = 'variable', Str :$value-name = 'value',
+                      Bool :$keep-nulls = True, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'melt');
+        my $idx = $index.defined ?? $index !! $id-vars;
+        my @un = @on.elems
+            ?? @on.List
+            !! ($value-vars.defined ?? flatten-args(($value-vars,)) !! ());
+        self.unpivot(|@un, :index($idx), :variable-name($var-name),
+                     :$value-name, :$keep-nulls);
+    }
+
     #| 长转宽（语义见 `Frame.pivot`）。分组值要先查一遍数据，因此这里和 eager
     #| 一样会在建算子时跑一次 DISTINCT；计划树本身退化成 Source 节点。
     method pivot(
-        Str:D :$on!,
+        :$on!,
         :$index,
         :$values,
         Str :$agg = 'sum',
@@ -1007,23 +1020,24 @@ class Duckula::LazyFrame {
         my @names = self.names;
         my @idx = $index.defined ?? flatten-args(($index,)) !! ();
         my @vls = $values.defined ?? flatten-args(($values,)) !! ();
-        need-cols(($on,), @names, 'pivot');
+        my @on-cols = flatten-args(($on,));
+        need-cols(@on-cols, @names, 'pivot');
         need-cols(@idx, @names, 'pivot');
 
         my @vals = @vls.elems
             ?? @vls
-            !! @names.grep({ $_ ne $on && !@idx.Set{$_} }).List;
+            !! @names.grep({ $_ ∉ @on-cols.Set && !@idx.Set{$_} }).List;
         need-cols(@vals, @names, 'pivot');
         die Duckula::X::Frame.new(reason => 'pivot: nothing left to aggregate')
             unless @vals.elems;
 
         my Str $a = check-agg($agg);
         my ($sql, $params) = self!compiled;
-        my @keys = pivot-keys($!session.conn, $sql, $on,
-                              $params.List, :$keep-nulls);
+        my @keys = pivot-key-tuples($!session.conn, $sql, @on-cols,
+                                    $params.List, :$keep-nulls);
 
         self!derive(plan-source(
-            pivot-sql($sql, $on, @idx, @vals, @keys, $a, :$keep-nulls),
+            pivot-sql($sql, @on-cols, @idx, @vals, @keys, $a, :$keep-nulls),
             |$params.List,
         ));
     }
@@ -1070,8 +1084,6 @@ class Duckula::LazyFrame {
         my @names = self.names;
         my @idx = flatten-args(($index,));
         my @cols = flatten-args(($columns,));
-        die Duckula::X::Frame.new(reason => 'pivot-table: columns must be a single column')
-            unless @cols.elems == 1;
         need-cols(@idx, @names, 'pivot-table');
         need-cols(@cols, @names, 'pivot-table');
 
@@ -1085,10 +1097,10 @@ class Duckula::LazyFrame {
         # pandas 的默认 aggfunc 叫 'mean'，DuckDB 的聚合函数叫 'avg'。
         my Str $a = check-agg($agg.trim.lc eq 'mean' ?? 'avg' !! $agg);
         my ($sql, $params) = self!compiled;
-        my @keys = pivot-keys($!session.conn, $sql, @cols[0],
-                              $params.List, :$keep-nulls);
+        my @keys = pivot-key-tuples($!session.conn, $sql, @cols,
+                                    $params.List, :$keep-nulls);
         self!derive(plan-source(pivot-table-sql(
-            $sql, @idx, @cols[0], @keys, @vals, $a,
+            $sql, @idx, @cols, @keys, @vals, $a,
             :$margins, :$fill-value,
         ), |$params.List));
     }

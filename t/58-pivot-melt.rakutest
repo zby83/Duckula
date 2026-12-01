@@ -1,0 +1,93 @@
+use v6.d;
+use Test;
+use Duckula;
+
+# 长表 ↔ 宽表：pandas 风格的 melt 别名 + 多键 pivot / pivot-table（v0.60.0）。
+# 多键输出列名按「值列_键值1_键值2」用 `_` 拼平，重名加 `_2`。
+
+my $d = duckula;
+my $df = $d.sql(q{
+  select 1 as id, 'q1' as quarter, 'BJ' as city, 10 as amount, 2 as qty
+  union all select 1, 'q2', 'SH', 20, 3
+  union all select 2, 'q1', 'BJ', 5, 1
+});
+
+sub rr($f) {
+    $f.rows.map(-> $r { $r.map({ $_.defined ?? $_.Str !! 'NULL' }).join('|') }).join(' ; ')
+}
+
+# ---------------------------------------------------------------- melt
+my $long = $df.unpivot(<amount qty>, :index<id>);
+is rr($df.melt(<amount qty>, :index<id>)), rr($long), 'melt 位置参数与 unpivot 一致';
+is $df.melt(<amount qty>, :index<id>).names.List,
+    ('id', 'quarter', 'city', 'variable', 'value'), 'melt 默认列名';
+
+my $pandas = $df.melt(:id-vars<id>, :value-vars(<amount qty>),
+                      :var-name<k>, :value-name<v>);
+is $pandas.names.List, ('id', 'quarter', 'city', 'k', 'v'),
+    'melt 接受 pandas 命名（id-vars / value-vars / var-name / value-name）';
+
+my $with-null = $d.sql(q{select 1 as id, 10 as a, NULL as b});
+is rr($with-null.melt(<a b>, :index<id>)), "1|a|10 ; 1|b|NULL",
+    'melt 默认保留 NULL（对齐 pandas）';
+is $with-null.melt(<a b>, :index<id>, :!keep-nulls).elems, 1,
+    'melt :!keep-nulls 丢 NULL';
+
+# ---------------------------------------------------------------- pivot 单键（回归）
+my $p1 = $df.pivot(:on<quarter>, :index<id>, :values(<amount qty>), :agg<sum>);
+is $p1.names.List, ('id', 'amount_q1', 'qty_q1', 'amount_q2', 'qty_q2'),
+    '单键多值：列名形状不变（回归）';
+
+# ---------------------------------------------------------------- pivot 多键
+my $p2 = $df.pivot(:on(<quarter city>), :index<id>, :values<amount>, :agg<sum>);
+is $p2.names.List, ('id', 'q1_BJ', 'q2_SH'), '双键：列名用 _ 拼平';
+is rr($p2), "1|10|20 ; 2|5|NULL", '双键：值正确';
+
+my $p3 = $df.pivot(:on(<quarter city>), :index<id>,
+                   :values(<amount qty>), :agg<sum>);
+is $p3.names.List,
+    ('id', 'amount_q1_BJ', 'qty_q1_BJ', 'amount_q2_SH', 'qty_q2_SH'),
+    '双键多值：值列在前、键值拼平';
+is rr($p3), "1|10|2|20|3 ; 2|5|1|NULL|NULL", '双键多值：值正确';
+
+my $key-null = $d.sql(q{
+  select 1 as id, 'q1' as quarter, 'BJ' as city, 10 as amount
+  union all select 1, 'q1', NULL, 20
+});
+my $p4 = $key-null.pivot(:on(<quarter city>), :index<id>, :values<amount>,
+                         :agg<sum>, :keep-nulls);
+is $p4.names.List, ('id', 'q1_BJ', 'q1_NULL'), '双键：NULL 键保留并命名 NULL';
+
+my $collide = $d.sql(q{
+  select 1 as id, 'q1' as k1, 'a_b' as k2, 10 as v
+  union all select 1, 'q1_a', 'b', 20
+});
+my $p5 = $collide.pivot(:on(<k1 k2>), :index<id>, :values<v>, :agg<sum>);
+is $p5.names.List, ('id', 'q1_a_b', 'q1_a_b_2'), '键值拼平后撞名：加 _2';
+
+# ---------------------------------------------------------------- pivot-table 多键
+my $t1 = $df.pivot-table(:index<id>, :columns(<quarter city>),
+                         :values<amount>, :agg<sum>);
+is $t1.names.List, ('id', 'q1_BJ', 'q2_SH'), 'pivot-table：多键列名';
+is rr($t1), "1|10|20 ; 2|5|NULL", 'pivot-table：多键值';
+
+my $t2 = $df.pivot-table(:index<id>, :columns(<quarter city>),
+                         :values(<amount qty>), :agg<sum>, :fill-value(0));
+is $t2.names.List,
+    ('id', 'amount_q1_BJ', 'qty_q1_BJ', 'amount_q2_SH', 'qty_q2_SH'),
+    'pivot-table：多键多值列名';
+is rr($t2), "1|10|2|20|3 ; 2|5|1|0|0", 'pivot-table：fill-value 作用在空单元';
+
+# ---------------------------------------------------------------- lazy 一致
+is rr($df.lazy.pivot(:on(<quarter city>), :index<id>, :values<amount>, :agg<sum>).collect),
+    rr($p2), 'lazy pivot 双键与 eager 一致';
+is rr($df.lazy.melt(:id-vars<id>, :value-vars(<amount qty>)).collect),
+    rr($pandas), 'lazy melt 与 eager 一致';
+
+# ---------------------------------------------------------------- 错误
+dies-ok { $df.pivot(:on(<quarter nope>), :index<id>, :values<amount>) },
+    ':on 里有未知列：报错';
+dies-ok { $df.pivot-table(:index<id>, :columns(<quarter nope>), :values<amount>) },
+    ':columns 里有未知列：报错';
+dies-ok { $df.melt(<amount qty>, :index<id>, :bogus(1)) },
+    'melt 拒绝未知命名参数';
