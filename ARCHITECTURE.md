@@ -3891,6 +3891,87 @@ uuid 唯一性与重生成、v4/v7 形态、is-null 两个标志、列白名单�
 COOKBOOK 的 §10.5 补了 trim，新增 §10.7 讲拼接与主键；`tools/check-cookbook.raku`
 从 87 块涨到 88 块，全绿。
 
+## 8.68 Raku 原生集合算子：SetOps（v0.58.0）
+
+### 8.68.1 为什么是独立可选层
+
+核心 API 面向 pandas / Polars 用户，不该被 Raku 特有的符号绑架。`Duckula::SetOps`
+只在 `use Duckula::SetOps` 时导出 `∈` / `∉` / `∪` / `⊎` / `∩` / `∖` / `⊍`，不
+`use` 就完全不存在。模块本身不 `use` 进 `Duckula`，也不改任何现有方法签名。
+
+### 8.68.2 表达式层：`∈` / `∉`
+
+`col('a') ∈ (1, 3)` 编译成 SQL，不经过 Raku 侧集合运算：
+
+```sql
+coalesce(("a") IN (1, 3), false)
+```
+
+RHS 摊平规则：`Range` / `List` / `Array` / `Seq` 取元素，`Set` / `SetHash` /
+`Bag` / `BagHash` / `Mix` / `MixHash` 取 `keys`，其他标量包成单元素列表；值一律走
+`sql-literal`（字符串转义、日期字面量、NULL 处理都在那里）。
+
+NULL 语义按 pandas `isin`，不是 SQL 的 `IN`：
+
+| 写法 | SQL | 说明 |
+|---|---|---|
+| `∈ (1, 3)` | `coalesce(x IN (1,3), false)` | 列里的 NULL 得 false |
+| `∈ (1, NULL)` | `... OR x IS NULL` | RHS 有 NULL 时，列的 NULL 也算命中 |
+| `∈ ()` | `false` | 空集合恒 false |
+| `∉ ...` | `NOT (<上面的表达式>)` | 完全取反：NULL 行不会因三值逻辑被吞 |
+
+`∉` 不能直接生成 `NOT IN`：`x NOT IN (1, NULL)` 对任何非 1 的行都是 NULL，会把
+整行静默过滤掉。
+
+RHS 是 `Series` 时走子查询：
+
+```sql
+("a" IS NULL AND EXISTS (SELECT 1 FROM (<rel>) AS __duckula_set_null WHERE "a" IS NULL))
+OR coalesce("a" IN (SELECT "a" FROM (<rel>) AS __duckula_set), false)
+```
+
+这样"外层 NULL、子查询也有 NULL"算命中，"子查询没有 NULL"时外层 NULL 算不在——
+与列表 RHS 的规则一致。
+
+**为什么按 RHS 的具体类拆成十几个 `multi`**：Rakudo 的 multi 派发不认为 role 之间
+更具体（`Positional` 与 `Iterable` 会被判为同等具体），只写 `(Expr, Positional)`
+会在 `col('x') ∈ (1..3)` 上抛 `X::Multi::Ambiguous`（核心 `∈` 已有
+`(Any, Iterable)` / `(Any, QuantHash)` 等候选）。所以每个 RHS 具体类
+（`Range` / `List` / `Array` / `Seq` / `Set` / `SetHash` / `Bag` / `BagHash` /
+`Mix` / `MixHash` / `Map` / `Series`）各一个 `multi`，再留一个 `Any` 兜底。
+自定义 `Iterable` 子类仍可能与核心候选撞车，这属于已知边界。
+
+优先级也要注意：Raku 里 `∈` 与 `==` 的绑定关系不直观（`2 ∈ (1,2) == True`
+不会按"先算 ∈ 再比较"理解），混写时**必须加括号**。
+
+### 8.68.3 表层：`∪` / `⊎` / `∩` / `∖` / `⊍`
+
+四个算子先做两项检查：同一个 `Session`、列名**集合**一致（顺序不要求一致，
+结果按左表顺序投影）。然后各自拼：
+
+```sql
+SELECT <左表列> FROM (<左 relation>) AS __duckula_set
+UNION | UNION ALL | INTERSECT | EXCEPT
+SELECT <左表列> FROM (<右 relation>) AS __duckula_set
+```
+
+| 算子 | SQL | 语义 |
+|---|---|---|
+| `∪` | `UNION` | Set union：去重 |
+| `⊎` | `UNION ALL` | Bag union：保留重复（等价 `concat`） |
+| `∩` | `INTERSECT` | 交集 |
+| `∖` | `EXCEPT` | 差集（左减右） |
+| `⊍` | `(A ∖ B) ∪ (B ∖ A)` | 对称差 |
+
+这些是**集合语义**：去重、不保证行序（SQL 不保证）、index 不参与；列类型交给
+DuckDB 隐式转换，不静默改名或改顺序。要保输入顺序和重复请显式用 `⊎` 再自己排序。
+
+### 8.68.4 回归测试
+
+`t/56-setops.rakutest` 24 项：列表 / Range / Set / 字符串 / Series RHS、NULL 的
+四种组合、空集合、链式过滤、`∈` 生成的 SQL 形态、`∪` / `⊎` / `∩` / `∖` / `⊍`
+的行与去重、列序、空表、列名不一致与跨会话报错。
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /

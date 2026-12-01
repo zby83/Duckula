@@ -1,0 +1,121 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+use Duckula::SetOps;
+
+# v0.58.0：Raku 原生集合算子的回归（ARCHITECTURE §8.68）。
+#
+# 这一层是**可选语法糖**，核心 API 不受影响：只有 `use Duckula::SetOps` 才导出
+# `∈` / `∉` / `∪` / `⊎` / `∩` / `∖` / `⊍`。
+#
+# 语义约定：
+#   - 表达式的 `∈` 按 pandas `isin`：RHS 里的 NULL 匹配列里的 NULL；空集合 → 全 false；
+#     `∉` 是它的完全取反（NULL 行因此不会被 SQL 三值逻辑吞掉）；
+#   - RHS 是 Series 时同样按这个语义：子查询里没有 NULL，外层 NULL 行就算"不在";
+#     子查询里有 NULL，外层 NULL 行就算"在"；
+#   - 表算子按 Raku 的 Set/Bag 语义：`∪` 去重、`⊎` 保留重复、`∩` 交集、`∖` 差集、
+#     `⊍` 对称差；列名集合必须一致，顺序按左表，行序不保证。
+
+plan 24;
+
+my $d = duckula;
+my $src = $d.sql(q{select * from (values (1,'x'),(2,'y'),(3,'x'),(4,'y'),(CAST(NULL AS INTEGER),'x')) t(a, g)});
+my $other = $d.sql(q{select * from (values (2),(4)) t(a)});
+my $nulls = $d.sql(q{select * from (values (2),(CAST(NULL AS INTEGER))) t(a)});
+my $num = $d.sql(q{select * from (values (1),(2)) t(v)});
+my $num2 = $d.sql(q{select * from (values (2),(3)) t(v)});
+
+# 行比较一律用字符串，绕开 Array/List/RowsView 的容器类型差异。
+sub rr($f) {
+    $f.rows.map(-> $r { $r.map({ $_.defined ?? $_.Str !! 'NULL' }).join('/') }).join(' ; ')
+}
+
+sub rr-sorted($f) { rr($f).split(' ; ').sort.join(' ; ') }
+
+sub dies-like(&code, Str:D $needle --> Bool) {
+    my Bool $hit = False;
+    {
+        code();
+        CATCH { default { $hit = .message.contains($needle) } }
+    }
+    $hit;
+}
+
+# ---- 表达式层：∈ / ∉ ----
+is rr($src.filter(col('a') ∈ (1, 3))), '1/x ; 3/x',
+    '∈ List 基本成员测试';
+
+is rr($src.filter(col('a') ∈ (Any,))), 'NULL/x',
+    '∈ RHS 含 NULL 时匹配列里的 NULL（pandas isin 语义）';
+
+is $src.filter(col('a') ∈ ()).elems, 0,
+    '∈ 空集合 → 全 false';
+
+is rr($src.filter(col('a') ∈ (1..3))), '1/x ; 2/y ; 3/x',
+    '∈ Range 会被摊平成 IN 列表';
+
+is rr($src.filter(col('a') ∈ set(2, 4))), '2/y ; 4/y',
+    '∈ Set 取 keys';
+
+is rr($src.filter(col('a') ∈ (2, 2, 3))), '2/y ; 3/x',
+    '∈ 重复值不改变结果（IN 语义）';
+
+is rr($src.filter(col('g') ∈ ('x',))), '1/x ; 3/x ; NULL/x',
+    '∈ 字符串值走 sql-literal 转义';
+
+is rr($src.filter(col('a') ∈ $other.column('a'))), '2/y ; 4/y',
+    '∈ Series 生成 IN (SELECT ...) 子查询';
+
+is rr($src.filter(col('a') ∉ (1, 3))), '2/y ; 4/y ; NULL/x',
+    '∉ List：NULL 行保留（pandas ~isin）';
+
+is rr($src.filter(col('a') ∉ (1, 3, Any))), '2/y ; 4/y',
+    '∉ RHS 含 NULL 时 NULL 行被排除';
+
+is $src.filter(col('a') ∉ ()).elems, 5,
+    '∉ 空集合 → 全 true（含 NULL 行）';
+
+is rr($src.filter(col('a') ∉ $other.column('a'))), '1/x ; 3/x ; NULL/x',
+    '∉ Series：子查询没有 NULL，外层 NULL 行保留';
+
+is rr($src.filter(col('a') ∉ $nulls.column('a'))), '1/x ; 3/x ; 4/y',
+    '∉ Series：子查询有 NULL，外层 NULL 行被排除';
+
+is $src.filter(col('a') ∈ (1, 3)).relation-sql.contains('IN ('), True,
+    '∈ 生成的表达式是 IN (...) 而不是 Raku 侧集合运算';
+
+is rr($src.filter(col('a') ∈ (1, 2, 3)).filter(col('g') ∉ ('y',))), '1/x ; 3/x',
+    '∈ 与 ∉ 可链式过滤';
+
+# ---- 表层：∪ / ⊎ / ∩ / ∖ / ⊍ ----
+is ($num ∪ $num2).elems, 3,
+    '∪ 去重（Set union）';
+
+is ($num ⊎ $num2).elems, 4,
+    '⊎ 保留重复（Bag union / UNION ALL）';
+
+is rr($num ∩ $num2), '2',
+    '∩ 交集';
+
+is rr($num ∖ $num2), '1',
+    '∖ 差集';
+
+is rr-sorted($num ⊍ $num2), '1 ; 3',
+    '⊍ 对称差';
+
+is ($num ∪ $num2).names.List.join(','), 'v',
+    '∪ 结果列名按左表';
+
+is ($src.filter(col('a') < 0) ∪ $src).elems, 5,
+    '空表参与 ∪ 不改变行数';
+
+# ---- 错误路径 ----
+my $bad = $src.select('a');
+is dies-like({ $bad ∪ $src }, 'same column set'), True,
+    '列名集合不同时明确报错（不静默改名）';
+
+my $sess2 = Duckula::Session.new;
+my $foreign = $sess2.sql(q{select * from (values (1)) t(v)});
+is dies-like({ $num ∪ $foreign }, 'same session'), True,
+    '跨会话的 Frame 不允许做集合运算';
