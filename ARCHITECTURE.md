@@ -4104,6 +4104,17 @@ pandas 的 `pivot_table(index=..., columns=[...], values=...)` 这种多键透�
 单值与多值、NULL 键、拼平撞名、pivot-table 多键多值 + fill-value、lazy 一致、
 三个错误路径）。
 
+#### 0.60.1：两处入口毛刺（发正式版前的收口）
+
+- 缺文件的 `read-csv` / `read-parquet` / `read-json` 以前会在
+  `input-fingerprint` 里碰 `.s`，抛 Raku 内部错
+  `Failed to find ... while trying to do '.s'`；现在先判 `$io.f`，
+  报 `no such file '<path>'`（`Duckula::X::Frame`）。
+- `to-excel(:sheet<...>)` 超过 31 字符以前静默截断，随后用原名
+  `read-excel` 反而报 `no sheet named`；现在写入前直接报
+  `sheet name ... is N characters; Excel allows at most 31`。
+  回归加在 `t/49`（4 项）与 `t/31`（1 项）。
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /

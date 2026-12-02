@@ -1,20 +1,20 @@
-# Duckula 交接说明（2026-12-01，v0.60.0）
+# Duckula 交接说明（2026-12-02，v0.60.1）
 
 接手对象：继续做 Duckula（Raku 的 DataFrame 库，DuckDB 做执行引擎）的同学。
-本文描述 **0.59.0 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
+本文描述 **0.60.1 时点的真实状态**；更早那份停在 0.36.2 的交接已作废。
 
 ---
 
 ## 0. 一句话现状
 
-`C:\Users\Administrator\duckula` 在 **v0.60.0**，工作区干净、与
-`origin/master` 一致，全套测试 **59 文件 2019 项 0 失败**。
+`C:\Users\Administrator\duckula` 在 **v0.60.1**，工作区干净、与
+`origin/master` 一致，全套测试 **59 文件 2024 项 0 失败**。
 0.49.0 修完 P0（十组静默错误），0.50.0 修完 P1（生命周期 / 沙箱 / join /
 IPC 写失败的原子性），0.51.0 修完 P2（排序合并、辅助列名、复合聚合、空集
 sum、Excel 自闭合标签与 zip bomb），0.51.1 补上了**原生 IPC 路径的验证**
 （本机 arrow 扩展已可用），0.51.2 修掉原生 IPC 临时视图的**命名冲突**并记录
 xlsx 的两条格式边界，0.51.3 把读入的临时表改成**按输入指纹命名并复用**
-（同一个文件重复读不再攒表），并加了 `tools/run-tests.raku` 测试脚本。0.52.0 把一批"静默出错"改成当场报错（§8.61：iloc 行号、unpivot NULL 行、asof 毫秒容差、sql-literal 微秒、read-arrow `:name` 撞名、缓存指纹 ctime、Excel 原生兜底、未知命名参数）。0.53.0 是两条设计取舍的收口：`Series` 五个聚合**重新下推**到 SQL（1M 行 0.80–5.37 s → 0.006–0.061 s，HUGEINT 从错值变正确、DECIMAL 从 `Num` 变精确 `Rat`），为此修掉 `DB::DuckDB` 1.4.3 里 `ColumnView.!agg` 的三个 bug；`Arrow::IPC` 维持独立包边界，只补了两条使用约定（§8.62）。0.54.0 把 Rakuish 边界（ADR-0069 §8）的五件契约在 Duckula 侧收口：`columns-typed` 转正成公共 API、IPC 的 TIMESTAMPTZ 与 DATE 补回归、`head(n)` 惰性确认、类型映射表进文档、新开 `append-arrow`（按列名并批，插入前严格比列名集合）（§8.63）。0.54.1 补上给下游用的版本入口 `version()`（返回 `Version`，可直接 `>=` 比较），并把 `META6.json` 与 `$VERSION` 的同步做成测试（§8.64）。0.55.0 修掉 issue IKYJSY：`read-csv` / `read-parquet` / `read-json` / `read-excel`（原生）第一次读就把结果落进连接级 TEMP TABLE，Frame 指向那张表，派生查询不再重扫盘（148 MB xlsx 从"读 12.5 s + 派生又 12.7 s"变成只扫一次），文件改名或删除后已读到的 Frame 照常能算；`scan-*` 保持惰性（§8.65）。0.56.0 收「边界与入口一致性」（§8.66）：Expr 补 median/abs/round/is-null/is-not-null，LazyFrame 补 elems/size/shape/dtypes/column/where/mask/map/apply/applymap（以 collect 为代价的物化桥），Series.ewm 放宽到 Real，read-*/scan-*/describe-* 拒绝未知命名参数，fill-nulls/with-column 显式投影保列序，iloc 重复下标出行、越界报错，cov/corr 非数值列报列名，sql-literal 对 Instant/Duration/Blob 明确拒绝，duckula() close 后重建。0.57.0 补字符串与主键助手（§8.67）：`Expr` 的 `trim` / `ltrim` / `rtrim` / `str-cat`，helpers 的 `concat-str` / `uuid` / `uuid-v7`，并修 `is-null` / `is-not-null` 丢聚合/窗口标志的老账。0.58.0 加了一层**可选**的 Raku 原生集合算子 `Duckula::SetOps`（§8.68）：`col('x') ∈ (...)` / `∉` 编译成 `IN` / `NOT` 并按 pandas `isin` 处理 NULL，`$a ∪ $b` / `⊎` / `∩` / `∖` / `⊍` 走 SQL 集合运算；不 `use Duckula::SetOps` 就完全不影响核心 API。0.59.0 把 SetOps 补到**包含判断**（§8.68.5）：`⊆` / `⊂` / `⊇` / `⊃` / `⊄` / `⊅` 返回 Bool，用 `NOT EXISTS (A EXCEPT B)` 判包含、再加 `EXISTS (B EXCEPT A)` 判真包含；空表是任何表的子集、重复行不影响结果、NULL 与 NULL 视为相等，差集不整体物化。0.59.1 修两处：`with-columns` 把**互不依赖**的表达式合并成一层 SELECT（依赖出现才断开；120 列 build 5.659 s → 0.017 s，SQL 120 个 SELECT / 56054 字符 → 1 个 / 2615 字符），并修掉原生 IPC 路径的**静默回退**（`to-arrow-ipc` 返回 `Blob`，0.47–0.59.0 的 `$buf.io.spurt` 与 `my Buf $result` 都必错、被 `catch` 吞掉；现在 stream 走原生、file 仍走 Raku，20 万行 × 2 列 0.014 s）（§8.69、§8.53 订正）。0.60.0 放宽透视键：`pivot` / `pivot-table` 的 `:on` / `:columns` 可给列表，多键输出列名把键值用 `_` 拼平（`q1_BJ`），多值列再加值列前缀（`amount_q1_BJ`），拼平后撞名加 `_2`；并补 `melt` 作为 `unpivot` 的 pandas 命名别名（`:id-vars` / `:value-vars` / `:var-name` / `:value-name`，默认保留 NULL）（§8.70）。
+（同一个文件重复读不再攒表），并加了 `tools/run-tests.raku` 测试脚本。0.52.0 把一批"静默出错"改成当场报错（§8.61：iloc 行号、unpivot NULL 行、asof 毫秒容差、sql-literal 微秒、read-arrow `:name` 撞名、缓存指纹 ctime、Excel 原生兜底、未知命名参数）。0.53.0 是两条设计取舍的收口：`Series` 五个聚合**重新下推**到 SQL（1M 行 0.80–5.37 s → 0.006–0.061 s，HUGEINT 从错值变正确、DECIMAL 从 `Num` 变精确 `Rat`），为此修掉 `DB::DuckDB` 1.4.3 里 `ColumnView.!agg` 的三个 bug；`Arrow::IPC` 维持独立包边界，只补了两条使用约定（§8.62）。0.54.0 把 Rakuish 边界（ADR-0069 §8）的五件契约在 Duckula 侧收口：`columns-typed` 转正成公共 API、IPC 的 TIMESTAMPTZ 与 DATE 补回归、`head(n)` 惰性确认、类型映射表进文档、新开 `append-arrow`（按列名并批，插入前严格比列名集合）（§8.63）。0.54.1 补上给下游用的版本入口 `version()`（返回 `Version`，可直接 `>=` 比较），并把 `META6.json` 与 `$VERSION` 的同步做成测试（§8.64）。0.55.0 修掉 issue IKYJSY：`read-csv` / `read-parquet` / `read-json` / `read-excel`（原生）第一次读就把结果落进连接级 TEMP TABLE，Frame 指向那张表，派生查询不再重扫盘（148 MB xlsx 从"读 12.5 s + 派生又 12.7 s"变成只扫一次），文件改名或删除后已读到的 Frame 照常能算；`scan-*` 保持惰性（§8.65）。0.56.0 收「边界与入口一致性」（§8.66）：Expr 补 median/abs/round/is-null/is-not-null，LazyFrame 补 elems/size/shape/dtypes/column/where/mask/map/apply/applymap（以 collect 为代价的物化桥），Series.ewm 放宽到 Real，read-*/scan-*/describe-* 拒绝未知命名参数，fill-nulls/with-column 显式投影保列序，iloc 重复下标出行、越界报错，cov/corr 非数值列报列名，sql-literal 对 Instant/Duration/Blob 明确拒绝，duckula() close 后重建。0.57.0 补字符串与主键助手（§8.67）：`Expr` 的 `trim` / `ltrim` / `rtrim` / `str-cat`，helpers 的 `concat-str` / `uuid` / `uuid-v7`，并修 `is-null` / `is-not-null` 丢聚合/窗口标志的老账。0.58.0 加了一层**可选**的 Raku 原生集合算子 `Duckula::SetOps`（§8.68）：`col('x') ∈ (...)` / `∉` 编译成 `IN` / `NOT` 并按 pandas `isin` 处理 NULL，`$a ∪ $b` / `⊎` / `∩` / `∖` / `⊍` 走 SQL 集合运算；不 `use Duckula::SetOps` 就完全不影响核心 API。0.59.0 把 SetOps 补到**包含判断**（§8.68.5）：`⊆` / `⊂` / `⊇` / `⊃` / `⊄` / `⊅` 返回 Bool，用 `NOT EXISTS (A EXCEPT B)` 判包含、再加 `EXISTS (B EXCEPT A)` 判真包含；空表是任何表的子集、重复行不影响结果、NULL 与 NULL 视为相等，差集不整体物化。0.59.1 修两处：`with-columns` 把**互不依赖**的表达式合并成一层 SELECT（依赖出现才断开；120 列 build 5.659 s → 0.017 s，SQL 120 个 SELECT / 56054 字符 → 1 个 / 2615 字符），并修掉原生 IPC 路径的**静默回退**（`to-arrow-ipc` 返回 `Blob`，0.47–0.59.0 的 `$buf.io.spurt` 与 `my Buf $result` 都必错、被 `catch` 吞掉；现在 stream 走原生、file 仍走 Raku，20 万行 × 2 列 0.014 s）（§8.69、§8.53 订正）。0.60.0 放宽透视键：`pivot` / `pivot-table` 的 `:on` / `:columns` 可给列表，多键输出列名把键值用 `_` 拼平（`q1_BJ`），多值列再加值列前缀（`amount_q1_BJ`），拼平后撞名加 `_2`；并补 `melt` 作为 `unpivot` 的 pandas 命名别名（`:id-vars` / `:value-vars` / `:var-name` / `:value-name`，默认保留 NULL）（§8.70）。0.60.1 收两处入口毛刺（§8.70 末）：缺文件的 `read-csv` / `read-parquet` / `read-json` 报 `no such file '<path>'`，`to-excel` 的 sheet 名超过 31 字符在写入前直接报错。
 WSL 已恢复（FedoraLinux-45 / moar-2026.11），`t/40` 跑通 6/6，**旧的段错误
 未能复现**；v0.52.1 与 v0.53.0 都在 WSL 里同步 `origin/master` 跑了**全套**：
 v0.52.1 是 51 文件 1769 项 0 失败（57.6s），v0.53.0 是 52 文件 1811 项 0 失败
@@ -27,7 +27,7 @@ v0.52.1 是 51 文件 1769 项 0 失败（57.6s），v0.53.0 是 52 文件 1811 
 | 远端 | `https://gitee.com/skyter10086/duckula.git`，分支 `master` |
 | HEAD | 见 `git log --oneline -1` |
 | 规模 | `lib/` 37 个模块、约 8950 行；`t/` 59 个文件、2019 项断言 |
-| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 → 0.51.2 IPC 临时视图命名 → 0.51.3 输入临时表复用 + 测试脚本 → 0.52.0 静默出错收口 → 0.52.1 入口补齐 + Excel 兜底 → 0.53.0 Series 聚合下推 + 驱动修复 → 0.54.0 Rakuish 边界五件契约 → 0.54.1 version() 入口 → 0.55.0 输入文件只扫一次（issue IKYJSY） → 0.56.0 边界与入口一致性 → 0.57.0 字符串裁剪/拼接/主键助手 → 0.58.0 Raku 集合算子（SetOps） → 0.59.0 SetOps 包含判断 → 0.59.1 with-columns 合并投影 + IPC 原生流路径 → 0.60.0 多键透视 + melt |
+| 版本链（近期） | 0.37.0 `92cac28` → … → 0.48.1 `6668651` → 0.48.2 文档补齐 → 0.49.0 P0 修复 → 0.50.0 P1 修复 → 0.51.0 P2 修复 → 0.51.1 原生 IPC 验证 → 0.51.2 IPC 临时视图命名 → 0.51.3 输入临时表复用 + 测试脚本 → 0.52.0 静默出错收口 → 0.52.1 入口补齐 + Excel 兜底 → 0.53.0 Series 聚合下推 + 驱动修复 → 0.54.0 Rakuish 边界五件契约 → 0.54.1 version() 入口 → 0.55.0 输入文件只扫一次（issue IKYJSY） → 0.56.0 边界与入口一致性 → 0.57.0 字符串裁剪/拼接/主键助手 → 0.58.0 Raku 集合算子（SetOps） → 0.59.0 SetOps 包含判断 → 0.59.1 with-columns 合并投影 + IPC 原生流路径 → 0.60.0 多键透视 + melt → 0.60.1 入口毛刺收口 |
 
 ### 约定（作者明确要求，别破）
 
@@ -51,7 +51,7 @@ v0.52.1 是 51 文件 1769 项 0 失败（57.6s），v0.53.0 是 52 文件 1811 
 ```powershell
 cd C:\Users\Administrator\duckula
 C:\rakudo\bin\raku.exe tools\run-tests.raku
-# 期望结尾：files: 59  ok: 2019  not-ok: 0  failed files: 0
+# 期望结尾：files: 59  ok: 2024  not-ok: 0  failed files: 0
 ```
 
 也可以只跑几个文件：`C:\rakudo\bin\raku.exe tools\run-tests.raku t/17-arrow-read.rakutest t/49-input-tables.rakutest`。
@@ -144,6 +144,8 @@ Failed to spawn process C:\rakudo\bin\raku.exe: operation not permitted
 | 0.59.0 | SetOps 包含判断（§8.68.5） | `⊆` / `⊂` / `⊇` / `⊃` / `⊄` / `⊅` 返回 Bool：`NOT EXISTS (A EXCEPT B)` 判包含，`EXISTS (B EXCEPT A)` 判真包含；空表恒为子集、重复行不影响、NULL 与 NULL 相等；`t/56` 扩到 40 项 |
 | 0.59.1 | with-columns 合并投影 + IPC 原生流路径（§8.69、§8.53 订正） | 互不依赖的表达式合成一层 SELECT（120 列 build 5.659 s → 0.017 s、SQL 56054 字符 / 120 个 SELECT → 2615 字符 / 1 个）；`write-ipc(:format<stream>)` / `ipc-buf` 的原生路径真正生效（0.47–0.59.0 一直因 `Blob` 用法错被 `catch` 吞掉、静默回退），file 仍走 Raku；`t/57` 12 项 |
 | 0.60.0 | 多键透视与 melt（§8.70） | `pivot` / `pivot-table` 的 `:on` / `:columns` 接受列表：多键列名把键值用 `_` 拼平（`q1_BJ`），多值列再加值列前缀（`amount_q1_BJ`），拼平后撞名加 `_2`，`:keep-nulls` 下 NULL 键命名 `NULL`；`melt` = `unpivot` 的 pandas 命名别名（`:id-vars` / `:value-vars` / `:var-name` / `:value-name`，默认保留 NULL）；`t/58` 21 项，`t/26` 加一条多列 columns 断言 |
+| 0.60.1 | 入口毛刺收口（§8.70 末） | ead-csv/ead-parquet/ead-json 缺文件报 
+o such file '<path>'（原来是 Raku 内部 .s 错误）；	o-excel 的 sheet 名 >31 字符写入前报错（原来静默截断）；	/49 +4、	/31 +1 |
 
 更早的 0.1.0–0.37.0 见 README「状态」段。**明确不要动的**：
 

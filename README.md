@@ -481,6 +481,12 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 
 ## 状态
 
+- **v0.60.1**：发正式版前的两处入口毛刺——
+  - `read-csv` / `read-parquet` / `read-json` 缺文件时不再抛 Raku 内部错
+    （`while trying to do '.s'`），改报 `no such file '<path>'`；
+  - `to-excel(:sheet<...>)` 的 sheet 名超过 31 字符不再静默截断，写入前直接报错
+    （Excel 的硬限制）；回归加在 `t/49`（4 项）与 `t/31`（1 项）。
+
 - **v0.60.0**：多键透视与 `melt`——
   - `pivot(:on(<quarter city>))` 与 `pivot-table(:columns(<quarter city>))`
     接受多键；输出列名把键值用 `_` 拼平（`q1_BJ`），多值列再加值列前缀

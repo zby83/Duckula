@@ -2,6 +2,7 @@ use v6.d;
 use Test;
 use Duckula;
 use Duckula::ExcelRead;
+use Duckula::X::Frame;
 
 # 输入的临时表复用：同一个文件（同读者参数）重复读时复用同一张表名，
 # 而不是每读一次就多一张表。表名由「指纹 + 读者参数」决定：
@@ -14,7 +15,7 @@ my $dir = $*TMPDIR.add("duckula-input-{$*PID}");
 $dir.mkdir;
 END { $dir.dir>>.unlink; $dir.rmdir }
 
-plan 8;
+plan 12;
 
 sub table-count(Str:D $pattern --> Int) {
     $d.sql(
@@ -46,3 +47,14 @@ my $e1 = Duckula::ExcelRead::read-excel($d, $x);
 my $e2 = Duckula::ExcelRead::read-excel($d, $x);
 is $e1.relation-sql, $e2.relation-sql, '同一 xlsx 重复读复用同一张临时表';
 is-deeply $e2.rows.List, $e1.rows.List, 'xlsx 复用：数据一致';
+
+# 0.60.1：缺文件必须报清楚，不能漏 Raku 内部错误（while trying to do '.s'）
+my Str $miss = ($dir.add('missing.csv')).Str;
+throws-like { $d.read-csv($miss) }, Duckula::X::Frame,
+    message => /"no such file '"/, 'read-csv 缺文件报 no such file';
+throws-like { $d.read-parquet($miss) }, Duckula::X::Frame,
+    message => /"no such file '"/, 'read-parquet 缺文件报 no such file';
+throws-like { $d.read-json($miss) }, Duckula::X::Frame,
+    message => /"no such file '"/, 'read-json 缺文件报 no such file';
+throws-like { $d.read-excel($miss) }, Duckula::X::Frame,
+    message => /"no such file '"/, 'read-excel 缺文件报 no such file';

@@ -38,6 +38,7 @@ my %INPUT-NAMES;
 #| 是各自的私有实现；这里是为 `read-*` 原生路径准备的）。
 sub input-fingerprint(Str:D $path --> Str) {
     my $io = $path.IO;
+    die Duckula::X::Frame.new(reason => "no such file '$path'") unless $io.f;
     $io.absolute ~ "\0" ~ $io.s ~ "\0" ~ $io.modified.Str;
 }
 

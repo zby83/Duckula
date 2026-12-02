@@ -93,4 +93,8 @@ ok dies({ $boxed.to-excel($dir.add('boxed.xlsx').Str) }),
 ok dies({ $boxed.to-csv($dir.add('boxed.csv').Str) }),
     'sandboxed session still refuses to-csv';
 
+# 0.60.1：sheet 名超过 31 字符不再静默截断
+throws-like { $d.sql('select 1 as a').to-excel($dir.add('long.xlsx').Str, :sheet('S' x 32)) },
+    Duckula::X::Frame, message => /'at most 31'/, 'to-excel 拒绝超过 31 字符的 sheet 名';
+
 done-testing;

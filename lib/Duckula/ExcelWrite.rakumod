@@ -123,7 +123,10 @@ sub clean-sheet(Str:D $name --> Str) {
         reason => 'sheet name cannot contain []:*?/\\'
     ) if $s ~~ /<[\[ \] \: \* \? \/ \\]>/;
     check-xml-chars($s, 'sheet name');
-    $s.substr(0, 31);
+    die Duckula::X::Frame.new(
+        reason => "sheet name '{$s}' is {$s.chars} characters; Excel allows at most 31"
+    ) if $s.chars > 31;
+    $s;
 }
 
 sub cell-xml(Str:D $ref, $v --> Str) {
