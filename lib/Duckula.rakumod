@@ -59,7 +59,7 @@ use Duckula::Session;
 #|   uuid / uuid-v7（v0.57.0）
 unit module Duckula;
 
-our $VERSION = '0.60.1';
+our $VERSION = '1.0.0';
 
 #| 本模块的版本，作为 `Version` 对象返回（`v0.54.1` 这种形态）。
 #|

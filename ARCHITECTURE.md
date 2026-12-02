@@ -4115,6 +4115,8 @@ pandas 的 `pivot_table(index=..., columns=[...], values=...)` 这种多键透�
   `sheet name ... is N characters; Excel allows at most 31`。
   回归加在 `t/49`（4 项）与 `t/31`（1 项）。
 
+1.0.0 只改版本号、补 `CHANGELOG.md` 并冻结公共 API，行为与 0.60.1 相同。
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /

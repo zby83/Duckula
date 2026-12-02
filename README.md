@@ -481,6 +481,8 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 
 ## 状态
 
+- **v1.0.0**：首个正式版——行为与 v0.60.1 完全一致，只改版本号、补 `CHANGELOG.md`，并冻结公共 API；后续版本只做向后兼容的增补与修复。
+
 - **v0.60.1**：发正式版前的两处入口毛刺——
   - `read-csv` / `read-parquet` / `read-json` 缺文件时不再抛 Raku 内部错
     （`while trying to do '.s'`），改报 `no such file '<path>'`；

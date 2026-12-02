@@ -1,0 +1,40 @@
+# 变更记录
+
+## 1.0.0（2026-12-02）
+
+**首个正式版。** 行为与 `0.60.1` **完全一致**，只改版本号、补本文档并冻结公共 API。
+
+从 0.49.0 起的稳定性工作（详见 `ARCHITECTURE.md` §8.56–§8.70、`HANDOFF.md`）：
+
+- 0.49.0–0.51.1：修掉 26 条隐患——共享连接的临时视图串数据、lazy 排序键被换、
+  `Expr` 丢窗口/聚合标志、Rat 精度、写后抛错、`close` 后静默重开、ARRAY/UNION
+  解码、Excel 大整数与 NULL、Excel 非法 XML、Arrow IPC 可空布尔写坏（含上游
+  `Arrow::IPC` 0.1.3 修复）。
+- 0.50.0：生命周期改为视图引用计数（`ViewRef` + `%!view-refs`），`drop-views`
+  默认保护活引用、`:force` 确定性清理；`:sandbox` 拒绝 `write-ipc` 与借用连接。
+- 0.52.0：一批"静默出错"改成当场报错（iloc 行号、unpivot NULL、asof 毫秒容差、
+  `sql-literal` 微秒、`read-arrow(:name)` 撞名、缓存指纹加 ctime、Excel 原生兜底）。
+- 0.53.0：`Series` 五个聚合重新下推 SQL（1M 行 0.80–5.37 s → 0.006–0.061 s）。
+- 0.55.0：输入文件第一次读即落连接级临时表，派生查询不再重扫盘（issue IKYJSY）。
+- 0.56.0：`Expr` 补 median/abs/round/is-null；`LazyFrame` 补物化桥方法；
+  入口拒绝未知命名参数；`fill-nulls`/`with-column` 保列序；iloc 越界报错。
+- 0.57.0：字符串裁剪/拼接、`uuid`/`uuid-v7` 助手。
+- 0.58.0 / 0.59.0：可选的 `Duckula::SetOps`——`∈`/`∉` 与表算子
+  `∪`/`⊎`/`∩`/`∖`/`⊍`，以及包含判断 `⊆`/`⊂`/`⊇`/`⊃`/`⊄`/`⊅`。
+- 0.59.1：`with-columns` 合并投影（120 列 build 5.659 s → 0.017 s）、原生
+  Arrow IPC stream 路径真正生效。
+- 0.60.0：`pivot`/`pivot-table` 多键、`melt` 别名。
+- 0.60.1：缺文件与 sheet 名超长的入口毛刺。
+
+### 兼容性
+
+- 公共 API 冻结；后续版本只做向后兼容的增补与修复。
+- 依赖：`DB::DuckDB` 1.4.3+、`Alien::Libduckdb` 1.2.2+、`Arrow::IPC` 0.1.3+、
+  `Compress::Zlib::Raw` 1.0.1+、`DB` 0.5+。
+- 已知格式边界（记录不修）：xlsx 数值单元格是 IEEE double（>2^53 丢精度）、
+  尾部全 NULL 行不被 xlsx 视为数据、0 行 JSON 无 schema。
+
+### 验证
+
+- Windows：59 文件 2024 项 0 失败；WSL FedoraLinux-45：59 文件 2024 项 0 失败。
+- `tools/check-cookbook.raku`：88/88；`zef install .` 1.0.0 通过。
