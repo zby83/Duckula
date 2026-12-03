@@ -1,16 +1,19 @@
 use Test;
 use Duckula;
 
-plan 7;
+plan 8;
 
 ok $Duckula::VERSION.defined, 'Duckula 模块可加载';
 ok &duckula.defined, '导出 duckula() 默认会话入口';
 
-#| version() 是给下游做版本门槛的契约：它必须跟 $VERSION 一致、必须是 Version、
-#| 并且 `>=` 能直接比较（Rakuish 的 DUCKULA-MIN-VERSION 就靠这个）。
-ok &version.defined, '导出 version() 版本入口（v0.54.1）';
-ok version() ~~ Version, 'version() 返回 Version 对象';
-is version().Str, $Duckula::VERSION, 'version() 与 $VERSION 一致';
+#| Duckula::version() 是给下游做版本门槛的契约：它必须跟 $VERSION 一致、
+#| 必须是 Version，并且 `>=` 能直接比较（Rakuish 的 DUCKULA-MIN-VERSION 就靠这个）。
+#| 它是完全限定调用，不导出到调用方命名空间，避免和 REPL/rakuish 的 version() 撞名。
+ok &Duckula::version.defined, 'Duckula::version() 版本入口可用（不导出）';
+ok Duckula::version() ~~ Version, 'Duckula::version() 返回 Version 对象';
+is Duckula::version().Str, $Duckula::VERSION, 'Duckula::version() 与 $VERSION 一致';
+ok !Duckula::EXPORT::DEFAULT::.keys.grep(*.contains('version')).elems,
+   'version 不导出到调用方命名空间';
 
 #| META6.json 与 lib/Duckula.rakumod 的版本必须同步 —— 两个文件漏改一个，
 #| 装出来的模块就会出现"报 0.54.0、实际是 0.53.0"的错位（发布前的守门）。

@@ -13,7 +13,7 @@ use Duckula;
 use Duckula::Expr;
 
 my $d = duckula;                                      # 默认会话；隔离用 Duckula::Session.new
-say version();                                         # v0.54.1 —— 判断「装的够不够新」用它
+say Duckula::version();                                # v1.0.1 —— 判断「装的够不够新」用它
 
 # 1. 读文件（路径走参数绑定）
 my $df = $d.read-csv('orders.csv');
@@ -481,6 +481,13 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 
 ## 状态
 
+- **v1.0.1**：`version()` 收回命名空间——
+  - `version` 不再 `is export`，改用完全限定形式 `Duckula::version()`。以前
+    `use Duckula` 会把 `version()` 注入调用方命名空间，和 REPL / rakuish 的
+    同名函数相互遮蔽；旧的裸 `version()` 调用需改成 `Duckula::version()`；
+  - 功能不变：仍返回 `Version`，可直接 `>=` 比较；`t/00` 的 META6 ↔ `$VERSION`
+    同步断言照旧。
+
 - **v1.0.0**：首个正式版——行为与 v0.60.1 完全一致，只改版本号、补 `CHANGELOG.md`，并冻结公共 API；后续版本只做向后兼容的增补与修复。
 
 - **v0.60.1**：发正式版前的两处入口毛刺——
@@ -555,8 +562,9 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
   - `t/53-input-scan.rakutest` 18 项回归，全套 54 文件 1880 项。
 
 - **v0.54.1**：给下游一个能问的版本入口 ——
-  - 新导出 `version()`（`our sub version(--> Version)`）：`use Duckula` 后
-    直接 `version() >= v0.54.0` 就能做版本门槛，不用再靠
+  - 新增 `version()`（`our sub version(--> Version)`；v1.0.1 起不再导出，
+    以完全限定形式 `Duckula::version()` 提供）：直接
+    `Duckula::version() >= v0.54.0` 就能做版本门槛，不用再靠
     `Duckula::<$VERSION>` 这种 WHO 查找，也不用在代码里写死字符串（
     `Duckula.^ver` 是 `Mu`，模块 HOW 不带 versioning）；
   - `t/00-load.rakutest` 从 2 项扩到 7 项，最后一项把 `META6.json` 声明的

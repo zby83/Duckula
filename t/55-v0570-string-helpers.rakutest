@@ -95,6 +95,6 @@ ok dies({ $df.with-column(concat-str(col('nope')).alias('x')).rows }),
     'concat-str 的列依赖照旧过白名单';
 
 # ---------------------------------------------------------------- 版本门槛
-ok version() >= v0.57.0, 'version() 已进入 0.57.0';
+ok Duckula::version() >= v0.57.0, 'Duckula::version() 已进入 0.57.0';
 
 done-testing;

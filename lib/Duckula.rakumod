@@ -59,16 +59,19 @@ use Duckula::Session;
 #|   uuid / uuid-v7（v0.57.0）
 unit module Duckula;
 
-our $VERSION = '1.0.0';
+our $VERSION = '1.0.1';
 
-#| 本模块的版本，作为 `Version` 对象返回（`v0.54.1` 这种形态）。
+#| 本模块的版本，作为 `Version` 对象返回（`v1.0.1` 这种形态）。
 #|
 #| 这是给下游做版本门槛用的**契约**：`Duckula::version()` 是公开 API，
 #| 而 `Duckula::<$VERSION>` 只是 WHO 查找，不保证一直存在；`Duckula.version`
 #| 这种点调用不成立（`unit module` 是包不是类，没有方法）。
-#| 用法：`use Duckula; die "需要 0.54.0+，已装 {version().Str}"
-#|         unless version() >= v0.54.0;`
-our sub version(--> Version) is export { Version.new($VERSION) }
+#|
+#| **不导出**到调用方命名空间：`version` 太通用，会和 REPL / rakuish 的
+#| 同名函数相互遮蔽，所以只保留完全限定形式。
+#| 用法：`use Duckula; die "需要 1.0.0+，已装 {Duckula::version().Str}"
+#|         unless Duckula::version() >= v1.0.0;`
+our sub version(--> Version) { Version.new($VERSION) }
 
 my Duckula::Session $default;
 
