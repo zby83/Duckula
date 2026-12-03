@@ -1506,6 +1506,44 @@ say $r.rows.elems;                            # 仍然能读
 
 - 长脚本里 Frame 一直活着，视图就一直不删；要早释放就 `$d.drop-views(:force)` 之后别再碰旧 Frame。
 
+### 13.7 SQLite：直读直写 .db 文件（v1.1.0）
+
+```raku
+# 写：先造一个 SQLite 文件（可写挂载 + 建表）
+my $db  = 'blk-out.sqlite';
+my $src = $d.sql(q[SELECT 1 AS id, 'a' AS city UNION ALL SELECT 2, 'b']);
+say $src.to-sqlite('orders', :db($db));
+
+# 读：默认只读挂载，别名 duckula_sqlite
+say $d.read-sqlite-table('orders', :db($db)).elems;
+say $d.read-sqlite('select * from duckula_sqlite.orders where id > ?', 1,
+                   :db($db)).rows;
+say $d.scan-sqlite-table('orders', :db($db)).collect.rows;
+
+# 追加写：fail / replace / append 三态
+say $src.to-sqlite('orders', :db($db), :if-exists<append>);
+
+# 手动挂载 / 卸载（同一个文件换别名前先 detach）
+$d.detach-sqlite('duckula_sqlite');
+$d.attach-sqlite($db, 'k', :read-only);   # 返回 "k"
+$d.detach-sqlite('k');
+```
+
+**关键点**
+
+- 第一次用会 `INSTALL sqlite`（联网下载，之后走 `~/.duckdb/extensions` 缓存）；
+  离线环境用 `ensure-sqlite($d, :!install)` 只尝试 `LOAD`。
+- 路径走 `sql-literal`，别名/表名走 `quote-ident`；沙箱会话拒绝挂载。
+- 默认别名 `duckula_sqlite`，和 DuckDB 外部库的 `duckula_ext` 分开，两个可以同时挂。
+- 只读挂载上写会明确报错；要写就用 `to-sqlite`（内部按可写模式挂）或
+  `attach-sqlite(:!read-only)`。
+
+**坑**
+
+- 同一个别名不能从只读切到可写；先 `detach-sqlite` 再挂。
+- Windows 通过 `\\wsl.localhost\...` 直接读 WSL 里的 `.db` 会撞 SQLite 锁
+  （`database is locked`），先复制到本地盘再读。
+
 ## 14. 常见坑
 
 | 症状 | 原因 | 解法 |

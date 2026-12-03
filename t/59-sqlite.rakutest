@@ -1,0 +1,108 @@
+use Test;
+use Duckula;
+use Duckula::SQLite;
+
+# v1.1.0：SQLite 直读直写（Duckula::SQLite）
+#   attach / detach、read-sqlite(-table)、scan-sqlite-table、to-sqlite
+#   安全：路径与别名转义、只读判定、沙箱拒绝、if_exists 三态
+
+sub rows($f) { $f.rows.Array }
+
+my $d = duckula;
+
+# 扩展首次要联网 INSTALL；装不上就跳过，不让离线环境红。
+my $have-sqlite = (try { Duckula::SQLite::ensure-sqlite($d); True }) // False;
+unless $have-sqlite {
+    skip-rest 'sqlite 扩展不可用（INSTALL 需要联网），跳过 SQLite 用例';
+    done-testing;
+    exit;
+}
+
+my $dir = $*TMPDIR.add('duckula-sqlite-' ~ (100_000 + (rand * 100_000).Int));
+$dir.mkdir;
+my $db  = $dir.add('app.db').Str;
+my $db2 = $dir.add('write.db').Str;
+END {
+    try { $d.detach-sqlite('sq') }
+    try { $d.detach-sqlite('w') }
+    try { $dir.IO.dir>>.unlink }
+    try { $dir.IO.rmdir }
+}
+
+# ---------------------------------------------------------------- 建库
+is $d.attach-sqlite($db, 'sq', :!read-only), '"sq"',
+   'attach-sqlite 返回带引号的别名';
+lives-ok { $d.attach-sqlite($db, 'sq', :!read-only) }, '同路径同别名幂等';
+
+$d.execute('CREATE TABLE sq.t (id INTEGER, name VARCHAR)');
+$d.execute(q[INSERT INTO sq.t VALUES (1, 'a'), (2, 'b')]);
+is $d.detach-sqlite('sq'), Nil, 'detach-sqlite 返回 Nil';
+ok !$d.list-dbs.grep(*<name> eq 'sq'), 'detach 后别名消失';
+
+# ---------------------------------------------------------------- 读
+is-deeply rows($d.read-sqlite-table('t', :db($db), :alias<sq>)),
+          [[1, 'a'], [2, 'b']], 'read-sqlite-table 读出全部行';
+is-deeply rows($d.read-sqlite('SELECT * FROM sq.t WHERE id > ?', 1,
+                              :db($db), :alias<sq>))[0],
+          [2, 'b'], 'read-sqlite 支持参数绑定';
+is-deeply rows($d.scan-sqlite-table('t', :db($db), :alias<sq>).collect),
+          [[1, 'a'], [2, 'b']], 'scan-sqlite-table 惰性读，collect 后一致';
+
+dies-ok { $d.read-sqlite('DELETE FROM sq.t', :db($db), :alias<sq>) },
+        'read-sqlite 保持只读判定';
+
+# ---------------------------------------------------------------- 注入
+my $evil = 't"; DROP TABLE sq.t; --';
+dies-ok { $d.read-sqlite-table($evil, :db($db), :alias<sq>) },
+        '注入形状的表名只当标识符';
+is $d.read-sqlite('SELECT count(*) FROM sq.t', :db($db), :alias<sq>).rows[0][0].Int, 2,
+   '注入尝试后表仍在';
+
+my $quoted = $dir.add("o'brien.db").Str;
+lives-ok { $d.attach-sqlite($quoted, 'q', :!read-only) },
+          '带单引号的路径照常挂载（不拼进 SQL）';
+ok $d.list-dbs.grep(*<name> eq 'q'), '带引号的路径被当成路径';
+$d.detach-sqlite('q');
+
+# ---------------------------------------------------------------- 写
+my $df = $d.sql(q[SELECT 1 AS id, 'a' AS city UNION ALL SELECT 2, 'b']);
+is $d.to-sqlite('orders', $df, :db($db2), :alias<w>), 2, 'to-sqlite 写入 2 行';
+is-deeply rows($d.read-sqlite-table('orders', :db($db2), :alias<w>)),
+          [[1, 'a'], [2, 'b']], 'to-sqlite 的内容读回一致';
+
+dies-ok { $d.to-sqlite('orders', $df, :db($db2), :alias<w>, :if-exists<fail>) },
+        'if_exists=fail 拒绝已有表';
+is $d.to-sqlite('orders', $df, :db($db2), :alias<w>, :if-exists<replace>), 2,
+   'if_exists=replace 重建表';
+is $d.to-sqlite('orders', $d.sql(q[SELECT 3 AS id, 'c' AS city]),
+                :db($db2), :alias<w>, :if-exists<append>), 1,
+   'if_exists=append 追加 1 行';
+is-deeply rows($d.read-sqlite-table('orders', :db($db2), :alias<w>)),
+          [[1, 'a'], [2, 'b'], [3, 'c']], 'append 保留了旧行';
+dies-ok { $d.to-sqlite('missing', $df, :db($db2), :alias<w>, :if-exists<append>) },
+        'append 到不存在的表报错';
+dies-ok { $d.to-sqlite('x', $df, :db($db2), :alias<w>, :if-exists<bogus>) },
+        '未知 if_exists 被拒绝';
+
+is $df.to-sqlite('from_frame', :db($db2), :alias<w>), 2, 'Frame.to-sqlite 入口';
+is $df.lazy.to-sqlite('from_lazy', :db($db2), :alias<w>), 2, 'LazyFrame.to-sqlite 入口';
+is-deeply rows($d.read-sqlite-table('from_lazy', :db($db2), :alias<w>)),
+          [[1, 'a'], [2, 'b']], '惰性入口写出的内容正确';
+
+# 只读挂载之后要求写，必须明确报错（DuckDB 不能换模式重挂）。
+$d.detach-sqlite('w');
+$d.attach-sqlite($db2, 'w', :read-only);
+dies-ok { $d.to-sqlite('x', $df, :db($db2), :alias<w>) },
+        '只读挂载上写会被拒绝';
+
+# ---------------------------------------------------------------- 沙箱
+my $sand = Duckula::Session.new(:sandbox);
+dies-ok { $sand.read-sqlite-table('t', :db($db), :alias<sq>) },
+        '沙箱会话拒绝读外部 SQLite';
+dies-ok { $sand.to-sqlite('x', $sand.sql(q[SELECT 1 AS id]), :db($db2)) },
+        '沙箱会话拒绝写外部 SQLite';
+
+# ---------------------------------------------------------------- 扩展幂等
+lives-ok { Duckula::SQLite::ensure-sqlite($d) }, 'ensure-sqlite 重复调用安全';
+
+done-testing;

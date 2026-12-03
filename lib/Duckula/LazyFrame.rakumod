@@ -216,6 +216,17 @@ class Duckula::LazyFrame {
         );
     }
 
+    #| 把本计划写进 SQLite 的表（v1.1.0）。
+    method to-sqlite(
+        Str:D $table,
+        Str :$db!,
+        Str :$alias = 'duckula_sqlite',
+        Str:D :$if-exists = 'replace',
+        --> Int
+    ) {
+        $!session.to-sqlite($table, self!write-sql, :$db, :$alias, :$if-exists);
+    }
+
     #| 追加到已有表，返回插入行数。
     method append-to(Str:D $table --> Int) {
         Duckula::Write::insert-into($!session, self!write-sql, $table);

@@ -57,9 +57,10 @@ use Duckula::Session;
 #|   Arrow::IPC 0.1.1+：修 timestamptz 的 ipc-buf 非法 FlatBuffers（v0.35.1，issue IKXKJW）
 #|   Expr 补 trim / ltrim / rtrim / str-cat，helpers 补 concat-str /
 #|   uuid / uuid-v7（v0.57.0）
+#|   $s.read-sqlite / $df.to-sqlite  SQLite 直读直写（v1.1.0）
 unit module Duckula;
 
-our $VERSION = '1.0.1';
+our $VERSION = '1.1.0';
 
 #| 本模块的版本，作为 `Version` 对象返回（`v1.0.1` 这种形态）。
 #|

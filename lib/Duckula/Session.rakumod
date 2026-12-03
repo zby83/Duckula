@@ -11,6 +11,7 @@ use Duckula::ArrowRead;
 use Duckula::IO;
 use Duckula::ExcelRead;
 use Duckula::SqlDb;
+use Duckula::SQLite;
 use Duckula::X::Frame;
 
 #| append-arrow 内部临时表的自增序号（同一次会话里读多个文件互不撞名）。
@@ -293,6 +294,114 @@ class Duckula::Session {
             plan    => plan-source(
                 Duckula::SqlDb::read-sql-table-sql($table, :$alias, :$schema)
             ),
+        );
+    }
+
+    # ============================================================
+    # SQLite 读写（v1.1.0，Duckula::SQLite）
+    # ============================================================
+
+    #| 挂载后执行一段只读 SQL。`:db` 不给时等价于 `sql`。
+    method read-sqlite(
+        Str:D $sql,
+        *@args,
+        Str :$db,
+        Str :$alias = 'duckula_sqlite',
+        Bool:D :$read-only = True,
+        Bool :$unsafe = False,
+        Bool:D :$install = True,
+        *%extra,
+        --> Duckula::Frame
+    ) {
+        reject-named(%extra, 'read-sqlite');
+        Duckula::SQLite::attach-sqlite(self, $db, $alias, :$read-only, :$install)
+            if $db.defined;
+        self.sql($sql, |@args, :$unsafe);
+    }
+
+    #| 读 SQLite 的一张表，省去自己写 `<alias>.<table>`。
+    method read-sqlite-table(
+        Str:D $table,
+        Str :$db!,
+        Str :$alias = 'duckula_sqlite',
+        Bool:D :$read-only = True,
+        Bool:D :$install = True,
+        --> Duckula::Frame
+    ) {
+        Duckula::SQLite::attach-sqlite(self, $db, $alias, :$read-only, :$install);
+        self.sql(Duckula::SQLite::read-sqlite-table-sql($table, :$alias));
+    }
+
+    #| 惰性读 SQLite 的一张表。ATTACH 是连接级副作用，建计划前先做掉。
+    method scan-sqlite-table(
+        Str:D $table,
+        Str :$db!,
+        Str :$alias = 'duckula_sqlite',
+        Bool:D :$read-only = True,
+        Bool:D :$install = True,
+        --> Duckula::LazyFrame
+    ) {
+        Duckula::SQLite::attach-sqlite(self, $db, $alias, :$read-only, :$install);
+        Duckula::LazyFrame.new(
+            session => self,
+            plan    => plan-source(
+                Duckula::SQLite::read-sqlite-table-sql($table, :$alias)
+            ),
+        );
+    }
+
+    #| 挂一个 SQLite 文件，返回可用的限定名前缀（已 quote 的别名）。
+    method attach-sqlite(
+        Str:D $path,
+        Str:D $alias = 'duckula_sqlite',
+        Bool:D :$read-only = True,
+        Bool:D :$install = True,
+        --> Str
+    ) {
+        Duckula::SQLite::attach-sqlite(self, $path, $alias, :$read-only, :$install);
+    }
+
+    #| 拆掉一个 SQLite 挂载。
+    method detach-sqlite(Str:D $alias --> Nil) {
+        Duckula::SQLite::detach-sqlite(self, $alias);
+    }
+
+    #| 把一个结果集写进 SQLite 的表。`:if-exists` 三态 fail / replace / append。
+    method to-sqlite(
+        Str:D $table,
+        $source,
+        Str :$db!,
+        Str :$alias = 'duckula_sqlite',
+        Str:D :$if-exists = 'replace',
+        Bool:D :$install = True,
+        --> Int
+    ) {
+        my Str $sql = do {
+            if $source ~~ Str:D {
+                my Str $clean = self!clean($source);
+                check-sql($clean, :params(0), :strict(False), :conn(self.conn));
+                $clean;
+            }
+            elsif $source.can('collect') { $source.collect.relation-sql }
+            elsif $source.can('relation-sql') { $source.relation-sql }
+            else {
+                die Duckula::X::Frame.new(
+                    reason => 'to-sqlite expects a Frame, a LazyFrame or a SQL string, '
+                            ~ 'got ' ~ $source.^name
+                );
+            }
+        };
+
+        die Duckula::X::Frame.new(
+            reason => 'to-sqlite needs file-system access, '
+                    ~ 'but this session is sandboxed'
+        ) if $!sandboxed;
+
+        Duckula::SQLite::attach-sqlite(
+            self, $db, $alias, :read-only(False), :$install
+        );
+        Duckula::SQLite::write-sqlite-table(
+            self, $sql, $table, :$alias, :$if-exists
         );
     }
 

@@ -290,6 +290,10 @@ say $df.to-sql('clean', :db<warehouse.duckdb>);# Frame / LazyFrame 两入口
 say $d.list-dbs;                            # 当前挂着的库
 $d.detach-db('wh');
 
+# SQLite 直读直写（v1.1.0）
+say $d.read-sqlite-table('Torrents', :db<kt.db>).rows;
+say $df.to-sqlite('Torrents', :db<kt.db>);  # fail / replace / append 三态
+
 my $ts = $df{'ts'};
 say $ts.dt.tz-localize('Asia/Shanghai').to-list;      # naive → aware
 say $ts.dt.tz-localize('UTC').dt.tz-convert('Asia/Shanghai').to-list;
@@ -480,6 +484,12 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
    SQL 直写走网关（**DuckDB 解析器判定语句类型** / 写动词扫描 / `enable_external_access=false`）
 
 ## 状态
+
+- **v1.1.0**：SQLite 直读直写——新增 `Duckula::SQLite` 与 `read-sqlite-table` /
+  `scan-sqlite-table` / `read-sqlite` / `to-sqlite` / `attach-sqlite` /
+  `detach-sqlite`；先 `LOAD sqlite` 再 `ATTACH ... (TYPE SQLITE)`，
+  `if_exists` 三态、路径/别名转义、沙箱拒绝都与 `SqlDb` 对齐；
+  `t/59-sqlite.rakutest` 27 项。
 
 - **v1.0.1**：`version()` 收回命名空间——
   - `version` 不再 `is export`，改用完全限定形式 `Duckula::version()`。以前

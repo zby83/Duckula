@@ -550,6 +550,18 @@ class Duckula::Frame {
         );
     }
 
+    #| 把本 Frame 写进 SQLite 的表（v1.1.0）。
+    #| `:if-exists` 三态 fail / replace（默认）/ append。
+    method to-sqlite(
+        Str:D $table,
+        Str :$db!,
+        Str :$alias = 'duckula_sqlite',
+        Str:D :$if-exists = 'replace',
+        --> Int
+    ) {
+        $!session.to-sqlite($table, self, :$db, :$alias, :$if-exists);
+    }
+
     #| 追加到已有表（`INSERT INTO ... SELECT`），返回插入行数。
     #|
     #| 列按位置对齐。表不存在、列数与类型不兼容都让 DuckDB 当场报错 ——

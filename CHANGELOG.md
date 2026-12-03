@@ -1,5 +1,20 @@
 # 变更记录
 
+## 1.1.0（2026-12-03）
+
+**SQLite 直读直写。** 新增 `Duckula::SQLite`，把 DuckDB 的 `sqlite_scanner`
+扩展包成 Duckula 入口：
+
+- `read-sqlite-table` / `scan-sqlite-table` / `read-sqlite` / `attach-sqlite` /
+  `detach-sqlite`，Session 与模块级两套入口；
+- `to-sqlite` 覆盖 Session / Frame / LazyFrame，`if_exists` 三态
+  fail / replace / append；
+- 默认只读挂载；写时自动以可写模式 `ATTACH ... (TYPE SQLITE)`；
+- 路径走 `sql-literal`、别名/表名走 `quote-ident`，沙箱会话拒绝挂载；
+- 扩展首次使用 `INSTALL sqlite`（联网，之后走本地缓存），`:install(False)`
+  只尝试 `LOAD`；
+- `t/59-sqlite.rakutest` 27 项。
+
 ## 1.0.1（2026-12-03）
 
 **命名空间修正。** `version()` 不再从 `Duckula` 导出，改用 `Duckula::version()`。

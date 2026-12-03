@@ -4117,6 +4117,27 @@ pandas 的 `pivot_table(index=..., columns=[...], values=...)` 这种多键透�
 
 1.0.0 只改版本号、补 `CHANGELOG.md` 并冻结公共 API，行为与 0.60.1 相同。
 
+## 8.71 SQLite 直读直写：Duckula::SQLite（v1.1.0）
+
+`Duckula::SqlDb` 的 `ATTACH` 不带 TYPE，只认 `.duckdb`；SQLite 需要
+`INSTALL sqlite` / `LOAD sqlite`，再 `ATTACH 'x.db' AS s (TYPE SQLITE[, READ_ONLY])`。
+新模块 `Duckula::SQLite` 把这三步收进来，Session / Frame / LazyFrame 各加一层入口：
+
+| 入口 | 作用 |
+|---|---|
+| `read-sqlite-table` / `scan-sqlite-table` | 挂载 + `SELECT * FROM <alias>.<table>`（eager / lazy） |
+| `read-sqlite` | 挂载 + 任意只读 SQL，值照旧走绑定参数 |
+| `to-sqlite` | 可写挂载 + `write-sqlite-table`，`if_exists` 三态 |
+| `attach-sqlite` / `detach-sqlite` | 手动管理别名，默认 `duckula_sqlite` |
+
+安全模型与 §8.29 一致：路径 `sql-literal`、别名/表名 `quote-ident`、
+`if_exists` 白名单、沙箱会话拒绝 `ATTACH`/`LOAD`。扩展首次 `INSTALL`
+需要联网；`:install(False)` 只尝试 `LOAD`。
+
+行为约束：同一别名同路径幂等；只读挂载可被读请求复用，但写请求必须
+`detach` 后重新以可写模式挂载（DuckDB 不允许同别名换模式）。
+回归：`t/59-sqlite.rakutest` 27 项。
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /
