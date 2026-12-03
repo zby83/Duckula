@@ -4,7 +4,7 @@
 
 这本 cookbook 不讲 Raku 语言教程，只讲**具体想干一件事时怎么写**。每个配方都按「场景 → 直接可抄的代码 → 关键点 / 坑 / 边界」组织。
 
-真值仍以 [README.md](README.md) / [ARCHITECTURE.md](ARCHITECTURE.md) 为准；本书只是把它们翻译成日常用法。所有示例都在 Duckula 0.53.0 + DuckDB 2.0 上实跑过，输出就是书上写的样子 —— 想重跑：`raku tools/check-cookbook.raku`（会把下面 87 个代码块逐个执行）。
+真值仍以 [README.md](README.md) / [ARCHITECTURE.md](ARCHITECTURE.md) 为准；本书只是把它们翻译成日常用法。所有示例都在 Duckula 0.53.0 + DuckDB 2.0 上实跑过，输出就是书上写的样子 —— 想重跑：`raku tools/check-cookbook.raku`（会把下面 92 个代码块逐个执行）。
 
 本书用一张小表贯穿到底，放在 `orders.csv`：
 
@@ -309,7 +309,7 @@ say $df.elems;      # 10
   `read-csv`——路径 + 字节数 + mtime 变了才会开新表，没变就复用同一张。
 - 代价是数据在内存里多住一份。超大文件只做一次转换时，用
   `scan-csv(...).collect` 这条惰性路径（一行不读、一张表不建），或者把库放在
-  磁盘上（`Duckula::Session.new(:db<file.duckdb>)`）。
+  磁盘上（`$df.to-sql('t', :db<file.duckdb>)`）。
 
 ### 3.2 Parquet / JSON
 
@@ -459,7 +459,7 @@ say $ix.index.names;          # ("city" "kind")
 say $ix.index.nlevels;        # 2
 say $ix.index.to-list;        # (("北京","A") ("上海","B") ...)
 
-say $ix.loc(('北京', 'A')).rows;              # 1 行
+say $ix.loc(('北京', 'A')).rows;              # 2 行
 say $ix.xs('北京', :level<city>).rows.elems;  # 4
 say $df.set-index('id').verify_integrity;      # True（city+kind 有重复组合，那份会 die）
 say $df.set-index('id').reindex((3, 1)).rows.elems;   # 2
@@ -477,7 +477,69 @@ say $ix.reset-index.index-cols;               # ()
 - 索引列重复时 `verify_integrity` **直接 die**（`index labels are not unique`），不是返回 False；`loc` 仍然能用（会返回多行）。
 - `swaplevel(0, 1)` 交换层序，之后 `loc` 的元组顺序要跟着换。
 
-### 4.6 去重、计数、抽样
+### 4.6 索引的性能、混合排序与物理索引
+
+**`set-index` 不建任何物理索引。** 它只往 Frame 写一个 `index-cols` 元数据，
+`relation-sql` 一个字都不变：
+
+```raku
+my $ix = $df.set-index('city', 'kind');
+say $ix.relation-sql eq $df.relation-sql;   # True
+```
+
+所以 `set-index` / `reset-index` / `swaplevel` 是零成本；`loc` / `xs` / `reindex`
+最终都是普通 `WHERE` / `ORDER BY`，和你手写 `filter` / `sort-values` 同一个计划。
+真正花钱的只有：
+
+| 操作 | 成本 |
+|---|---|
+| `set-index` / `reset-index` / `swaplevel` | 0（只改元数据） |
+| `loc` / `xs` | 一次按列过滤 |
+| `sort-index` | 一次真实排序 |
+| `verify_integrity` | 一次 `GROUP BY ... HAVING count(*) > 1` 全扫 |
+
+**多级索引的混合升降序**：`sort-index(:desc)` 是整组统一方向，不能逐层指定。
+要一层升、一层降，就用 SQL 排完再把 key 贴回去：
+
+```raku
+my $t = $d.sql(q{SELECT * FROM (VALUES ('a', 1), ('a', 2), ('b', 1), ('b', 2)) AS t(city, kind)});
+
+my $mixed = $t.set-index('city', 'kind')
+              .sql('SELECT * FROM self ORDER BY city ASC, kind DESC')
+              .set-index('city', 'kind');   # sql 出来的 Frame 丢了 key，重新贴
+
+say $mixed.rows;                  # a 2 / a 1 / b 2 / b 1
+say $mixed.index.names;           # ("city" "kind")
+```
+
+**关键点**
+
+- 不要用「先按次要列排、再按主列排」两次 `sort-values` 来模拟 —— DuckDB 排序
+  不保证稳定，结果可能不对。
+- `$frame.sql(...)` 返回的 Frame 不带 `index-cols`；不 `set-index` 的话，
+  后续 `loc` / `xs` / `sort-index` 都会报 `needs a key; call set-index first`。
+
+**DuckDB 的物理索引（ART）什么时候才值得建**：只有持久化库里的**基表**、
+且查询是**等值/IN 点查**时才可能用上。子查询、视图、CSV/Parquet 扫描都挂不了
+索引；对聚合、范围扫描、连接基本没帮助，写入还会变慢。要用就自己显式建：
+
+```raku
+my $db = $dir.add('index-demo.duckdb').Str;
+
+$df.to-sql('orders', :db($db));                        # 落成基表
+$d.execute('CREATE INDEX idx_orders_id ON duckula_ext.orders(id)');
+say $d.sql(q{SELECT id, city FROM duckula_ext.orders WHERE id = 3}).rows;
+$d.detach-db('duckula_ext');                           # 用完记得摘掉
+```
+
+**关键点**
+
+- `to-sql(:db)` 会把文件挂成 `duckula_ext`，**不会自动卸载**；所以建索引、
+  查询都用这个限定名，最后自己 `detach-db`。
+- 分析型负载更该做的是：`filter` 谓词下推、`select` 列裁剪、排好序再写 Parquet
+  （row group 的 min/max 能跳过整块）、按日期分文件。
+
+### 4.7 去重、计数、抽样
 
 ```raku
 say $df.unique('city').rows.elems;      # 4
@@ -491,7 +553,7 @@ say $df.sample(:n(3)).rows.elems;       # 3（随机）
 - `unique` 保留原表列，去重按整行；`value-counts` 返回两列 Frame（值 + count），**不统计 NULL**。
 - `sample(:n(3))` 是行抽样；大表上它会真扫。
 
-### 4.7 用 `{}` / `<>` 直接拿列
+### 4.8 用 `{}` / `<>` 直接拿列
 
 ```raku
 my $amount = $df<amount>;          # Duckula::Series
@@ -1344,7 +1406,7 @@ say $d.execute(q{update orders_t set city = 'x' where id = 99});                
 ```raku
 my $db = $dir.add('analytics.duckdb').Str;
 
-say $df.to-sql('orders', :db($db));            # 10 —— 挂载 → 写 → 自动卸载
+say $df.to-sql('orders', :db($db));            # 10 —— 挂载 → 写（写完后仍挂着 duckula_ext）
 say $d.read-sql-table('orders', :db($db)).elems; # 10
 
 say $d.read-sql(q{select * from duckula_ext.orders where amount > 100}, :db($db)).elems;  # 要写全名
@@ -1357,6 +1419,7 @@ say $d.read-sql(q{select * from duckula_ext.orders where amount > 100}, :db($db)
 - `to-sql` 是 pandas 的 `to_sql` 语义：**写库**，不是「转成 SQL 文本」。要 SQL 文本用 `relation-sql`。
 - `:if-exists<append>` 追加；`:if-exists<replace>` 重建；不给则遇到已有表报错。
 - `read-sql(:db)` / `read-sql-table(:db)` 也走挂载，默认别名是 `duckula_ext`，所以 SQL 里写全名。
+- 写完之后库**不会自动卸载**，仍以 `duckula_ext` 挂着；不想留就用 `$d.detach-db('duckula_ext')`。
 - 同一个库文件**不能**同时用两个别名挂着（`Unique file handle conflict`）；要换别名就先 `detach`，或者读另一个文件。
 
 **坑**
@@ -1591,8 +1654,9 @@ $d.detach-sqlite('k');
 ```raku
 use Duckula;                 # duckula() / Session / Frame / Series
 use Duckula::Expr;           # col / lit / case-when / coalesce / lag-default
+use DB::DuckDB;              # 持久化会话要自己开连接
 my $d  = duckula;            # 内存会话
-my $db = Duckula::Session.new(:db<file.duckdb>);   # 持久化
+my $db = Duckula::Session.new(:conn(DB::DuckDB.new(:path<file.duckdb>)));   # 持久化
 ```
 
 **Session**

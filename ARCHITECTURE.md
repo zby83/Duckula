@@ -1391,6 +1391,13 @@ key 重复时两边做笛卡尔积，也和 pandas 一致。没有 key、key 名
 
 回归 `t/24-index-align.rakutest`（35 项）；双端各 973 项全绿。
 
+**为什么不在 key 上自动建物理索引**：`set-index` 只记录 key 清单，SQL 一字不改；
+DuckDB 的 ART 索引也仅适用于持久化基表的等值/IN 点查。Duckula 的 Frame 全是
+子查询，绝大多数数据来自 CSV/Parquet 扫描，没有可索引的基表；隐式建索引只会
+拖慢首次读取、多占内存，而分析型扫描（聚合、范围过滤）本来就用不上它。
+要用就由用户自己对基表 `CREATE INDEX`（见 COOKBOOK 4.6），Duckula 不隐式
+改变存储层。
+
 ### 8.21 Series 访问器：`.str` / `.dt`（v0.23.0）
 
 pandas 日常代码里 `.str` / `.dt` 是第二高频的命名空间。v0.20.0 只在 Series 上
@@ -3693,7 +3700,7 @@ method !read-file(Str:D $key, Str:D $source-sql --> Duckula::Frame) {
 代价写在明处：读进来的数据在**内存里多住一份**（临时表 + DuckDB 缓冲）。这正是
 `scan-*` 存在的理由——只做一次转换（`scan-csv(...).collect.to-table(...)`）时，
 惰性路径与物化路径都只扫一次，但惰性路径不会把数据留在内存。超大文件或内存紧时，
-用 `scan-*` 或直接把库放在磁盘上（`Session.new(:db<file.duckdb>)`）。
+用 `scan-*` 或直接把库放在磁盘上（`$df.to-sql('t', :db<file.duckdb>)`）。
 
 `read-excel` 的两条路径语义现在一致了：纯 Raku 兜底（`Duckula::ExcelRead`）
 本来就先建临时表，原生路径这次也补齐（issue 里点出的"语义不一致"已消除）。
