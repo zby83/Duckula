@@ -63,6 +63,24 @@ is $w.rows.map(*[3]).List.raku, '(200, 400, 800)', 'with-column 计算正确';
 my $w2 = $df.with-column(col('city').upper, :name<city_up>);
 is $w2.rows.map(*[3]).List.raku, '("BJ", "SH", "BJ")', 'with-column 支持 :name 且能盖过已有列名';
 
+# ============ 日期分量 / 周岁 ============
+my $dates = $d.sql(q{select * from (values (DATE '1990-05-10'),
+                                          (DATE '2000-12-31'),
+                                          (NULL)) as t(d)});
+my $parts = $dates.with-column(col('d').year.alias('y'))
+                  .with-column(col('d').month.alias('m'))
+                  .with-column(col('d').day.alias('dd'));
+is $parts.rows[0][1], 1990, 'year 取年份';
+is $parts.rows[0][2], 5,    'month 取月份';
+is $parts.rows[0][3], 10,   'day 取日';
+is $parts.rows[1][1], 2000, 'year 第二行';
+my $aged = $dates.with-column(col('d').age(Date.new(2026, 12, 3)).alias('age'));
+is $aged.rows[0][1], 36, 'age 生日已到';
+is $aged.rows[1][1], 25, 'age 生日未到减 1';
+is $aged.rows[2][1], Any, 'age 保留 NULL';
+my $txt = $d.sql(q{select '1990-05-10' as d});
+is $txt.with-column(col('d').year.alias('y')).rows[0][1], 1990, 'TEXT 日期也能取年';
+
 my $s = $df.sort-values('amount', :desc);
 is $s.rows.map(*[0]).List.raku, '(3, 2, 1)', 'sort-values 降序';
 is $df.sort-values('amount').rows.map(*[0]).List.raku, '(1, 2, 3)', 'sort-values 默认升序';

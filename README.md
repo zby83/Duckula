@@ -13,7 +13,7 @@ use Duckula;
 use Duckula::Expr;
 
 my $d = duckula;                                      # 默认会话；隔离用 Duckula::Session.new
-say Duckula::version();                                # v2.0.0 —— 判断「装的够不够新」用它
+say Duckula::version();                                # v2.1.0 —— 判断「装的够不够新」用它
 
 # 1. 读文件（路径走参数绑定）
 my $df = $d.read-csv('orders.csv');
@@ -485,6 +485,10 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 
 ## 状态
 
+- **v2.1.0**：`Duckula::Expr` 新增 `year` / `month` / `day` / `age`——
+  `col('出生日期').year.alias('出生年')`、`col('出生日期').age.alias('年龄')`；
+  SQLite 的 `TEXT` 日期自动转 `DATE`。
+
 - **v2.0.0**：SQLite 边界修正 + `version()` 按破坏性变更重新标注——
   - 同一默认别名先读后写会自动 `DETACH` 后以可写重挂，不再要求手动 detach；
   - 表存在性按 SQLite 大小写不敏感规则判断，`T` 与 `t` 视为同一张表；
@@ -492,7 +496,7 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
   - `append` 指向不存在的文件会在挂载前报错，不再留下 0 字节文件；
   - `LIST` / `STRUCT` / `MAP` / `UNION` / `ARRAY` 列在写入前直接拒绝，需先转 JSON/VARCHAR；
   - **Breaking**：1.0.1 起 `version()` 不再导出，旧调用需改为 `Duckula::version()`；
-  - `t/59-sqlite.rakutest` 41 项（Windows 42 项）。
+  - `t/59-sqlite.rakutest` 45 项（Windows）/49 项（Linux）。
 
 - **v1.1.0**：SQLite 直读直写——新增 `Duckula::SQLite` 与 `read-sqlite-table` /
   `scan-sqlite-table` / `read-sqlite` / `to-sqlite` / `attach-sqlite` /

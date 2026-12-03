@@ -371,6 +371,7 @@ Polars `Series.value_counts()` 的形态；pandas 返回带 index 的 Series，D
 | 比较 | `eq` `ne` `gt` `lt` `ge` `le` | 布尔 Series |
 | 成员 | `isin` `between` `is-null` `not-null` | 布尔 Series |
 | 字符串/数学 | `upper` `lower` `contains` `starts-with` `length`；`sqrt` `exp` `ln` `log10` `floor` `ceil` `sign` | Series |
+| 日期 | `year` `month` `day` `age($as-of?)` | 数值 |
 | 统计 | `median` `std(:ddof)` `var(:ddof)` `quantile($q)` `nunique` `product` `mode` `any` `all` | 标量 |
 
 **为什么是方法而不是运算符**（踩坑记录）：Raku 核心的算术 multi —— 尤以
@@ -4143,7 +4144,7 @@ pandas 的 `pivot_table(index=..., columns=[...], values=...)` 这种多键透�
 `DESCRIBE` 源查询并直接拒绝这些列，要求调用方先转 JSON/VARCHAR；`DECIMAL`
 等标量按 SQLite 动态类型落成 `VARCHAR`。
 
-回归：`t/59-sqlite.rakutest` 41 项（Windows 42 项）。
+回归：`t/59-sqlite.rakutest` 45 项（Windows）/49 项（Linux）。
 
 ## 9. SQL 入口与混合查询
 

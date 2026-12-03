@@ -999,11 +999,18 @@ say $df.column('city').str.upper.to-list;          # ("北京" "上海" ...)
 say $df.column('city').str.contains('海').to-list; # (False True False ...)
 say $df.column('ts').dt.year.to-list;              # (2024 2024 ...)
 say $df.column('ts').dt.strftime('%Y-%m').to-list; # ("2024-01" ...)
+
+# Frame 级：Expr 也能取日期分量 / 算周岁
+say $df.with-column(col('ts').year.alias('年')).select(<id 年>).rows;
+say $df.with-column(col('ts').month.alias('月')).select(<id 月>).rows;
+say $df.with-column(col('ts').day.alias('日')).select(<id 日>).rows;
+say $df.with-column(col('ts').age.alias('年龄')).select(<id 年龄>).rows;
 ```
 
 **关键点**
 
 - `.str` / `.dt` 只挂在 **Series** 上；Frame 级要用 Expr：`col('city').upper`。
+- Expr 的日期分量：`col('ts').year` / `.month` / `.day`，以及周岁 `.age`（默认今天，也可传 `Date`）。
 - 可用的 `.str`：`upper` `lower` `contains` `starts-with` `length`；`.dt`：`year` `month` `day` `strftime`。
 
 ### 9.7 按条件替换

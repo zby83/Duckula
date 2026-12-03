@@ -1,5 +1,13 @@
 # 变更记录
 
+## 2.1.0（2026-12-03）
+
+- `Duckula::Expr` 新增 `year` / `month` / `day` / `age`：
+  `col('出生日期').year.alias('出生年')`、`col('出生日期').age.alias('年龄')`；
+- 文本日期（如 SQLite 的 `TEXT`）自动 `CAST(... AS DATE)`，NULL 仍为 NULL；
+- `age` 默认参考今天，也可传 `Date` / `DateTime`；
+- `t/06-expr.rakutest` 增加 8 项日期分量与周岁用例。
+
 ## 2.0.0（2026-12-03）
 
 **Breaking：`version()` 不再导出。** 1.0.1 的命名空间修正按破坏性变更重新发布；
@@ -13,7 +21,7 @@
 - `append` 指向不存在的文件会在挂载前报错，不再留下 0 字节文件；
 - `LIST` / `STRUCT` / `MAP` / `UNION` / `ARRAY` 列在写入前直接拒绝，
   需先转 JSON/VARCHAR；`DECIMAL` 等标量按 SQLite 动态类型落成 `VARCHAR`；
-- `t/59-sqlite.rakutest` 扩展到 41 项（Windows 42 项）。
+- `t/59-sqlite.rakutest` 扩展到 45 项（Windows）/49 项（Linux）。
 
 ## 1.1.0（2026-12-03）
 

@@ -287,6 +287,41 @@ class Duckula::Expr {
         );
     }
 
+    #| 年 / 月 / 日：先转 DATE，再调 DuckDB 的 `year` / `month` / `day`。
+    #| 文本日期（如 SQLite 的 `TEXT`）也能直接用。
+    #|
+    #|   col('出生日期').year.alias('出生年')
+    #|   col('ts').month.alias('月')
+    method year(--> Duckula::Expr)  { self!date-part('year') }
+    method month(--> Duckula::Expr) { self!date-part('month') }
+    method day(--> Duckula::Expr)   { self!date-part('day') }
+
+    method !date-part(Str:D $fn --> Duckula::Expr) {
+        Duckula::Expr.new(
+            sql          => $fn ~ "(CAST({$!sql} AS DATE))",
+            columns      => $!columns,
+            label        => $!label,
+            is-aggregate => $!is-aggregate,
+            window       => $!window,
+        );
+    }
+
+    #| 周岁：按参考日期（默认今天）计算整年数，生日没到会减 1。
+    #| 内部用 `date_part('year', age(ref, birth))`，文本日期也能直接用。
+    #|
+    #|   col('出生日期').age.alias('年龄')
+    #|   col('出生日期').age(Date.new(2025, 1, 1)).alias('年龄_2025')
+    method age($as-of = Date.today --> Duckula::Expr) {
+        my Str $ref = "CAST(" ~ sql-literal($as-of) ~ " AS DATE)";
+        Duckula::Expr.new(
+            sql          => "date_part('year', age($ref, CAST({$!sql} AS DATE)))",
+            columns      => $!columns,
+            label        => $!label,
+            is-aggregate => $!is-aggregate,
+            window       => $!window,
+        );
+    }
+
     # ============================================================
     # 窗口（window functions）
     # ============================================================
