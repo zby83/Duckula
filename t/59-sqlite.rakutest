@@ -30,6 +30,9 @@ END {
     try { $d.detach-sqlite('w') }
     try { $d.detach-sqlite('dup1') }
     try { $d.detach-sqlite('ci') }
+    try { $d.detach-sqlite('pipe') }
+    try { $d.detach-sqlite('nl') }
+    try { $d.detach-sqlite('real') }
     try { $dir.IO.dir>>.unlink }
     try { $dir.IO.rmdir }
 }
@@ -89,6 +92,33 @@ dies-ok { $d.attach-sqlite($db, 'dup2', :read-only) },
         '同一文件换别名重复挂载被拒绝';
 $d.detach-sqlite('dup1');
 
+# Linux 路径边界：'|'、换行与 symlink；Windows 文件名不允许前两者，跳过。
+unless $*DISTRO.is-win {
+    my $pipe-db = $dir.add('pipe|name.db').Str;
+    is $d.to-sqlite('t', $df, :db($pipe-db), :alias<pipe>), 2, "含 '|' 的路径可写";
+    is $d.read-sqlite-table('t', :db($pipe-db), :alias<pipe>).elems, 2,
+       "含 '|' 的路径可读";
+    $d.detach-sqlite('pipe');
+
+    my $nl-db = $dir.add("line\nbreak.db").Str;
+    is $d.to-sqlite('t', $df, :db($nl-db), :alias<nl>), 2, '含换行的路径可写';
+    is $d.read-sqlite-table('t', :db($nl-db), :alias<nl>).elems, 2,
+       '含换行的路径可读';
+    $d.detach-sqlite('nl');
+
+    my $real = $dir.add('real.db').Str;
+    my $link = $dir.add('link.db').Str;
+    $d.to-sqlite('t', $df, :db($real), :alias<real>);
+    my $linked = try { $real.IO.symlink($link); True };
+    if $linked {
+        lives-ok { $d.attach-sqlite($link, 'real', :read-only) },
+                  'symlink 与真实路径视为同一文件';
+    } else {
+        skip 'symlink 不可用', 1;
+    }
+    $d.detach-sqlite('real');
+}
+
 # ---------------------------------------------------------------- 写
 is $d.to-sqlite('orders', $df, :db($db2), :alias<w>), 2, 'to-sqlite 写入 2 行';
 is-deeply rows($d.read-sqlite-table('orders', :db($db2), :alias<w>)),
@@ -135,6 +165,15 @@ dies-ok { $d.to-sqlite('nested', $d.sql(q[SELECT [1, 2] AS xs]),
 dies-ok { $d.to-sqlite('nested', $d.sql(q[SELECT {'a': 1} AS st]),
                         :db($db3), :alias<ci>) },
         'STRUCT 列被拒绝';
+dies-ok { $d.to-sqlite('nested', $d.sql(q[SELECT MAP {'a': 1} AS m]),
+                        :db($db3), :alias<ci>) },
+        'MAP 列被拒绝';
+dies-ok { $d.to-sqlite('nested', $d.sql(q[SELECT union_value(a := 1) AS u]),
+                        :db($db3), :alias<ci>) },
+        'UNION 列被拒绝';
+dies-ok { $d.to-sqlite('nested', $d.sql(q[SELECT [1,2,3]::INTEGER[3] AS a]),
+                        :db($db3), :alias<ci>) },
+        'ARRAY 列被拒绝';
 is $d.to-sqlite('dec', $d.sql(q[SELECT 1.25::DECIMAL(10,2) AS d]),
                 :db($db3), :alias<ci>), 1, 'DECIMAL 可以写';
 is $d.read-sqlite('SELECT typeof(d) FROM ci.dec', :db($db3), :alias<ci>).rows[0][0],

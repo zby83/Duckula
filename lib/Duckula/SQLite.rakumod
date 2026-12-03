@@ -206,7 +206,7 @@ my sub reject-unsupported-types($session, Str:D $sql --> Nil) {
         my Str $name = $row[0].Str;
         my Str $type = $row[1].Str;
         if $type ~~ /:i ^(STRUCT|MAP|UNION|LIST|ARRAY)<|w>/
-            || $type ~~ /\[\]/
+            || $type ~~ /\[/
             || $type ~~ /:i <|w>(STRUCT|MAP|UNION|LIST|ARRAY)\s*\(/ {
             die Duckula::X::Frame.new(
                 reason => "cannot write column '$name' of type '$type' to SQLite: "
