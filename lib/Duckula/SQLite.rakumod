@@ -27,6 +27,43 @@ my sub check-alias(Str:D $alias --> Nil) {
         unless $alias.chars;
 }
 
+#| 规范化的路径身份：优先 resolve（消掉 symlink / ..），否则用 absolute；
+#| Windows 大小写不敏感，统一小写与反斜杠。
+my sub canonical-path(Str:D $path --> Str) {
+    my Str $abs = $path.IO.absolute.Str;
+    if $path.IO.e {
+        my $resolved = try { $path.IO.resolve.Str };
+        $abs = $resolved if $resolved.defined;
+    }
+    if $*DISTRO.is-win {
+        $abs = $abs.subst('/', '\\', :g).lc;
+    }
+    $abs;
+}
+
+#| 查一个别名当前挂在哪、是否只读。不存在时返回空 Hash。
+#| 不用 list-dbs：它用 '|' 和换行拼接字段，路径里含这些字符会解析错位。
+my sub attachment-info($session, Str:D $alias --> Hash) {
+    my $rows = $session.conn.query(
+        "SELECT coalesce(string_agg(coalesce(path, ''), ''), '') AS p, "
+        ~ "coalesce(string_agg(CASE WHEN readonly THEN '1' ELSE '0' END, ''), '') AS ro "
+        ~ 'FROM duckdb_databases() WHERE database_name = ?',
+        $alias
+    ).arrays;
+    my @row = $rows[0].List;
+    return %() unless @row[1].defined && @row[1].Str.chars;
+    %(path => @row[0].Str, read-only => @row[1].Str eq '1');
+}
+
+#| 所有已挂载的库：name => path。用于发现同一文件换别名重复挂载。
+my sub attachments($session --> List) {
+    $session.conn.query(
+        "SELECT database_name, coalesce(path, '') AS p FROM duckdb_databases()"
+    ).arrays.map(-> $row {
+        %(name => $row[0].Str, path => $row[1].Str)
+    }).List;
+}
+
 #| 确保 `sqlite_scanner` 已加载。没装时默认 `INSTALL` + `LOAD`；
 #| `:!install` 只试 `LOAD`，失败就报错（适合离线、扩展已缓存的场景）。
 our sub ensure-sqlite($session, Bool:D :$install = True --> Nil) {
@@ -51,8 +88,9 @@ our sub ensure-sqlite($session, Bool:D :$install = True --> Nil) {
 
 #| 挂一个 SQLite 文件，返回已 quote 的别名。
 #|
-#| 同别名同路径幂等；路径不同直接报错。已有只读挂载时再要求可写也报错
-#| （DuckDB 不允许同一别名换模式重挂），先 `detach-sqlite` 再挂。
+#| 同别名同路径幂等；路径不同直接报错。同一别名下从只读切到可写时，
+#| 自动 `DETACH` 后按可写重挂（relation-sql 仍引用同一别名，Frame 不受影响）。
+#| 同一文件换别名会被拒绝，避免 SQLite 层开第二个句柄。
 #| 读默认 `READ_ONLY`；写（`to-sqlite` / `attach-sqlite(:!read-only)`）才放开。
 our sub attach-sqlite(
     $session,
@@ -66,12 +104,12 @@ our sub attach-sqlite(
     check-alias($alias);
 
     my Str $ident = quote-ident($alias);
-    my $existing = Duckula::SqlDb::list-dbs($session).first(*<name> eq $alias);
+    my Str $want  = canonical-path($path);
+    my $existing  = attachment-info($session, $alias);
 
-    if $existing.defined {
-        my Str $got  = $existing<path>;
-        my Str $want = $path.IO.absolute.Str;
-        my Str $abs  = $got.chars ?? $got.IO.absolute.Str !! '';
+    if $existing {
+        my Str $got = $existing<path>;
+        my Str $abs = $got.chars ?? canonical-path($got) !! '';
         unless $abs eq $want {
             die Duckula::X::Frame.new(
                 reason => "sqlite alias '$alias' is already attached to "
@@ -79,12 +117,24 @@ our sub attach-sqlite(
                         ~ '; detach it first or use another alias'
             );
         }
-        # 读请求可以复用已有的可写挂载；写请求不能复用只读挂载。
+        if !$read-only && $existing<read-only> {
+            # 同一别名、同一路径，读→写：先拆后挂，自动切成可写。
+            Duckula::SqlDb::detach-db($session, $alias);
+        } else {
+            return $ident;
+        }
+    }
+
+    # 同一文件不允许换别名重复挂载：SQLite 层会开第二个句柄。
+    my $dup = attachments($session).first(-> $db {
+        $db<name> ne $alias && $db<path>.chars
+            && canonical-path($db<path>) eq $want
+    });
+    if $dup.defined {
         die Duckula::X::Frame.new(
-            reason => "sqlite alias '$alias' is already attached read-only; "
-                    ~ 'detach it first to write'
-        ) if !$read-only && $existing<read-only>;
-        return $ident;
+            reason => "sqlite file '$path' is already attached as alias "
+                    ~ "'$dup<name>'; reuse that alias or detach it first"
+        );
     }
 
     die Duckula::X::Frame.new(reason => "no such file '$path'")
@@ -137,8 +187,42 @@ our sub read-sqlite(
     $session.sql($sql, |@args, :$unsafe);
 }
 
+#| SQLite 标识符大小写不敏感：存在性判断必须按 lower(name) 比较。
+my sub sqlite-table-exists($session, Str:D $table, Str:D $alias --> Bool) {
+    my $r = $session.conn.query(
+        "SELECT count(*) FROM information_schema.tables "
+        ~ 'WHERE table_catalog = ? AND lower(table_name) = lower(?)',
+        $alias, $table
+    );
+    so $r.value.Int;
+}
+
+#| SQLite 存不了 LIST/STRUCT/MAP/UNION/ARRAY，扩展会静默写成 VARCHAR。
+#| 在写入前拦下来，要求调用方显式转成 JSON/VARCHAR。
+my sub reject-unsupported-types($session, Str:D $sql --> Nil) {
+    my Str $probe = $sql.trim.subst(/ ';' \s* $ /, '');
+    my $rows = $session.conn.query('DESCRIBE ' ~ $probe).arrays;
+    for $rows.list -> $row {
+        my Str $name = $row[0].Str;
+        my Str $type = $row[1].Str;
+        if $type ~~ /:i ^(STRUCT|MAP|UNION|LIST|ARRAY)<|w>/
+            || $type ~~ /\[\]/
+            || $type ~~ /:i <|w>(STRUCT|MAP|UNION|LIST|ARRAY)\s*\(/ {
+            die Duckula::X::Frame.new(
+                reason => "cannot write column '$name' of type '$type' to SQLite: "
+                        ~ 'SQLite has no lossless representation; '
+                        ~ 'cast it to JSON/VARCHAR first'
+            );
+        }
+    }
+}
+
 #| 把一段查询结果写进 SQLite 表，`if_exists` 三态与 `SqlDb::write-sql-table`
 #| 一致：fail / replace（默认）/ append。返回写进去的行数。
+#|
+#| 表存在性按 SQLite 的大小写不敏感规则判断。LIST/STRUCT/MAP/UNION/ARRAY
+#| 这类 SQLite 没有的嵌套类型会在写入前直接拒绝；DECIMAL 等标量类型按
+#| SQLite 动态类型落成 TEXT/VARCHAR，属于已知的类型映射。
 our sub write-sqlite-table(
     $session,
     Str:D $sql,
@@ -153,13 +237,14 @@ our sub write-sqlite-table(
     ) unless $mode eq 'fail' | 'replace' | 'append';
 
     my Str $target = Duckula::SqlDb::qualified-table($table, :$alias);
-    my Bool $exists = Duckula::SqlDb::table-exists($session, $table, :$alias);
+    my Bool $exists = sqlite-table-exists($session, $table, $alias);
 
     if $mode eq 'append' {
         die Duckula::X::Frame.new(
             reason => "cannot append: table $target does not exist; "
                     ~ "use if_exists => 'replace' to create it"
         ) unless $exists;
+        reject-unsupported-types($session, $sql);
         return $session.conn.execute("INSERT INTO $target $sql").Int;
     }
 
@@ -169,6 +254,8 @@ our sub write-sqlite-table(
                     ~ "or 'append'"
         );
     }
+
+    reject-unsupported-types($session, $sql);
 
     my Str $verb = $mode eq 'replace'
         ?? 'CREATE OR REPLACE TABLE'

@@ -2,9 +2,10 @@ use Test;
 use Duckula;
 use Duckula::SQLite;
 
-# v1.1.0：SQLite 直读直写（Duckula::SQLite）
+# v2.0.0：SQLite 直读直写（Duckula::SQLite）
 #   attach / detach、read-sqlite(-table)、scan-sqlite-table、to-sqlite
 #   安全：路径与别名转义、只读判定、沙箱拒绝、if_exists 三态
+#   边界：默认别名先读后写自动切可写、表名大小写、嵌套类型拒绝、重复挂载拒绝
 
 sub rows($f) { $f.rows.Array }
 
@@ -22,9 +23,13 @@ my $dir = $*TMPDIR.add('duckula-sqlite-' ~ (100_000 + (rand * 100_000).Int));
 $dir.mkdir;
 my $db  = $dir.add('app.db').Str;
 my $db2 = $dir.add('write.db').Str;
+my $db3 = $dir.add('ci.db').Str;
 END {
+    try { $d.detach-sqlite('duckula_sqlite') }
     try { $d.detach-sqlite('sq') }
     try { $d.detach-sqlite('w') }
+    try { $d.detach-sqlite('dup1') }
+    try { $d.detach-sqlite('ci') }
     try { $dir.IO.dir>>.unlink }
     try { $dir.IO.rmdir }
 }
@@ -58,14 +63,33 @@ dies-ok { $d.read-sqlite-table($evil, :db($db), :alias<sq>) },
 is $d.read-sqlite('SELECT count(*) FROM sq.t', :db($db), :alias<sq>).rows[0][0].Int, 2,
    '注入尝试后表仍在';
 
+if $*DISTRO.is-win {
+    lives-ok { $d.attach-sqlite($db.uc, 'sq', :read-only) },
+              'Windows 路径大小写不同仍视为同一文件';
+}
+
 my $quoted = $dir.add("o'brien.db").Str;
 lives-ok { $d.attach-sqlite($quoted, 'q', :!read-only) },
           '带单引号的路径照常挂载（不拼进 SQL）';
 ok $d.list-dbs.grep(*<name> eq 'q'), '带引号的路径被当成路径';
 $d.detach-sqlite('q');
 
-# ---------------------------------------------------------------- 写
+# ---------------------------------------------------------------- 默认别名先读后写
 my $df = $d.sql(q[SELECT 1 AS id, 'a' AS city UNION ALL SELECT 2, 'b']);
+$d.detach-sqlite('sq');
+is-deeply rows($d.read-sqlite-table('t', :db($db))),
+          [[1, 'a'], [2, 'b']], '默认别名只读读取';
+is $d.to-sqlite('t_copy', $df, :db($db)), 2, '默认别名先读后写自动切可写';
+is $d.read-sqlite-table('t_copy', :db($db)).elems, 2, '写回后默认别名可读';
+$d.detach-sqlite('duckula_sqlite');
+
+# 同一文件换别名重复挂载会被拒绝，避免 SQLite 层开第二个句柄。
+$d.attach-sqlite($db, 'dup1', :read-only);
+dies-ok { $d.attach-sqlite($db, 'dup2', :read-only) },
+        '同一文件换别名重复挂载被拒绝';
+$d.detach-sqlite('dup1');
+
+# ---------------------------------------------------------------- 写
 is $d.to-sqlite('orders', $df, :db($db2), :alias<w>), 2, 'to-sqlite 写入 2 行';
 is-deeply rows($d.read-sqlite-table('orders', :db($db2), :alias<w>)),
           [[1, 'a'], [2, 'b']], 'to-sqlite 的内容读回一致';
@@ -89,11 +113,38 @@ is $df.lazy.to-sqlite('from_lazy', :db($db2), :alias<w>), 2, 'LazyFrame.to-sqlit
 is-deeply rows($d.read-sqlite-table('from_lazy', :db($db2), :alias<w>)),
           [[1, 'a'], [2, 'b']], '惰性入口写出的内容正确';
 
-# 只读挂载之后要求写，必须明确报错（DuckDB 不能换模式重挂）。
+# 只读挂载之后要求写：同一别名自动切到可写。
 $d.detach-sqlite('w');
 $d.attach-sqlite($db2, 'w', :read-only);
-dies-ok { $d.to-sqlite('x', $df, :db($db2), :alias<w>) },
-        '只读挂载上写会被拒绝';
+is $d.to-sqlite('x', $df, :db($db2), :alias<w>), 2,
+   '只读挂载上写会自动切可写';
+is-deeply rows($d.read-sqlite-table('x', :db($db2), :alias<w>)),
+          [[1, 'a'], [2, 'b']], '自动切换后可读回';
+
+# 表名大小写不敏感：已有 T，append 到 t 仍能找到。
+is $d.to-sqlite('T', $df, :db($db3), :alias<ci>), 2, '建大小写混合表';
+is $d.to-sqlite('t', $df, :db($db3), :alias<ci>, :if-exists<append>), 2,
+   'append 按大小写不敏感找到 T';
+is $d.read-sqlite('SELECT count(*) FROM ci.T', :db($db3), :alias<ci>).rows[0][0].Int, 4,
+   '大小写不同的 append 生效';
+
+# 嵌套类型在写入前拒绝；DECIMAL 按 SQLite 动态类型落成 TEXT。
+dies-ok { $d.to-sqlite('nested', $d.sql(q[SELECT [1, 2] AS xs]),
+                        :db($db3), :alias<ci>) },
+        'LIST 列被拒绝';
+dies-ok { $d.to-sqlite('nested', $d.sql(q[SELECT {'a': 1} AS st]),
+                        :db($db3), :alias<ci>) },
+        'STRUCT 列被拒绝';
+is $d.to-sqlite('dec', $d.sql(q[SELECT 1.25::DECIMAL(10,2) AS d]),
+                :db($db3), :alias<ci>), 1, 'DECIMAL 可以写';
+is $d.read-sqlite('SELECT typeof(d) FROM ci.dec', :db($db3), :alias<ci>).rows[0][0],
+   'VARCHAR', 'DECIMAL 按 SQLite 动态类型落成 VARCHAR';
+
+# append 到新文件：报错且不创建空库。
+my $ghost = $dir.add('ghost.db').Str;
+dies-ok { $d.to-sqlite('x', $df, :db($ghost), :alias<ghost>, :if-exists<append>) },
+        'append 到新文件报错';
+nok $ghost.IO.f, '失败后不留下 0 字节文件';
 
 # ---------------------------------------------------------------- 沙箱
 my $sand = Duckula::Session.new(:sandbox);

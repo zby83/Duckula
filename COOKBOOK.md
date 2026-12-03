@@ -1506,7 +1506,7 @@ say $r.rows.elems;                            # 仍然能读
 
 - 长脚本里 Frame 一直活着，视图就一直不删；要早释放就 `$d.drop-views(:force)` 之后别再碰旧 Frame。
 
-### 13.7 SQLite：直读直写 .db 文件（v1.1.0）
+### 13.7 SQLite：直读直写 .db 文件（v2.0.0）
 
 ```raku
 # 写：先造一个 SQLite 文件（可写挂载 + 建表）
@@ -1535,12 +1535,16 @@ $d.detach-sqlite('k');
   离线环境用 `ensure-sqlite($d, :!install)` 只尝试 `LOAD`。
 - 路径走 `sql-literal`，别名/表名走 `quote-ident`；沙箱会话拒绝挂载。
 - 默认别名 `duckula_sqlite`，和 DuckDB 外部库的 `duckula_ext` 分开，两个可以同时挂。
-- 只读挂载上写会明确报错；要写就用 `to-sqlite`（内部按可写模式挂）或
-  `attach-sqlite(:!read-only)`。
+- 同一别名下先读后写会自动切到可写，不用手动 `detach`。
+- SQLite 没有 `LIST` / `STRUCT` / `MAP` / `UNION` / `ARRAY`；`to-sqlite` 会在写入前
+  拒绝这些列，需要先 `cast` 成 JSON/VARCHAR。`DECIMAL` 等标量按 SQLite 动态类型
+  落成 `VARCHAR`。
 
 **坑**
 
-- 同一个别名不能从只读切到可写；先 `detach-sqlite` 再挂。
+- 同一个 SQLite 文件换别名挂载会被拒绝（避免 SQLite 层开第二个句柄）；
+  要换别名先 `detach-sqlite` 原别名。
+- `append` 指向不存在的文件会直接报错，不会创建空库；用 `replace` 建新文件。
 - Windows 通过 `\\wsl.localhost\...` 直接读 WSL 里的 `.db` 会撞 SQLite 锁
   （`database is locked`），先复制到本地盘再读。
 

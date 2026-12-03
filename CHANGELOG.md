@@ -1,5 +1,20 @@
 # 变更记录
 
+## 2.0.0（2026-12-03）
+
+**Breaking：`version()` 不再导出。** 1.0.1 的命名空间修正按破坏性变更重新发布；
+旧的 `use Duckula; version()` 需改为 `Duckula::version()`。
+
+同时修正 SQLite 直读直写的边界：
+
+- 同一默认别名先读后写会自动 `DETACH` 后以可写重挂，不再要求手动 detach；
+- 表存在性按 SQLite 大小写不敏感规则判断，`T` 与 `t` 视为同一张表；
+- 同一 SQLite 文件换别名重复挂载会被拒绝，避免 SQLite 层开第二个句柄；
+- `append` 指向不存在的文件会在挂载前报错，不再留下 0 字节文件；
+- `LIST` / `STRUCT` / `MAP` / `UNION` / `ARRAY` 列在写入前直接拒绝，
+  需先转 JSON/VARCHAR；`DECIMAL` 等标量按 SQLite 动态类型落成 `VARCHAR`；
+- `t/59-sqlite.rakutest` 扩展到 41 项（Windows 42 项）。
+
 ## 1.1.0（2026-12-03）
 
 **SQLite 直读直写。** 新增 `Duckula::SQLite`，把 DuckDB 的 `sqlite_scanner`

@@ -4117,7 +4117,7 @@ pandas 的 `pivot_table(index=..., columns=[...], values=...)` 这种多键透�
 
 1.0.0 只改版本号、补 `CHANGELOG.md` 并冻结公共 API，行为与 0.60.1 相同。
 
-## 8.71 SQLite 直读直写：Duckula::SQLite（v1.1.0）
+## 8.71 SQLite 直读直写：Duckula::SQLite（v1.1.0 起，v2.0.0 修正边界）
 
 `Duckula::SqlDb` 的 `ATTACH` 不带 TYPE，只认 `.duckdb`；SQLite 需要
 `INSTALL sqlite` / `LOAD sqlite`，再 `ATTACH 'x.db' AS s (TYPE SQLITE[, READ_ONLY])`。
@@ -4134,9 +4134,16 @@ pandas 的 `pivot_table(index=..., columns=[...], values=...)` 这种多键透�
 `if_exists` 白名单、沙箱会话拒绝 `ATTACH`/`LOAD`。扩展首次 `INSTALL`
 需要联网；`:install(False)` 只尝试 `LOAD`。
 
-行为约束：同一别名同路径幂等；只读挂载可被读请求复用，但写请求必须
-`detach` 后重新以可写模式挂载（DuckDB 不允许同别名换模式）。
-回归：`t/59-sqlite.rakutest` 27 项。
+行为约束：同一别名同路径幂等；读请求可复用写挂载，同一别名下写请求会自动
+`DETACH` 后以可写模式重挂（DuckDB 不允许同别名换模式）。同一文件换别名会被
+拒绝，避免 SQLite 层开第二个句柄。`append` 指向不存在的文件会在挂载前报错，
+不留下空库。
+
+类型边界：SQLite 没有 `LIST` / `STRUCT` / `MAP` / `UNION` / `ARRAY`，写入前
+`DESCRIBE` 源查询并直接拒绝这些列，要求调用方先转 JSON/VARCHAR；`DECIMAL`
+等标量按 SQLite 动态类型落成 `VARCHAR`。
+
+回归：`t/59-sqlite.rakutest` 41 项（Windows 42 项）。
 
 ## 9. SQL 入口与混合查询
 

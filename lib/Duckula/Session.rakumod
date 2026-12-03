@@ -376,6 +376,14 @@ class Duckula::Session {
         Bool:D :$install = True,
         --> Int
     ) {
+        # append 要求目标表已存在；先确认文件存在，避免可写 ATTACH 先创建空库。
+        if $if-exists.lc eq 'append' && !$db.IO.f {
+            die Duckula::X::Frame.new(
+                reason => "cannot append: database file '$db' does not exist; "
+                        ~ "use if_exists => 'replace' to create it"
+            );
+        }
+
         my Str $sql = do {
             if $source ~~ Str:D {
                 my Str $clean = self!clean($source);
