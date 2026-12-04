@@ -17,6 +17,9 @@ sub dies(&code --> Bool) {
 }
 
 my $d = duckula;
+# TIMESTAMPTZ 的文本显示跟随**会话时区**，而会话时区默认取自宿主系统
+# （开发机 Asia/Shanghai，CI/容器常是 UTC）。显式钉住，断言才不会随环境漂移。
+$d.execute(q{SET TimeZone = 'Asia/Shanghai'});
 my $df = $d.sql(q[
   select * from (values
     ('2026-01-01 00:00:00'::timestamp, 10),
