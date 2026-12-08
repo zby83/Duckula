@@ -1159,8 +1159,8 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 ## 依赖
 
 - Raku 6.d
-- `DB::DuckDB` >= 1.3.1（1.3.0 及以前会把负的 128 位 DECIMAL / HUGEINT 读成天文数字）
-- `Alien::Libduckdb` >= 1.2.1
+- `DB::DuckDB` >= 1.4.3（`ColumnView` 聚合修复：128 位列、文本/时间 min-max、DECIMAL 精度）
+- `Alien::Libduckdb` >= 1.2.2（DB::DuckDB 1.4.3 的下限；默认构建 DuckDB 2.0.0）
 - `Arrow::IPC` >= 0.1.3（IPC 读写的 Raku 侧编解码与兜底；0.1.3 修了可空
   BOOLEAN 的写出）
 - `Compress::Zlib::Raw` >= 1.0.1（xlsx 的 crc32 / inflate，和 ExcelWrite 共用同一份 zlib）
