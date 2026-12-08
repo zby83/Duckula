@@ -459,3 +459,142 @@ our sub check-type-name(Str:D $type --> Str) is export {
 
     $t;
 }
+
+# ------------------------------------------------------------------ 声明式清洗
+#
+# 对标 etlite 的 `clean --trim --cast --coalesce --rename --drop-cols
+# --drop-null --dedup`：一次把常见清洗串成**一条** SQL，按固定顺序生效：
+#
+#   trim → cast → coalesce → rename → drop-cols → drop-null → dedup
+#
+# 顺序不是随意的：先 trim 再 cast（`' 100 '` 才能变成数字 100）、先 coalesce
+# 再 rename（默认值填在原列上）、先改名/删列再判空再去重（后三步都按**输出
+# 列名**工作，用户看到什么名字就写什么）。
+#
+# `%types` 只在 `$trim` 时用到：列名 => DuckDB 原始类型串（Frame.dtypes 的
+# 形状），用来只对文本列做 `trim` —— 对整数列 `trim` 会直接报「没有匹配的
+# 函数」，而 etlite 的 `--trim` 也只处理 VARCHAR 列。
+#
+# `coalesce` 的值走 `sql-literal`，只接受**值**、不接受 SQL 表达式，与
+# Duckula 其余「值不拼进 SQL 文本」的约定一致。
+our sub clean-ops-sql(
+    Str:D $rel,
+    @names,
+    %types,
+    Bool :$trim = False,
+    :$cast,
+    :$coalesce,
+    :$rename,
+    :$drop-cols,
+    :$drop-null,
+    :$dedup
+    --> Str
+) is export {
+    my @cast-pairs = $cast.defined     ?? as-pairs($cast, 'clean')     !! ();
+    my @coal-pairs = $coalesce.defined ?? as-pairs($coalesce, 'clean') !! ();
+    my @ren-pairs  = $rename.defined   ?? as-pairs($rename, 'clean')   !! ();
+    my @drop       = $drop-cols.defined ?? flatten-args(($drop-cols,)) !! ();
+    my @dropnull   = $drop-null.defined ?? flatten-args(($drop-null,)) !! ();
+    my @dedup      = $dedup.defined     ?? flatten-args(($dedup,))     !! ();
+
+    die Duckula::X::Frame.new(
+        reason => 'clean: needs at least one of :trim, :cast, :coalesce, '
+                ~ ':rename, :drop-cols, :drop-null or :dedup'
+    ) unless $trim || @cast-pairs || @coal-pairs || @ren-pairs
+              || @drop || @dropnull || @dedup;
+
+    # ---- 校验：cast 类型、coalesce / drop-cols 的列都存在
+    my %cast;
+    for @cast-pairs -> $p {
+        my Str $c = $p.key.Str;
+        need-cols(($c,), @names, 'clean');
+        %cast{$c} = check-type-name($p.value.Str);
+    }
+
+    my %coal;
+    for @coal-pairs -> $p {
+        my Str $c = $p.key.Str;
+        need-cols(($c,), @names, 'clean');
+        %coal{$c} = $p.value;
+    }
+
+    my @dropcols = @drop.map(*.Str).List;
+    need-cols(@dropcols, @names, 'clean');
+
+    # ---- rename：目标非空、不重复、不撞「没被改名」的已有列
+    my %ren;
+    my Set $known = @names.Set;
+    my %taken;
+    for @ren-pairs -> $p {
+        my Str $old = $p.key.Str;
+        my Str $new = $p.value.Str;
+        need-cols(($old,), @names, 'clean');
+        die Duckula::X::Frame.new(
+            reason => "clean: rename target for '$old' must not be empty"
+        ) if $new eq '';
+        die Duckula::X::Frame.new(
+            reason => "clean: rename maps two columns to '$new'"
+        ) if %taken{$new}:exists;
+        %taken{$new} = $old;
+        %ren{$old} = $new;
+    }
+    my Set $renamed = %ren.keys.Set;
+    for %ren.values -> $new {
+        die Duckula::X::Frame.new(
+            reason => "clean: rename target '$new' collides with an existing "
+                    ~ 'column (rename it too, or pick another name)'
+        ) if $known{$new} && !$renamed{$new};
+    }
+
+    # ---- 投影表达式：trim → cast → coalesce
+    my %expr;
+    %expr{$_} = quote-ident($_) for @names;
+
+    if $trim {
+        for @names -> $c {
+            my Str $t = (%types{$c} // '').Str.uc;
+            %expr{$c} = 'trim(' ~ %expr{$c} ~ ')'
+                if $t.contains('VARCHAR') || $t.contains('CHAR')
+                || $t.contains('TEXT') || $t.contains('STRING');
+        }
+    }
+    for %cast.kv -> $c, $t {
+        %expr{$c} = 'CAST(' ~ %expr{$c} ~ ' AS ' ~ $t ~ ')';
+    }
+    for %coal.kv -> $c, $v {
+        %expr{$c} = 'coalesce(' ~ %expr{$c} ~ ', ' ~ sql-literal($v) ~ ')';
+    }
+
+    # ---- 投影 + rename + drop-cols
+    my Set $gone = @dropcols.Set;
+    my (@parts, @out);
+    for @names -> $c {
+        next if $gone{$c};
+        my Str $out = %ren{$c} // $c;
+        @parts.push: %expr{$c} ~ ' AS ' ~ quote-ident($out);
+        @out.push: $out;
+    }
+    die Duckula::X::Frame.new(
+        reason => 'clean: drop-cols would remove every column'
+    ) unless @parts.elems;
+
+    my Str $sql = 'SELECT ' ~ @parts.join(', ')
+                ~ ' FROM (' ~ $rel ~ ') AS __duckula_clean';
+
+    # ---- drop-null：按输出列名，任一所列非空才保留
+    if @dropnull.elems {
+        my @dn = @dropnull.map(*.Str).List;
+        need-cols(@dn, @out, 'clean');
+        $sql = 'SELECT * FROM (' ~ $sql ~ ') AS __duckula_clean_nn '
+             ~ 'WHERE ' ~ null-predicate(@dn, 'any');
+    }
+
+    # ---- dedup：按输出列名，保留每组首行、保持行序
+    if @dedup.elems {
+        my @keys = @dedup.map(*.Str).List;
+        need-cols(@keys, @out, 'clean');
+        $sql = unique-sql($sql, @keys, 'first', @out);
+    }
+
+    $sql;
+}

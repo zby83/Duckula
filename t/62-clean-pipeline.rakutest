@@ -1,0 +1,117 @@
+use v6.d;
+use Test;
+use Duckula;
+
+# v2.3.0：声明式清洗流水线 clean
+#   Frame.clean / LazyFrame.clean + Duckula::Clean::clean-ops-sql
+#   顺序固定：trim → cast → coalesce → rename → drop-cols → drop-null → dedup
+
+plan 29;
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+sub col-vals($f, $col) { $f.column($col).to-list.Array }
+sub nums(@xs) { @xs.map({ $_.defined ?? $_.Num !! Any }).Array }
+
+my $d = duckula;
+my $df = $d.sql(q[
+  select * from (values
+    ('  北京 ', ' 100 ', 'A', 1),
+    (' 北京 ', '200', 'B', 2),
+    (CAST(NULL AS VARCHAR), '300', 'A', 3),
+    ('上海', CAST(NULL AS VARCHAR), 'C', 4)
+  ) t(city, amount, grp, id)
+]);
+
+# ---------------------------------------------------------------- trim
+my $t = $df.clean(:trim);
+is-deeply col-vals($t, 'city'), ['北京', '北京', Any, '上海'],
+    'clean :trim 去文本列首尾空白';
+is-deeply col-vals($t, 'amount'), ['100', '200', '300', Any],
+    'clean :trim 同样作用于 amount';
+is-deeply col-vals($t, 'id'), [1, 2, 3, 4], 'clean :trim 不动非文本列';
+
+# ---------------------------------------------------------------- cast
+my $c = $df.clean(:cast(%( amount => 'DOUBLE' )));
+is-deeply nums(col-vals($c, 'amount')), [100e0, 200e0, 300e0, Any],
+    'clean :cast 逐列转类型';
+
+# ---------------------------------------------------------------- coalesce
+my $co = $df.clean(:coalesce(%( city => '未知' )));
+is-deeply col-vals($co, 'city'), ['  北京 ', ' 北京 ', '未知', '上海'],
+    'clean :coalesce 填默认值';
+
+# ---------------------------------------------------------------- rename
+my $r = $df.clean(:rename(%( city => '城市' )));
+is-deeply $r.names.Array, ['城市', 'amount', 'grp', 'id'],
+    'clean :rename 改名并保持列序';
+is-deeply col-vals($r, '城市'), ['  北京 ', ' 北京 ', Any, '上海'],
+    'clean :rename 数据跟着走';
+
+# ---------------------------------------------------------------- drop-cols
+my $dp = $df.clean(:drop-cols('grp'));
+is-deeply $dp.names.Array, ['city', 'amount', 'id'], 'clean :drop-cols 删列';
+
+# ---------------------------------------------------------------- drop-null
+my $dn = $df.clean(:drop-null('amount'));
+is-deeply col-vals($dn, 'id'), [1, 2, 3],
+    'clean :drop-null 删除指定列为 NULL 的行';
+
+# ---------------------------------------------------------------- dedup
+my $dd = $df.clean(:dedup('grp'));
+is-deeply col-vals($dd, 'grp'), ['A', 'B', 'C'], 'clean :dedup 按键去重';
+is-deeply col-vals($dd, 'id'), [1, 2, 4], 'clean :dedup 保留每组第一行';
+
+# ---------------------------------------------------------------- 组合
+my $all = $df.clean(
+    :trim,
+    :cast(%( amount => 'DOUBLE' )),
+    :coalesce(%( city => '未知' )),
+    :rename(%( city => '城市' )),
+    :drop-cols('grp'),
+    :drop-null('amount'),
+    :dedup('id'),
+);
+is-deeply $all.names.Array, ['城市', 'amount', 'id'], 'clean 组合：最终列名与列序';
+is-deeply col-vals($all, '城市'), ['北京', '北京', '未知'],
+    'clean 组合：trim→coalesce→rename→drop-null';
+is-deeply nums(col-vals($all, 'amount')), [100e0, 200e0, 300e0],
+    'clean 组合：cast 后数值';
+is-deeply col-vals($all, 'id'), [1, 2, 3],
+    'clean 组合：drop-null 删掉 amount 为空的行';
+
+# ---------------------------------------------------------------- 校验
+ok dies({ $df.clean }), 'clean 无操作时报错';
+ok dies({ $df.clean(:cast(%( nope => 'DOUBLE' ))) }), 'clean :cast 未知列报错';
+ok dies({ $df.clean(:cast(%( amount => 'BAD;TYPE' ))) }), 'clean :cast 非法类型报错';
+ok dies({ $df.clean(:rename(%( nope => 'x' ))) }), 'clean :rename 未知列报错';
+ok dies({ $df.clean(:rename(%( city => 'amount' ))) }), 'clean :rename 撞已有列报错';
+ok dies({ $df.clean(:drop-cols('nope')) }), 'clean :drop-cols 未知列报错';
+ok dies({ $df.clean(:drop-null('nope')) }), 'clean :drop-null 未知列报错';
+ok dies({ $df.clean(:dedup('nope')) }), 'clean :dedup 未知列报错';
+ok dies({ $df.clean(:bogus(1)) }), 'clean 拒绝未知命名参数';
+
+# ---------------------------------------------------------------- 惰性对齐
+my $lf = $df.lazy.clean(
+    :trim,
+    :cast(%( amount => 'DOUBLE' )),
+    :coalesce(%( city => '未知' )),
+    :rename(%( city => '城市' )),
+    :drop-cols('grp'),
+    :drop-null('amount'),
+    :dedup('id'),
+);
+is-deeply $lf.names.Array, ['城市', 'amount', 'id'],
+    'LazyFrame.clean 列名与 eager 一致';
+my $lc = $lf.collect;
+is-deeply col-vals($lc, '城市'), ['北京', '北京', '未知'],
+    'LazyFrame.clean 结果与 eager 一致';
+is-deeply nums(col-vals($lc, 'amount')), [100e0, 200e0, 300e0],
+    'LazyFrame.clean 数值与 eager 一致';
+
+# ---------------------------------------------------------------- 返回类型
+ok $df.clean(:trim) ~~ Duckula::Frame, 'eager clean 返回 Frame';
+ok $df.lazy.clean(:trim) ~~ Duckula::LazyFrame, 'lazy clean 返回 LazyFrame';

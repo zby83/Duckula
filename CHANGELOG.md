@@ -1,5 +1,29 @@
 # 变更记录
 
+## 2.3.0（2026-12-08）
+
+**声明式清洗流水线 `clean`（对标 etlite 的 `clean --trim/--cast/...`）。**
+
+`Frame.clean` / `LazyFrame.clean` 一次串起常见清洗，生成**一条** SQL，按固定
+顺序生效：
+
+- `:trim`：所有文本列去首尾空白（非文本列不动）；
+- `:cast(%( col => 'TYPE' ))`：逐列 `CAST`，类型名走白名单校验；
+- `:coalesce(%( col => 值 ))`：逐列填默认值（值经 `sql-literal`，不拼 SQL 文本）；
+- `:rename(%( old => 'new' ))`：改名，校验目标非空、不重复、不撞已有列；
+- `:drop-cols(...)`：删列；
+- `:drop-null(...)`：任一指定列为 NULL 则删行；
+- `:dedup(...)`：按键去重，保留每组首行、保持行序。
+
+顺序固定：trim → cast → coalesce → rename → drop-cols → drop-null → dedup；
+`drop-null` / `dedup` 按**改名后**的输出列名工作。惰性路径在 `:trim` 时对已编译
+SQL 做一次 DESCRIBE 取列类型（和 `schema` 一样只问 schema）。
+
+底层为纯 SQL 构建器 `Duckula::Clean::clean-ops-sql`，eager / lazy 共用一个实现，
+保证结果一致。本方法不做索引元数据维护。
+
+测试：`t/62-clean-pipeline.rakutest`。
+
 ## 2.2.0（2026-12-08）
 
 **数据清洗函数（Expr 级）+ 宏 / UDF 注册。**

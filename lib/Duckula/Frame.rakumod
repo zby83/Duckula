@@ -1489,6 +1489,43 @@ class Duckula::Frame {
         self.cast(|@maps, :$strict);
     }
 
+    #| 声明式清洗流水线（v2.3.0，对标 etlite 的 `clean`）。
+    #|
+    #|   $df.clean(
+    #|       :trim,                                   # 文本列去首尾空白
+    #|       :cast(%( amount => 'DOUBLE' )),          # 逐列转类型
+    #|       :coalesce(%( city => '未知' )),          # 逐列填默认值
+    #|       :rename(%( city => '城市' )),            # 改名
+    #|       :drop-cols('tmp'),                      # 删列
+    #|       :drop-null('amount'),                   # 任一指定列为 NULL 则删行
+    #|       :dedup('id'),                           # 按键去重（保留首行）
+    #|   );
+    #|
+    #| 顺序固定：trim → cast → coalesce → rename → drop-cols → drop-null → dedup。
+    #| `trim` 只作用于文本列；`drop-null` / `dedup` 按**改名后**的输出列名工作。
+    #| 本方法不做索引元数据维护（需要保索引语义请改用 rename / drop）。
+    multi method clean(
+        Bool :$trim = False,
+        :$cast,
+        :$coalesce,
+        :$rename,
+        :$drop-cols,
+        :$drop-null,
+        :$dedup,
+        *%extra
+        --> Duckula::Frame
+    ) {
+        reject-named(%extra, 'clean');
+        my @names = self.names;
+        my %types = $trim ?? self.dtypes !! %();
+        my Str $sql = clean-ops-sql(
+            $!relation-sql, @names, %types,
+            :$trim, :$cast, :$coalesce, :$rename,
+            :$drop-cols, :$drop-null, :$dedup,
+        );
+        self.derived($sql);
+    }
+
     #| 展开列表列（pandas / Polars 的 `explode`）。
     #|
     #|   $df.explode('tags');

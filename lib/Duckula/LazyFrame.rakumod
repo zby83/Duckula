@@ -959,6 +959,45 @@ class Duckula::LazyFrame {
         self.cast(|@maps, :$strict);
     }
 
+    #| 声明式清洗流水线（v2.3.0，语义见 `Frame.clean`）。
+    #|
+    #| 计划仍是惰性的：`:trim` 需要列类型时会对当前已编译 SQL 做一次 DESCRIBE
+    #| （和 `schema` 一样只问 schema、不搬数据），其余操作直接压进计划树。
+    multi method clean(
+        Bool :$trim = False,
+        :$cast,
+        :$coalesce,
+        :$rename,
+        :$drop-cols,
+        :$drop-null,
+        :$dedup,
+        *%extra
+        --> Duckula::LazyFrame
+    ) {
+        reject-named(%extra, 'clean');
+        my @names = self.names;
+        my ($sql, $params) = self!compiled;
+
+        my %types;
+        if $trim {
+            my Str $q = 'DESCRIBE SELECT * FROM (' ~ $sql
+                      ~ ') AS __duckula_clean_dtypes';
+            my $res = $params.elems
+                ?? $!session.conn.query($q, |$params.List)
+                !! $!session.conn.query($q);
+            for $res.arrays.List -> $row {
+                %types{$row[0].Str} = $row[1].Str;
+            }
+        }
+
+        my Str $clean = clean-ops-sql(
+            $sql, @names, %types,
+            :$trim, :$cast, :$coalesce, :$rename,
+            :$drop-cols, :$drop-null, :$dedup,
+        );
+        self!derive(plan-source($clean, |$params.List));
+    }
+
     #| 列名 → Duckula::Dtype（v0.30.0），见 Frame.schema。
     method schema(--> Hash) {
         my ($sql, $params) = self!compiled;
