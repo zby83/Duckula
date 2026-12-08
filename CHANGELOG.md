@@ -1,5 +1,35 @@
 # 变更记录
 
+## 2.2.0（2026-12-08）
+
+**数据清洗函数（Expr 级）+ 宏 / UDF 注册。**
+
+`Duckula::Expr` 新增一组纯 SQL 拼装、不执行的清洗方法，eager `Frame` /
+`LazyFrame` / `Series` 三条路径行为一致（保留列白名单、标签、聚合与窗口标志）：
+
+- 文本归一：`normalize-space`（全角空格转半角、压缩连续空白并去首尾）、
+  `remove-whitespace`、`normalize-fullwidth`（全角 ASCII/数字转半角）、
+  `remove-zero-width`（ZWSP/ZWNJ/ZWJ/WORD JOINER/BOM）、`normalize-digits`
+  （只保留 0-9）；
+- 空值/脱敏/截断：`null-if-blank(*@sentinels)`（空白、空串、哨兵值转 NULL，
+  大小写不敏感）、`mask(:keep-left, :keep-right, :char)`、`clip($lo, $hi)`；
+- 类型转换：`try-cast($type)`（非法值转 NULL）、`to-number`（去千分位/货币符/
+  空白）、`to-date($format)`（`try_strptime` 解析失败转 NULL）；
+- 值映射：`map-values(%map, :$default)`（未命中且有默认值时用默认值，否则保留原值）。
+
+新增宏 / UDF 注册（`Duckula::Session`）：
+
+- `register-macro($name, :$params, :$body, :$replace)`：对应当前连接
+  `CREATE [OR REPLACE] MACRO`；宏名与参数名走标识符白名单；
+- `drop-macro($name)`：`DROP MACRO IF EXISTS`，不存在时静默；
+- `list-macros()`：返回当前库/当前 schema 下用户宏的 Frame；
+- `Duckula::Expr::udf($name, *@args)`：把已注册宏（或 DuckDB 函数）当 Expr 调用。
+
+宏体是 SQL 表达式而非 Raku 回调，只接受可信定义；文件库中的宏持久化，内存库中
+随连接消失。
+
+测试：`t/60-clean-helpers.rakutest`、`t/61-udf-macro.rakutest`。
+
 ## 2.1.0（2026-12-03）
 
 - `Duckula::Expr` 新增 `year` / `month` / `day` / `age`：

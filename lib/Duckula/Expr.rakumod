@@ -41,6 +41,17 @@ my constant %RANK-FN = (
     row     => 'row_number()',
 );
 
+#| 全角 ASCII（U+FF01..U+FF5E）加全角空格（U+3000）→ 半角。
+my constant $FW-FROM = (0xFF01..0xFF5E).map(*.chr).join ~ (0x3000).chr;
+my constant $FW-TO   = (0x21..0x7E).map(*.chr).join ~ ' ';
+
+#| 常见零宽字符：ZWSP / ZWNJ / ZWJ / WORD JOINER / BOM。
+my constant $ZW-CHARS =
+    (0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF).map(*.chr).join;
+
+#| `to-number` 要剥掉的千分位/空白/货币符号。
+my constant $NUM-JUNK = q{'[,\s¥$€£￥]'};
+
 #| 一段 SQL 表达式的包装：持有已渲染的 SQL 片段，以及它引用到的列名集合。
 #|
 #| 为什么自带 `$.columns`：Duckula 的防注入模型里，列名必须过白名单（§9.5.3）。
@@ -226,6 +237,152 @@ class Duckula::Expr {
     #| 那样一遇 NULL 整个结果就是 NULL。
     method str-cat(*@others, Str :$sep = '' --> Duckula::Expr) {
         concat-str(self, |@others, :$sep);
+    }
+
+    # ==================================================================
+    # 常用清洗函数（v2.2.0）
+    # ==================================================================
+    # 全部只拼 SQL、不执行；通过 `!unary` 保留列白名单、标签、聚合与窗口
+    # 标志，因此 eager Frame / LazyFrame / Series 三条路径行为一致。
+
+    #| 把 SQL 片段包成新 Expr，保留列集合、标签、聚合与窗口标志。
+    method !unary(Str:D $sql --> Duckula::Expr) {
+        Duckula::Expr.new(
+            sql          => $sql,
+            columns      => $!columns,
+            label        => $!label,
+            is-aggregate => $!is-aggregate,
+            window       => $!window,
+        );
+    }
+
+    #| 空白归一：全角空格转半角，连续空白压成一个空格，并去掉首尾空白。
+    method normalize-space(--> Duckula::Expr) {
+        my Str $s = "CAST({$!sql} AS VARCHAR)";
+        self!unary("trim(regexp_replace(replace($s, chr(12288), ' '), '\\s+', ' ', 'g'))");
+    }
+
+    #| 删除所有空白（含 Tab、换行、全角空格），不保留分隔。
+    method remove-whitespace(--> Duckula::Expr) {
+        my Str $s = "CAST({$!sql} AS VARCHAR)";
+        self!unary("regexp_replace(replace($s, chr(12288), ''), '\\s', '', 'g')");
+    }
+
+    #| 全角 ASCII / 全角空格转半角；全角数字也会变成半角。
+    method normalize-fullwidth(--> Duckula::Expr) {
+        my Str $s = "CAST({$!sql} AS VARCHAR)";
+        self!unary("translate($s, {sql-literal($FW-FROM)}, {sql-literal($FW-TO)})");
+    }
+
+    #| 删除常见零宽字符（ZWSP / ZWNJ / ZWJ / WORD JOINER / BOM）。
+    method remove-zero-width(--> Duckula::Expr) {
+        my Str $s = "CAST({$!sql} AS VARCHAR)";
+        self!unary("translate($s, {sql-literal($ZW-CHARS)}, '')");
+    }
+
+    #| 只保留 0-9；手机号、证件号、卡号清洗的第一步。
+    method normalize-digits(--> Duckula::Expr) {
+        my Str $s = "CAST({$!sql} AS VARCHAR)";
+        self!unary("regexp_replace($s, '[^0-9]', '', 'g')");
+    }
+
+    #| 空白/空串/哨兵值转 NULL。
+    #|   col('name').null-if-blank
+    #|   col('name').null-if-blank('N/A', 'NULL', '-', '未知')
+    #| 哨兵值按大小写不敏感、去掉首尾空白后匹配。
+    method null-if-blank(*@raw --> Duckula::Expr) {
+        my @flat = @raw.elems == 1 && @raw[0] ~~ Positional
+            ?? @raw[0].List
+            !! @raw.List;
+        my @sent = @flat.map({ $_.Str.trim.lc }).grep(*.chars).unique;
+        my Str $norm = "trim(regexp_replace(replace(CAST({$!sql} AS VARCHAR), chr(12288), ' '), '\\s+', ' ', 'g'))";
+        my Str $sent = @sent.elems
+            ?? ' OR lower(' ~ $norm ~ ') IN (' ~ @sent.map({ sql-literal($_) }).join(', ') ~ ')'
+            !! '';
+        self!unary(
+            'CASE WHEN (' ~ $!sql ~ ' IS NULL OR ' ~ $norm ~ " = ''" ~ $sent
+            ~ ') THEN NULL ELSE ' ~ $!sql ~ ' END'
+        );
+    }
+
+    #| 脱敏：保留前 `keep-left` 和后 `keep-right` 位，中间替换成 `char`。
+    #|   col('phone').mask                              # 138****8000
+    #|   col('id').mask(:keep-left(6), :keep-right(4))  # 110101********1234
+    method mask(
+        Int:D :$keep-left = 3,
+        Int:D :$keep-right = 4,
+        Str:D :$char = '*',
+        --> Duckula::Expr
+    ) {
+        die Duckula::X::Frame.new(reason => 'mask: keep-left must be >= 0')
+            if $keep-left < 0;
+        die Duckula::X::Frame.new(reason => 'mask: keep-right must be >= 0')
+            if $keep-right < 0;
+        die Duckula::X::Frame.new(reason => 'mask: char must not be empty')
+            unless $char.chars;
+
+        my Str $s = "CAST({$!sql} AS VARCHAR)";
+        my @parts;
+        @parts.push("left($s, {$keep-left.Int})") if $keep-left > 0;
+        @parts.push(
+            "repeat({sql-literal($char)}, greatest(length($s) - {$keep-left.Int} - {$keep-right.Int}, 0))"
+        );
+        @parts.push("right($s, {$keep-right.Int})") if $keep-right > 0;
+
+        self!unary("CASE WHEN {$!sql} IS NULL THEN NULL ELSE " ~ @parts.join(' || ') ~ ' END');
+    }
+
+    #| 安全类型转换：非法值转 NULL，而不是让整条查询报错。
+    method try-cast(Str:D $type --> Duckula::Expr) {
+        self!unary("TRY_CAST({$!sql} AS {check-type-name($type)})");
+    }
+
+    #| 文本数字转 DOUBLE：剥掉千分位逗号、空白和常见货币符号。
+    #|   '1,234.5' → 1234.5，'￥1,200' → 1200.0，'abc' → NULL
+    method to-number(--> Duckula::Expr) {
+        my Str $s = "CAST({$!sql} AS VARCHAR)";
+        self!unary("TRY_CAST(regexp_replace($s, $NUM-JUNK, '', 'g') AS DOUBLE)");
+    }
+
+    #| 按格式解析日期，失败转 NULL。
+    #|   col('d').to-date('%Y-%m-%d')
+    method to-date(Str:D $format --> Duckula::Expr) {
+        die Duckula::X::Frame.new(reason => 'to-date: format must not be empty')
+            unless $format.chars;
+        my Str $s = "CAST({$!sql} AS VARCHAR)";
+        self!unary("TRY_CAST(try_strptime($s, {sql-literal($format)}) AS DATE)");
+    }
+
+    #| 值级映射（不是列名重命名）：
+    #|   col('gender').map-values({ '男' => 1, '女' => 0 }, :default(-1))
+    #| 未命中的值默认保留原值；给出 `:default` 则用默认值。
+    method map-values(%map, :$default --> Duckula::Expr) {
+        die Duckula::X::Frame.new(reason => 'map-values: mapping must not be empty')
+            unless %map.elems;
+
+        my Str $s = "CAST({$!sql} AS VARCHAR)";
+        my @arms = %map.pairs.map(-> $p {
+            'WHEN ' ~ $s ~ ' = CAST(' ~ sql-literal($p.key) ~ ' AS VARCHAR) THEN '
+            ~ sql-literal($p.value)
+        });
+        my Str $else = $default.defined ?? sql-literal($default) !! $!sql;
+
+        self!unary(
+            'CASE WHEN ' ~ $!sql ~ ' IS NULL THEN NULL '
+            ~ @arms.join(' ') ~ ' ELSE ' ~ $else ~ ' END'
+        );
+    }
+
+    #| 数值截断到 [$lo, $hi]，NULL 保持 NULL。
+    method clip($lo, $hi --> Duckula::Expr) {
+        die Duckula::X::Frame.new(reason => 'clip: bounds must be defined')
+            unless $lo.defined && $hi.defined;
+        die Duckula::X::Frame.new(reason => 'clip: lower bound must be <= upper bound')
+            if $lo > $hi;
+        self!unary(
+            'CASE WHEN ' ~ $!sql ~ ' IS NULL THEN NULL ELSE least(greatest('
+            ~ $!sql ~ ', ' ~ sql-literal($lo) ~ '), ' ~ sql-literal($hi) ~ ') END'
+        );
     }
 
     # ---- 时区与 Period（v0.29.0）：让 with-column 也能用
@@ -825,6 +982,28 @@ my sub func-list(Str:D $fn, *@vals, Int:D :$min! --> Duckula::Expr) {
         columns      => $cols,
         is-aggregate => $agg,
         window       => $w,
+    );
+}
+
+#| 调用已注册的 SQL 宏或 DuckDB 函数，返回可组合的 Expr。
+#|
+#|   $s.register-macro('norm_phone', :params<s>,
+#|       body => q{regexp_replace(trim(s), '[^0-9]', '', 'g')});
+#|   $df.with-column(udf('norm_phone', col('phone')).alias('phone2'));
+#|
+#| 函数名走标识符白名单；参数可以是 Expr 或字面量。
+sub udf(Str:D $name, *@args, Str :$label --> Duckula::Expr) is export {
+    die Duckula::X::Frame.new(
+        reason => "udf: '$name' is not a valid function name"
+    ) unless $name ~~ /^ <[A..Z a..z _]> <[A..Z a..z 0..9 _]>* $/;
+
+    my Duckula::Expr $e = func-list($name, |@args, :min(0));
+    Duckula::Expr.new(
+        sql          => $e.sql,
+        columns      => $e.columns,
+        is-aggregate => $e.is-aggregate,
+        window       => $e.window,
+        |($label.defined ?? (label => $label) !! ()),
     );
 }
 

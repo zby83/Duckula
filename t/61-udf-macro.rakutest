@@ -1,0 +1,80 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+# v2.2.0：宏 / UDF 注册
+#   Session.register-macro / drop-macro / list-macros
+#   Expr::udf 调用已注册宏
+
+plan 20;
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+sub col-vals($f, $col) { $f.column($col).to-list.Array }
+
+my $d = duckula;
+
+# ---------------------------------------------------------------- 注册与调用
+lives-ok {
+    $d.register-macro('norm_phone', :params<s>,
+        body => q{regexp_replace(trim(s), '[^0-9]', '', 'g')})
+}, 'register-macro 注册标量宏';
+
+is udf('norm_phone', col('phone')).render, 'norm_phone("phone")',
+    'udf 渲染函数调用';
+
+my $f = $d.sql(q[
+  select * from (values (' 138-0013-8000 '), (CAST(NULL AS VARCHAR))) t(phone)
+]);
+is-deeply col-vals(
+    $f.with-column(udf('norm_phone', col('phone')).alias('p2')), 'p2'
+), ['13800138000', Any], 'udf 在 with-column 中生效且 NULL 保持';
+
+ok 'norm_phone' (elem) $d.list-macros.column('name').to-list.Array,
+    'list-macros 列出已注册宏';
+
+# ---------------------------------------------------------------- 零参宏
+lives-ok { $d.register-macro('answer', body => '42') }, 'register-macro 支持零参宏';
+is udf('answer').render, 'answer()', '零参宏渲染 answer()';
+is-deeply col-vals(
+    $d.sql(q[select * from (values (1)) t(x)]).
+        with-column(udf('answer').alias('c')), 'c'
+), [42], '零参宏可作常量列';
+
+# ---------------------------------------------------------------- 多参数（列表形式）
+lives-ok {
+    $d.register-macro('add2', :params(('a', 'b')), body => 'a + b')
+}, 'register-macro 接受参数列表';
+is udf('add2', col('a'), col('b')).render, 'add2("a", "b")', '多个参数渲染正确';
+is-deeply col-vals(
+    $d.sql(q[select * from (values (2, 3)) t(a, b)]).
+        with-column(udf('add2', col('a'), col('b')).alias('c')), 'c'
+), [5], '自定义宏参与计算';
+
+# ---------------------------------------------------------------- 冲突与校验
+$d.register-macro('once', body => '1');
+ok dies({ $d.register-macro('once', body => '2', :replace(False)) }),
+    ':replace(False) 遇到同名宏报错';
+
+ok dies({ $d.register-macro('dup', :params(('x', 'x')), body => 'x') }),
+    '拒绝重复参数名';
+ok dies({ $d.register-macro('bad-name', body => '1') }), '拒绝非法宏名';
+ok dies({ $d.register-macro('m1', :params('1bad'), body => '1') }),
+    '拒绝非法参数名';
+ok dies({ $d.register-macro('m2', body => '   ') }), '拒绝空宏体';
+
+# ---------------------------------------------------------------- 删除
+$d.register-macro('tmp_macro', body => '1');
+lives-ok { $d.drop-macro('tmp_macro') }, 'drop-macro 删除宏';
+nok 'tmp_macro' (elem) $d.list-macros.column('name').to-list.Array,
+    '删除后不再列出';
+lives-ok { $d.drop-macro('never_existed') }, 'drop-macro 对不存在的宏静默';
+
+# ---------------------------------------------------------------- udf 校验
+ok dies({ udf('bad name') }), 'udf 拒绝非法函数名';
+ok dies({ $f.with-column(udf('norm_phone', col('nope')).alias('x')).rows }),
+    'udf 的列依赖经过白名单';

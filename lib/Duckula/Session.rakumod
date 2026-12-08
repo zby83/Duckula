@@ -711,6 +711,75 @@ class Duckula::Session {
         self.conn.execute($text, |@args).Int;
     }
 
+    #| 宏名/参数名的标识符白名单。宏名和列名一样没法参数绑定。
+    method !check-macro-ident(Str:D $s, Str:D $what --> Nil) {
+        die Duckula::X::Frame.new(
+            reason => "invalid $what '$s': expected [A-Za-z_][A-Za-z0-9_]*"
+        ) unless $s ~~ /^ <[A..Z a..z _]> <[A..Z a..z 0..9 _]>* $/;
+    }
+
+    #| 注册一个 SQL 标量宏（DuckDB `CREATE MACRO`），作为可复用 UDF。
+    #|
+    #|   $s.register-macro('norm_phone', :params<s>,
+    #|       body => q{regexp_replace(trim(s), '[^0-9]', '', 'g')});
+    #|   $df.with-column(udf('norm_phone', col('phone')).alias('phone2'));
+    #|
+    #| 宏体是 SQL 表达式，不是 Raku 回调；只接受可信定义。文件库中的宏会
+    #| 持久化，内存库中的宏随连接消失。同名默认 `CREATE OR REPLACE`，
+    #| `:replace(False)` 可改为严格 `CREATE MACRO`。
+    method register-macro(
+        Str:D $name,
+        :$params = (),
+        Str:D :$body!,
+        Bool:D :$replace = True,
+        --> Nil
+    ) {
+        self!check-macro-ident($name, 'macro name');
+
+        # `:params<s>` 是单个字符串，`:params(('a', 'b'))` / `:params<a b>`
+        # 是列表。两种都接住，统一成参数名数组。
+        my @raw = $params ~~ Positional
+            ?? $params.List
+            !! ($params.defined ?? ($params.Str,) !! ());
+        my @ps = @raw.map(*.Str);
+        my %seen;
+        for @ps -> $p {
+            self!check-macro-ident($p, 'macro parameter');
+            die Duckula::X::Frame.new(reason => "duplicate macro parameter '$p'")
+                if %seen{$p.lc}++;
+        }
+
+        die Duckula::X::Frame.new(reason => 'register-macro needs a non-empty body')
+            unless $body.trim.chars;
+
+        my Str $verb = $replace ?? 'CREATE OR REPLACE MACRO' !! 'CREATE MACRO';
+        self.execute("$verb $name" ~ '(' ~ @ps.join(', ') ~ ') AS ' ~ $body);
+        Nil;
+    }
+
+    #| 删除当前数据库里注册的宏；不存在时静默返回。
+    method drop-macro(Str:D $name --> Nil) {
+        self!check-macro-ident($name, 'macro name');
+        self.execute("DROP MACRO IF EXISTS $name");
+        Nil;
+    }
+
+    #| 列出当前数据库、当前 schema 下由用户注册的宏。
+    method list-macros(--> Duckula::Frame) {
+        self.sql(q{
+            SELECT function_name AS name,
+                   parameters,
+                   return_type,
+                   database_name,
+                   schema_name
+            FROM duckdb_functions()
+            WHERE function_type = 'macro'
+              AND database_name = current_database()
+              AND schema_name = current_schema()
+            ORDER BY function_name
+        });
+    }
+
     #| 把一批 Raku 行写进已有表，走 Appender（单事务，失败整批回滚）。
     #|
     #|   $s.insert('t', ((1, 'a'), (2, 'b')));

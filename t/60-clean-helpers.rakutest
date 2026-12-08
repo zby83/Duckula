@@ -1,0 +1,122 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+# v2.2.0：Expr 级常用清洗函数
+#   normalize-space / remove-whitespace / normalize-fullwidth / remove-zero-width
+#   normalize-digits / null-if-blank / mask
+#   try-cast / to-number / to-date
+#   map-values / clip
+
+plan 29;
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+sub col-vals($f, $col) { $f.column($col).to-list.Array }
+
+my $d = duckula;
+my $x = $d.sql(q[
+  select * from (values (
+    '  A' || chr(9) || chr(10) || ' B  ',
+    '138-0013-8000',
+    '13800138000',
+    'Ｃ Ｄ　１２３',
+    'a' || chr(8203) || 'b',
+    '1,234.5',
+    '2024-01-02',
+    CAST(NULL AS VARCHAR)
+  )) t(s, raw, phone, fw, zw, num, d, nul)
+]);
+
+my $t = $x.with-columns(
+    col('s').normalize-space.alias('nspace'),
+    col('s').remove-whitespace.alias('nows'),
+    col('fw').normalize-fullwidth.alias('nfw'),
+    col('zw').remove-zero-width.alias('nzw'),
+    col('raw').normalize-digits.alias('digits'),
+    col('phone').mask.alias('masked'),
+    col('phone').mask(:keep-left(6), :keep-right(4)).alias('masked2'),
+    col('phone').mask(:keep-left(0), :keep-right(4)).alias('masked3'),
+    col('nul').normalize-space.alias('nul-nspace'),
+    col('nul').normalize-digits.alias('nul-digits'),
+);
+
+is-deeply col-vals($t, 'nspace'), ['A B'], 'normalize-space 压缩 Tab/换行并去首尾空白';
+is-deeply col-vals($t, 'nows'), ['AB'], 'remove-whitespace 删除所有空白';
+is-deeply col-vals($t, 'nfw'), ['C D 123'], 'normalize-fullwidth 全角转半角（含全角空格/数字）';
+is-deeply col-vals($t, 'nzw'), ['ab'], 'remove-zero-width 删除零宽字符';
+is-deeply col-vals($t, 'digits'), ['13800138000'], 'normalize-digits 只保留数字';
+is-deeply col-vals($t, 'masked'), ['138****8000'], 'mask 默认保留前 3 后 4';
+is-deeply col-vals($t, 'masked2'), ['138001*8000'], 'mask 支持自定义保留位数';
+is-deeply col-vals($t, 'masked3'), ['*******8000'], 'mask 可以只保留尾部';
+nok col-vals($t, 'nul-nspace')[0].defined, 'normalize-space 对 NULL 保持 NULL';
+nok col-vals($t, 'nul-digits')[0].defined, 'normalize-digits 对 NULL 保持 NULL';
+
+is col('code').try-cast('INT').render, 'TRY_CAST("code" AS INT)',
+    'try-cast 渲染 TRY_CAST';
+like col('code').normalize-digits.render,
+    /^ 'regexp_replace(CAST("code" AS VARCHAR), ' /,
+    'normalize-digits 渲染 regexp_replace';
+like col('code').mask.render,
+    /^ 'CASE WHEN "code" IS NULL THEN NULL ELSE left(' /,
+    'mask 渲染 NULL 保护 + left';
+is col('phone').normalize-digits.label, 'phone',
+    '清洗函数保留列标签，可原地替换';
+ok col('v').sum.clip(0, 10).is-aggregate,
+    'clip 保留聚合标志';
+ok col('v').rank.clip(0, 10).window.defined,
+    'clip 保留窗口标志';
+
+my $b = $d.sql(q[
+  select * from (values ('   '), ('N/A'), (' null '), ('x'),
+                        (CAST(NULL AS VARCHAR))) t(v)
+]);
+is-deeply col-vals(
+    $b.with-column(col('v').null-if-blank('N/A', 'NULL').alias('c')), 'c'
+), [Any, Any, Any, 'x', Any], 'null-if-blank 处理空白、哨兵值与 NULL';
+
+my $n = $d.sql(q[select * from (values ('12.5'), ('abc'), (' 3 ')) t(v)]);
+is-deeply col-vals(
+    $n.with-column(col('v').try-cast('DOUBLE').alias('c')), 'c'
+).map({ $_.defined ?? $_.Num !! Any }).Array, [12.5e0, Any, 3e0], 'try-cast 非法值转 NULL';
+
+my $num = $d.sql(q[
+  select * from (values ('1,234.5'), ('￥1,200'), (' 12.5 '), ('abc')) t(v)
+]);
+is-deeply col-vals(
+    $num.with-column(col('v').to-number.alias('c')), 'c'
+).map({ $_.defined ?? $_.Num !! Any }).Array, [1234.5e0, 1200e0, 12.5e0, Any], 'to-number 去千分位/货币符/空白';
+
+my $dt = $d.sql(q[select * from (values ('2024-01-02'), ('bad')) t(v)]);
+my @dv = col-vals(
+    $dt.with-column(col('v').to-date('%Y-%m-%d').alias('c')), 'c'
+);
+is @dv[0].Str, '2024-01-02', 'to-date 按格式解析';
+nok @dv[1].defined, 'to-date 解析失败转 NULL';
+
+my $m = $d.sql(q[
+  select * from (values ('a'), ('b'), ('c'), (CAST(NULL AS VARCHAR))) t(v)
+]);
+is-deeply col-vals(
+    $m.with-column(col('v').map-values({a => 1, b => 2}, :default(0)).alias('c')), 'c'
+), [1, 2, 0, Any], 'map-values 命中映射 / 默认值 / NULL';
+is-deeply col-vals(
+    $m.with-column(col('v').map-values({a => 'A'}).alias('c')), 'c'
+), ['A', 'b', 'c', Any], 'map-values 未命中且无默认值时保留原值';
+
+my $c = $d.sql(q[
+  select * from (values (1), (5), (10), (CAST(NULL AS BIGINT))) t(v)
+]);
+is-deeply col-vals(
+    $c.with-column(col('v').clip(2, 8).alias('c')), 'c'
+), [2, 5, 8, Any], 'clip 截断到区间并保留 NULL';
+
+ok dies({ col('x').mask(:keep-left(-1)) }), 'mask 拒绝负的 keep-left';
+ok dies({ col('x').map-values({}) }), 'map-values 拒绝空映射';
+ok dies({ col('x').clip(8, 2) }), 'clip 拒绝下界大于上界';
+ok dies({ col('x').to-date('') }), 'to-date 拒绝空格式';
+ok dies({ col('x').try-cast('INT; DROP TABLE t') }), 'try-cast 拒绝非法类型名';
