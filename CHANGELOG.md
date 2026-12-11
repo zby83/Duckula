@@ -1,5 +1,38 @@
 # 变更记录
 
+## 2.4.0（2026-12-11）
+
+**D4 API 缺口补齐：造表与特征工程（对标 pandas）。**
+
+新增 `lib/Duckula/Feature.rakumod`（纯 SQL 构件层，只拼字符串、不引用
+`Frame` 类型）与一批 `Frame` / `LazyFrame` / `Session` / `Series` 方法：
+
+- `Session.frame(@names, @rows, :%types)` / `frame(@hash-rows, :%types)`：
+  从 Raku 值造表，逐格 `CAST`；哈希行列序按 `keys.sort`，缺键补 NULL；
+  Raku 的 `[[1,'x'],[2,'y']]` 是平坦列表，元素数能整除列数时自动 `rotor`
+  切行，否则报错而不是猜；
+- `Frame.get-dummies` / `LazyFrame.get-dummies`：独热编码，`:prefix` /
+  `:sep` / `:drop-first` / `:dummy-na`（`dummy-na` 无论有无 NULL 都加
+  `<col>_nan`，与 pandas 一致）；
+- `cut` / `qcut`：等宽分箱与等频分箱。等宽时第一箱强制左闭（否则
+  `:bins(4)` 会丢掉最小值）；`qcut` 分位点重合时按 pandas 口径报错，不
+  静默少切几箱；
+- `interpolate`：线性插值，窗口函数 `last_value … IGNORE NULLS` +
+  `first_value … IGNORE NULLS` 求两侧锚点，前导/尾随 NULL 不补（pandas
+  默认）；`:order-by` 指定推进顺序；
+- `transpose`：首列 `index` 装原列名，其余列名是行号，值统一转字符串；
+  默认 `:max-rows(1000)`，超限报错；
+- `Frame.nunique`：每列去重计数，默认不计 NULL；
+- `Frame.assign`：`assign(c => 7)`、`assign(('c' => Expr))` 或 Callable
+  都收；同名覆盖；
+- `Frame.to-markdown`：Markdown 表格，数字列右对齐，NULL 是空格子；
+- `Series.factorize`：返回 `codes` / `uniques`，`codes` 为 0 起的首现序号，
+  `:sort` 先按值排序，NULL → -1。
+
+eager / lazy 两条路径行为一致；`t/51-v240-features.rakutest` 55 项回归。
+新增 `docs/GAP-ANALYSIS.md`（与 pandas / Polars 的差距审计，§10 记本次收口），
+COOKBOOK 新增 §15（98 个可执行代码块）。
+
 ## 2.3.0（2026-12-08）
 
 **声明式清洗流水线 `clean`（对标 etlite 的 `clean --trim/--cast/...`）。**

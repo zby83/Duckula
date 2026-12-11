@@ -3,7 +3,7 @@
 #
 #   raku tools/check-cookbook.raku
 #
-# 期望结尾：blocks: 92  ok: 92  fail: 0
+# 期望结尾：blocks: 98  ok: 98  fail: 0
 #
 # 做法：先在一个临时目录里造好书里用到的夹具（orders.csv / cities.csv /
 # 以及由它们导出的 parquet / json / xlsx / arrow），再把每个块套上 import

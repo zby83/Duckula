@@ -7,6 +7,16 @@
 
 ## 0. 一句话现状
 
+> **更新（2026-12-11，v2.4.0）**：本文正文停在 1.0.0，之后的版本以
+> `CHANGELOG.md` 为准。当前状态：**64 个测试文件、2211 项断言、0 失败**
+> （Windows 87.9 s；`tools/run-tests.raku`）；`lib/` 40 个模块。1.1.0 起
+> 加了 SQLite 直读直写（§8.71），2.0.0 修正其边界，2.1.0 补日期函数，
+> 2.2.0 加 `Expr` 清洗函数与宏/UDF 注册，2.3.0 加声明式清洗流水线
+> `clean`，2.4.0 补齐 D4 的 API 缺口（造表 / 独热 / 分箱 / 插值 / 转置 /
+> `assign` / `to-markdown` / `factorize`，§8.72），并新增
+> `docs/GAP-ANALYSIS.md`（与 pandas / Polars 的差距审计）。ARCHITECTURE 现有
+> 最后一节是 §8.72，下一节编号 §8.73。
+
 `C:\Users\Administrator\duckula` 在 **v1.0.0**，工作区干净、与
 `origin/master` 一致，全套测试 **59 文件 2024 项 0 失败**。
 0.49.0 修完 P0（十组静默错误），0.50.0 修完 P1（生命周期 / 沙箱 / join /

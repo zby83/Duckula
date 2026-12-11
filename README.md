@@ -485,6 +485,21 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 
 ## 状态
 
+- **v2.4.0**：D4 API 缺口补齐——`Session.frame` 从 Raku 值造表；
+  `get-dummies` / `cut` / `qcut` / `interpolate` / `transpose` / `nunique` /
+  `assign` / `to-markdown` 与 `Series.factorize`。等宽分箱第一箱左闭、
+  `qcut` 分位点重合时报错、`transpose` 默认限 1000 行，三处都对齐
+  pandas 的实际行为而不是「看起来对」。eager / lazy 双路径；
+  `t/51-v240-features.rakutest` 55 项。新增 `docs/GAP-ANALYSIS.md` 记录与
+  pandas / Polars 的差距审计（含「不做什么」及理由）。
+
+- **v2.3.0**：声明式清洗流水线 `clean`——`:trim` / `:cast` / `:coalesce` /
+  `:rename` / `:drop-cols` / `:drop-null` / `:dedup` 一次串成**一条** SQL，
+  固定顺序生效；`t/50` 起持续扩回归。
+
+- **v2.2.0**：`Expr` 级数据清洗函数（文本归一、全角转半角等）与宏 /
+  注册表函数（UDF）支持，三条路径（eager / lazy / Series）行为一致。
+
 - **v2.1.0**：`Duckula::Expr` 新增 `year` / `month` / `day` / `age`——
   `col('出生日期').year.alias('出生年')`、`col('出生日期').age.alias('年龄')`；
   SQLite 的 `TEXT` 日期自动转 `DATE`。
@@ -1192,7 +1207,9 @@ rakupp 上装不上，不在支持范围（验证只在 Windows / WSL 两个 Moa
   §8.x 按版本记录每个决策与实测数字
 - [HANDOFF.md](HANDOFF.md) —— 接手说明：现状、待办、环境与验证命令
 - [COOKBOOK.md](COOKBOOK.md) —— 场景手册：想干一件事时该写什么，
-  87 个代码块全部实跑过（场景 → 可抄代码 → 关键点 / 坑 / 边界）
+  98 个代码块全部实跑过（场景 → 可抄代码 → 关键点 / 坑 / 边界）
+- [docs/GAP-ANALYSIS.md](docs/GAP-ANALYSIS.md) —— 与 pandas / Polars 的差距
+  审计：逐模块核对源码，含 API 缺口清单与补齐优先级
 
 ## 家族
 

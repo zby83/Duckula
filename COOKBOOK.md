@@ -1,10 +1,10 @@
 # Duckula Cookbook
 
-适用版本：**0.53.0**
+适用版本：**2.4.0**
 
 这本 cookbook 不讲 Raku 语言教程，只讲**具体想干一件事时怎么写**。每个配方都按「场景 → 直接可抄的代码 → 关键点 / 坑 / 边界」组织。
 
-真值仍以 [README.md](README.md) / [ARCHITECTURE.md](ARCHITECTURE.md) 为准；本书只是把它们翻译成日常用法。所有示例都在 Duckula 0.53.0 + DuckDB 2.0 上实跑过，输出就是书上写的样子 —— 想重跑：`raku tools/check-cookbook.raku`（会把下面 92 个代码块逐个执行）。
+真值仍以 [README.md](README.md) / [ARCHITECTURE.md](ARCHITECTURE.md) 为准；本书只是把它们翻译成日常用法。所有示例都在 Duckula 0.53.0 + DuckDB 2.0 上实跑过，输出就是书上写的样子 —— 想重跑：`raku tools/check-cookbook.raku`（会把下面 98 个代码块逐个执行）。
 
 本书用一张小表贯穿到底，放在 `orders.csv`：
 
@@ -84,7 +84,8 @@ Duckula 的 API 里只有五种东西。**先认对对象，再查方法**，能
 - [12. 写出去](#12-写出去)
 - [13. 直接写 SQL 与 LazyFrame](#13-直接写-sql-与-lazyframe)
 - [14. 常见坑与排错](#14-常见坑与排错)
-- [15. 速查表](#15-速查表)
+- [15. 造表与特征工程（v2.4.0）](#15-造表与特征工程v240)
+- [16. 速查表](#16-速查表)
 
 ---
 
@@ -1647,7 +1648,79 @@ $d.detach-sqlite('k');
 | `cast('city' => 'BIGINT')` 建的时候不报错 | 类型转换是**求值期**校验 | 建完立刻 `.rows` 或 `.elems` 试一下 |
 | 大整数从 Excel 读回来差 1 | xlsx 数值是 IEEE double | 超过 2^53 的整数走 CSV/Parquet |
 
-## 15. 速查表
+## 15. 造表与特征工程（v2.4.0）
+
+这一节对应 pandas 的 `DataFrame(...)` / `get_dummies` / `cut` / `qcut` /
+`interpolate` / `assign` / `T` / `nunique` / `to_markdown` / `factorize`。
+eager 与 `lazy` 两条路径都有同样方法，下面只演示 eager。
+
+### 15.1 从 Raku 值造一张表
+
+```raku
+my $f = $d.frame(
+    [{ city => '北京', amount => 120.5 },
+     { city => '上海', amount => 80 },
+     { city => '广州', amount => 60 }]
+);
+say $f.shape;   # (3 2)
+```
+
+也可以用「列名 + 行」：`$d.frame(<a b>, ([1, 'x'], [2, 'y']))` —— 注意
+`[[1,'x'],[2,'y']]` 在 Raku 里是**平坦**的，嵌套要写 `([1,'x'],)`。
+
+### 15.2 独热编码
+
+```raku
+my $X = $df.get-dummies('city', :prefix<city>);
+say $X.names.List;   # 原列在前，独热列按取值排序追加
+say $X.column('city_北京').to-list;
+```
+
+### 15.3 分箱
+
+```raku
+my $b = $df.cut('amount', :bins(3), :labels(<低 中 高>), :name<档位>);
+say $b.column('档位').to-list;   # (低 低 高 中 ... )，NULL 仍是 Any
+```
+
+`qcut(:q(4))` 是按分位点切；分位点重合（列里不同值不够）时会报错，和
+pandas 的 “Bin edges must be unique” 一致。
+
+### 15.4 插值与按名加列
+
+```raku
+my $filled = $df.interpolate('amount');          # 中间的空洞线性补上
+my $scaled = $df.assign(('double' => col('amount') * 2));
+say $scaled.column('double').to-list;
+```
+
+`assign` 的值可以是标量、`Expr`，或 `-> $fr { ... }` 形式的 Callable；
+同名会覆盖原列。
+
+### 15.5 转置、去重计数与 Markdown
+
+```raku
+say $df.nunique;                                  # {city => 4, amount => 9, ...}
+say $df.head(3).to-markdown;                      # 直接贴进 issue
+say $df.head(4).transpose.names.List;             # (index 0 1 2 3)
+```
+
+`transpose` 的列名固定是 `index` + 行号，值统一转成字符串；行数超过
+`:max-rows` 会报错，避免不知不觉把大表转成一个宽到没法看的帧。
+
+### 15.6 类目编码
+
+```raku
+my $fac = $df.column('city').factorize;
+say $fac<codes>;      # (0 1 2 1 0 ...)
+say $fac<uniques>;    # (北京 上海 广州)
+```
+
+`factorize(:sort)` 先按值排序再编号；NULL 的 code 是 `-1`。
+
+---
+
+## 16. 速查表
 
 **入口**
 

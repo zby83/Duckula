@@ -4153,6 +4153,118 @@ pandas 的 `pivot_table(index=..., columns=[...], values=...)` 这种多键透�
 
 回归：`t/59-sqlite.rakutest` 45 项（Windows）/49 项（Linux）。
 
+## 8.72 造表与特征工程（v2.4.0）
+
+> 代码：`lib/Duckula/Feature.rakumod`（纯 SQL 构件层）、`Frame` / `LazyFrame`
+> / `Session` / `Series` 的对应方法。回归：`t/51-v240-features.rakutest` 55 项。
+
+这一批 API 对应 pandas 的 `DataFrame(...)` / `get_dummies` / `cut` / `qcut` /
+`interpolate` / `assign` / `T` / `nunique` / `to_markdown` / `factorize`。
+共同设计原则：**能变成一条 SQL 的就不在 Raku 里算**，且 eager 与 lazy 共用
+同一批 SQL 构件。
+
+### 8.72.1 为什么单独一层 `Duckula::Feature`
+
+`Feature.rakumod` 只 import `Duckula::SQL` / `Duckula::Clean` / `Duckula::Dtype`，
+**不引用 `Duckula::Frame` 类型**。原因是一次真实的 Rakudo 编译事故：
+在 `LazyFrame` 里把返回类型标注成 `--> Duckula::Frame`，而 `LazyFrame` 刻意
+不 `use Duckula::Frame`（循环依赖），Rakudo 2026.11 的 resolver 不报「未声明
+类型」，而是崩在 `walk-scopes`，只给 `Cannot unbox a type object (Nil)`，没有
+行号。纯字符串层从根上避开这类跨模块前向引用。
+
+构件清单：`values-sql`（从 Raku 值造 `VALUES`，逐格 `CAST`）、`dummy-items`、
+`cut-cases`、`equal-width-edges`、`qcut-edges`、`interp-expr`、`infer-type`。
+它们都返回 SQL 片段，由 `Frame` 包成 `derived`，由 `LazyFrame` 包成
+`plan-project`（确需数据时先 `!rendered-src` 把计划渲染成 SQL）。
+
+### 8.72.2 从 Raku 值造表
+
+`Session.frame` 用 `values-sql` 生成 `SELECT CAST(...) AS ... FROM (VALUES ...)`：
+
+- 列类型按「第一个非空值」推断（`infer-type`）：Bool → `BOOLEAN`、Int →
+  `BIGINT`、Rat/Num → `DOUBLE`、Date/DateTime → `DATE`/`TIMESTAMP`，其余
+  `VARCHAR`；`:types` 可逐列覆盖（接受 `:types(a => 'INTEGER')` 与
+  `:types{a => 'INTEGER'}` 两种写法）；
+- 每格显式 `CAST`：DuckDB 对 `VALUES` 的类型推断按行合并，一行 `1` 一行
+  `'x'` 会直接报错，显式 cast 把错误定位到具体那一格；
+- 空行数据用 `WHERE 1 = 0` 造带类型的空表；
+- **Raku 的数组字面量不嵌套**：`[[1,'x'],[2,'y']]` 实际是 4 个标量。当元素
+  数能被列数整除时自动 `rotor`；否则报
+  `frame: N values for M columns; rows must be a list of rows`，不猜。
+
+### 8.72.3 分箱的两个语义决定
+
+1. **等宽分箱第一箱强制左闭**（`:bins` 为 Int 时忽略 `:include-lowest`）。
+   分箱边是 `min + k*(max-min)/n`，若按 `(lo, hi]` 约定，最小值恰好落在
+   第一箱左端之外，`cut(:bins(4))` 会悄悄丢一行 —— pandas 用「左边界再减
+   0.1%」绕开，我们直接让第一箱左闭。
+2. **`qcut` 分位点重合时报错**。`quantile_cont` 在重复值多的列上会返回重复
+   边界；静默去重会让调用方以为切了 `q` 箱，实际只有两三箱。按 pandas 的
+   `Bin edges must be unique` 口径直接报错。
+
+NULL 值不进任何箱（结果为 NULL），与 SQL 的 `CASE` 语义一致。
+
+### 8.72.4 插值：两个方向各一次窗口
+
+`interp-expr` 用 4 个窗口函数求「左右锚点」：
+
+```
+pv = last_value(c  IGNORE NULLS) OVER (ORDER BY pos ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+pi = last_value(CASE WHEN c IS NOT NULL THEN pos END IGNORE NULLS) OVER (同前)
+nv = first_value(c  IGNORE NULLS) OVER (ORDER BY pos ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)
+ni = first_value(CASE WHEN c IS NOT NULL THEN pos END IGNORE NULLS) OVER (同前)
+```
+
+结果 `pv + (nv - pv) * (pos - pi) / (ni - pi)`。关键点：
+
+- `IGNORE NULLS` 是 DuckDB 的窗口修饰符，`last_value` / `first_value` 都支持
+  （`t/51` 有一项专门验证它没退化成普通 last/first）；
+- 同一行不会既是 `pi` 又是 `ni`，分母不为 0；
+- 前导 / 尾随 NULL 没有单侧锚点 → `pi IS NULL OR ni IS NULL` → NULL，
+  也就是 **pandas 默认的 `limit_direction='forward'`**（只补中间空洞）；
+- 结果 `::DOUBLE`，整数列插完变浮点（pandas 同样会升类型）；
+- 行序用 `row_number() OVER (ORDER BY order-by)` 显式物化，或
+  `row_number() OVER ()` 取当前行序 —— 避免依赖 DuckDB 的物理顺序。
+
+### 8.72.5 `transpose` 的边界
+
+转置在 SQL 里是「把列名与行值互换」，列数变成行数，行数变成列数。实现：
+先物化前 `max-rows` 行（默认 1000），每列一个 `VALUES` 子查询拼成
+`UNION ALL`，首列 `index` 装原列名，其余列名是 `0..n-1`，所有值统一
+转 `VARCHAR`（一行里原本可能既有数字又有字符串）。
+
+默认上限 1000 行：转置是唯一一个「行数直接变成列宽」的算子，10 万行的表
+转出来就是 10 万列，DuckDB 会先崩。超限报错并提示先 `head(n)`。
+
+### 8.72.6 `assign` 的参数形态
+
+`assign(c => 7)` 在 Raku 里 `c => 7` 是**具名参数**，会被 `*%extra` 吃掉，
+所以签名是 `multi method assign(*@pairs, *%named)`，把 `%named.kv` 也当列；
+这样 `assign(c => 7)` 与 `assign(('c' => 7))` 都能用（对应 pandas 的
+`df.assign(**kwargs)`）。值支持三种：
+
+- 标量：`sql-literal` 成常量列；
+- `Duckula::Expr`：直接 `.alias($name)` 进 `with-columns`；
+- `Callable`：`$v(self)` 拿到整帧，返回值再按前两种处理（pandas 的
+  `lambda df: ...` 习惯）。
+
+同名即覆盖（`with-columns` 的既有语义）。
+
+### 8.72.7 `factorize` 为什么在 Raku 侧算
+
+DuckDB 的 `dense_rank()` 能给 1 起的编号，但**拿不到「首现顺序」**（没有
+rowid），而 pandas 的 `factorize` 默认就是首现顺序。所以 `codes` 在 Raku
+侧一遍扫描得到：`uniques` 按首现入表，`codes` 用哈希查。1M 行的
+`to-list` 本来就慢（§8.62），这个 API 的适用场景是中小表；`:sort` 时先
+`sort` uniques 再重映射。
+
+### 8.72.8 回归与文档
+
+`t/51-v240-features.rakutest` 55 项，eager / lazy 每条主路径都比对一次；
+错误路径（未知列、非数值列、列名撞车、超行数上限、不可整除的行数据）各有
+断言。COOKBOOK 新增 §15（6 个可执行示例，`tools/check-cookbook.raku`
+覆盖到 98 块）；差距审计见 `docs/GAP-ANALYSIS.md`。
+
 ## 9. SQL 入口与混合查询
 
 > 现状（v0.3.0）：9.1–9.4 已全部落地，见 `lib/Duckula/Session.rakumod`（`duckula.sql` /
