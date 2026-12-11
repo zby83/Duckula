@@ -419,6 +419,46 @@ class Duckula::Series does Iterable {
         );
     }
 
+    #| 因子化：把取值映射成 0..k-1 的整数码（pandas `Series.factorize`）。
+    #|
+    #| 返回 `%(codes => List, uniques => List)`。`codes` 与 Series 同序，
+    #| NULL 给 -1；`uniques` 默认按**首次出现**的顺序（pandas 默认），
+    #| `:sort` 改成按值升序、codes 跟着重映射。
+    #|
+    #| 类别个数小、行数大时值得先 `$s.value-counts` 看基数；这里为了拿到
+    #| 「首次出现」的顺序，走的是 Raku 侧一遍扫描而不是 SQL（DuckDB 没有
+    #| `rowid`，纯 SQL 拿不到稳定首现序）。
+    method factorize(Bool :$sort = False --> Hash) {
+        my @vals = self.to-list;
+        my @uniques;
+        my %code;
+        my @raw;
+
+        for @vals -> $v {
+            unless $v.defined {
+                @raw.push: -1;
+                next;
+            }
+            my Str $key = $v.Str;
+            unless %code{$key}:exists {
+                %code{$key} = @uniques.elems;
+                @uniques.push: $v;
+            }
+            @raw.push: %code{$key};
+        }
+
+        return %(codes => @raw.List, uniques => @uniques.List) unless $sort;
+
+        my @order = @uniques.pairs.sort({ $^a.value cmp $^b.value })
+                            .map({ $_.key }).List;
+        my %remap;
+        for @order.kv -> $new, $old { %remap{$old} = $new }
+        %(
+            codes   => @raw.map({ $_ < 0 ?? -1 !! %remap{$_} }).List,
+            uniques => @order.map({ @uniques[$_] }).List,
+        );
+    }
+
     #| 排序。默认升序，`:desc` 反序。NULL 的位置交给 DuckDB。
     method sort(Bool :$desc = False --> Duckula::Series) {
         self!source-frame.sort-values($!name, :$desc).column($!name);

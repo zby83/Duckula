@@ -1,0 +1,182 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+# v2.4.0 的 D4 缺口补齐（ARCHITECTURE §8.72）。
+#
+# 这批 API 的共同点是「SQL 里能写、但以前要靠用户手搓 SQL」：造表、
+# 独热编码、分箱、插值、转置、按列去重计数、按名赋列、Markdown 渲染。
+# 每条都同时钉 eager 与 lazy 两条路径，避免只修了半边。
+
+plan 55;
+
+my $d = duckula;
+my $tmp = $*TMPDIR.add("duckula-v240-{$*PID}");
+$tmp.mkdir unless $tmp.e;
+
+END { $tmp.dir.grep(*.f)>>.unlink; $tmp.rmdir if $tmp.e }
+
+# 断言抛 Duckula::X::Frame 且消息含关键片段。
+sub dies-frame(&code, Str:D $needle --> Bool) {
+    my Bool $hit = False;
+    {
+        code();
+        CATCH { default { $hit = ($_ ~~ Duckula::X::Frame) && .message.contains($needle) } }
+    }
+    $hit;
+}
+
+# 一张带 NULL 的小表，后面反复用。
+my $f = $d.frame(
+    <id city price>,
+    [[1, 'bj', 10.5], [2, 'sh', Any], [3, 'bj', 30.0], [4, 'gz', 40.0]]
+);
+
+# ---------- 1. Session.frame：从值造表 ----------
+is $f.shape.List, (4, 3), 'frame：列名 + 行 → 4 行 3 列';
+is-deeply $f.column('id').to-list, (1, 2, 3, 4), 'frame：整数列整型进整型出';
+is-deeply $f.column('price').to-list, (10.5e0, Any, 30e0, 40e0), 'frame：NULL 进 Any 出';
+ok $f.schema{'price'} ~~ Duckula::Dtype, 'schema 给 Duckula::Dtype';
+
+# 哈希行：列序按 keys.sort，缺的键补 NULL。
+my $h = $d.frame([{ b => 'x', a => 1 }, { a => 2 }]);
+is-deeply $h.names.List, <a b>, 'frame(哈希行)：列序按 keys.sort';
+is-deeply $h.rows.List, ([1, 'x'], [2, Any]), 'frame(哈希行)：缺键补 NULL';
+
+# Raku 的 [[1,'x'],[2,'y']] 是平坦的；不能整除时明确报错。
+my $flat = $d.frame(<a b>, [1, 'x', 2, 'y']);
+is-deeply $flat.rows.List, ([1, 'x'], [2, 'y']), 'frame：平坦标量列表自动 rotor 切行';
+ok dies-frame({ $d.frame(<a b>, [1, 2, 3]) }, 'list of rows'),
+    'frame：值数不能整除列数时报错，不猜';
+
+# ---------- 2. get-dummies ----------
+my $dm = $f.get-dummies('city');
+is-deeply $dm.names.List, <id price city_bj city_gz city_sh>,
+    'get-dummies：独热列按取值排序（bj gz sh）';
+is-deeply $dm.column('city_sh').to-list, (0, 1, 0, 0), 'get-dummies：命中为 1';
+is-deeply $dm.column('city_bj').to-list, (1, 0, 1, 0), 'get-dummies：非命中为 0';
+
+my $dm1 = $f.get-dummies('city', :drop-first);
+ok 'city_bj' ∉ $dm1.names.List, 'get-dummies：drop-first 丢掉第一个取值';
+
+my $dm2 = $f.get-dummies('city', :prefix<x>);
+ok 'x_bj' ∈ $dm2.names.List, 'get-dummies：prefix 生效';
+
+my $dm3 = $f.get-dummies('price', :dummy-na);
+ok 'price_nan' ∈ $dm3.names.List, 'get-dummies：dummy-na 给 NULL 补一列';
+is-deeply $dm3.column('price_nan').to-list, (0, 1, 0, 0), 'get-dummies：dummy-na 列只在 NULL 行是 1';
+
+my $dm4 = $f.get-dummies('city', :dummy-na);
+is-deeply $dm4.column('city_nan').to-list, (0, 0, 0, 0),
+    'get-dummies：没有 NULL 时 dummy-na 列仍然存在（pandas 语义，全 0）';
+
+ok dies-frame({ $f.get-dummies('nope') }, 'unknown column'),
+    'get-dummies：未知列报错';
+
+# lazy 与 eager 逐格一致。
+is-deeply $f.lazy.get-dummies('city').collect.rows.List, $dm.rows.List,
+    'get-dummies：lazy 与 eager 一致';
+
+# ---------- 3. cut / qcut ----------
+my $c = $f.cut('price', :bins(3));
+is $c.names.List.elems, 4, 'cut：默认列名 price_bin';
+is-deeply $c.column('price_bin').to-list.skip(0).List[1], Any,
+    'cut：NULL 值没有箱（Any）';
+
+my $cl = $f.cut('price', :bins(3), :labels<lo mid hi>);
+is-deeply $cl.column('price_bin').to-list, (<lo>, Any, <mid>, <hi>),
+    'cut：labels 覆盖区间文本';
+is-deeply $cl.column('price_bin').to-list[0], 'lo', 'cut：最小值落在第一箱';
+
+my $cn = $f.cut('price', :bins(2), :name<band>);
+ok 'band' ∈ $cn.names.List, 'cut：name 改输出列名';
+
+ok dies-frame({ $f.cut('city', :bins(2)) }, 'numeric column'),
+    'cut：非数值列报错';
+ok dies-frame({ $f.cut('price', :bins(0)) }, 'bins'),
+    'cut：bins 必须 ≥ 1';
+
+my $q = $f.qcut('price', :q(2));
+is $q.names.List.elems, 4, 'qcut：默认列名 price_qbin';
+is-deeply $q.column('price_qbin').to-list, ('[10.5, 30]', Any, '[10.5, 30]', '(30, 40]'),
+    'qcut：按分位数切两箱';
+
+ok dies-frame({ $f.qcut('price', :q(2), :name<price>) }, 'already exists'),
+    'qcut：输出列名撞车时报错';
+
+# ---------- 4. interpolate ----------
+my $i = $f.interpolate('price');
+is-deeply $i.column('price').to-list, (10.5e0, 20.25e0, 30e0, 40e0),
+    'interpolate：按行序线性插值';
+ok $i.names.List.elems == 3, 'interpolate：不新增列';
+
+my $ord = $d.frame(<t v>, [[2, 20.0], [1, 10.0], [3, Any], [4, 40.0]]);
+is-deeply $ord.interpolate('v', :order-by<t>).column('v').to-list,
+    (10e0, 20e0, 30e0, 40e0), 'interpolate：order-by 先排序再插值';
+
+ok dies-frame({ $f.interpolate('city') }, 'not numeric'),
+    'interpolate：非数值列报错';
+
+# ---------- 5. transpose ----------
+my $t = $f.transpose;
+is-deeply $t.names.List.map(*.Str), <index 0 1 2 3>.map(*.Str), 'transpose：首列是 index，其余是行号';
+is-deeply $t.column('index').to-list, <id city price>,
+    'transpose：index 列装原列名';
+
+ok dies-frame({ $f.transpose(:max-rows(2)) }, 'max-rows'),
+    'transpose：超出行数上限报错';
+
+# ---------- 6. nunique ----------
+is-deeply $f.nunique.List.sort, %(city => 3, id => 4, price => 3).sort.List,
+    'nunique：默认不计 NULL';
+is-deeply $f.nunique(:!dropna).List.sort, %(city => 3, id => 4, price => 4).sort.List,
+    'nunique：dropna=False 把 NULL 也算一个值';
+
+# ---------- 7. assign ----------
+my $a1 = $f.assign(c => 7);
+is-deeply $a1.column('c').to-list, (7, 7, 7, 7), 'assign：标量广播成新列';
+
+my $a2 = $f.assign(('d' => col('price') * 2));
+is-deeply $a2.column('d').to-list, (21e0, Any, 60e0, 80e0),
+    'assign：Expr 值逐行计算';
+
+my $a3 = $f.assign(('e' => -> $fr { $fr.rows.elems }));
+is $a3.column('e').to-list[0], 4, 'assign：Callable 收到整帧';
+
+my $a4 = $f.assign(c => 7).assign(('c' => col('c') + 1));
+is-deeply $a4.column('c').to-list, (8, 8, 8, 8), 'assign：同名覆盖';
+
+ok dies-frame({ $f.assign() }, 'no columns'),
+    'assign：不给列时报错';
+
+# ---------- 8. to-markdown ----------
+my Str $md = $f.to-markdown;
+ok $md.contains('| id | city | price |'), 'to-markdown：表头';
+ok $md.contains('| ---: | --- | ---: |'), 'to-markdown：数字列右对齐';
+ok $md.contains('| 2 | sh |  |'), 'to-markdown：NULL 渲染成空格子';
+ok !$f.to-markdown(:limit(2)).contains('| 3 |'),
+    'to-markdown：limit 只渲染前 n 行';
+
+# ---------- 9. Series.factorize ----------
+my $fac = $f.column('city').factorize;
+is-deeply $fac<codes>.List, (0, 1, 0, 2), 'factorize：首现顺序编号';
+is-deeply $fac<uniques>.List, <bj sh gz>, 'factorize：uniques 按首现排序';
+
+my $facs = $f.column('city').factorize(:sort);
+is-deeply $facs<codes>.List, (0, 2, 0, 1), 'factorize：sort 按值排序编号';
+is-deeply $facs<uniques>.List, <bj gz sh>, 'factorize：sort 的 uniques 也有序';
+
+# ---------- 10. lazy 侧的 cut / interpolate / assign ----------
+is-deeply $f.lazy.cut('price', :bins(2)).collect.column('price_bin').to-list,
+    $cn.column('band').to-list, 'cut：lazy 与 eager 一致';
+is-deeply $f.lazy.interpolate('price').collect.column('price').to-list,
+    (10.5e0, 20.25e0, 30e0, 40e0), 'interpolate：lazy 与 eager 一致';
+is-deeply $f.lazy.assign(c => 1).collect.column('c').to-list, (1, 1, 1, 1),
+    'assign：lazy 与 eager 一致';
+is-deeply $f.lazy.transpose.names.List.map(*.Str), $t.names.List.map(*.Str),
+    'transpose：lazy 与 eager 列一致';
+is-deeply $f.lazy.nunique.List.sort, $f.nunique.List.sort,
+    'nunique：lazy 与 eager 一致';
+
+done-testing;

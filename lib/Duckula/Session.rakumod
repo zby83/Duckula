@@ -6,6 +6,7 @@ use Duckula::Frame;
 use Duckula::LazyFrame;
 use Duckula::Plan;
 use Duckula::Clean;
+use Duckula::Feature;
 use Duckula::Write;
 use Duckula::ArrowRead;
 use Duckula::IO;
@@ -193,6 +194,73 @@ class Duckula::Session {
         my $res = self.conn.query($text, |@args);
 
         Duckula::Frame.new(session => self, relation-sql => $relation, result => $res);
+    }
+
+    #| 声明类型表归一：`dtype(...)` 取 `sql-type`，其余当 DuckDB 类型名。
+    #|
+    #| 同时接受 `:types{a => 'BIGINT'}` 与 `:types(a => 'BIGINT')`（后者在
+    #| Raku 里是 List of Pair，顺手 `.hash`）。
+    method !declared-types($types --> Hash) {
+        my %out;
+        return %out unless $types.defined;
+        my %raw = $types ~~ Associative ?? $types.Hash !! $types.List.hash;
+        for %raw.kv -> $k, $v {
+            next unless $v.defined;
+            %out{$k.Str} = $v.^can('sql-type').elems ?? $v.sql-type !! $v.Str;
+        }
+        %out;
+    }
+
+    #| 从「列名 + 行」造一张 Frame（pandas 的 `pd.DataFrame(...)`）。
+    #|
+    #|   $d.frame(<a b>, [[1, 'x'], [2, 'y']]);
+    #|   $d.frame(<a b>, [[1, 'x']], :types(a => 'BIGINT'));
+    #|   $d.frame([{a => 1, b => 'x'}, {a => 2}]);   # 哈希行，缺的键补 NULL
+    #|
+    #| 列类型默认按每列**第一个非空值**推断；`%types` 可逐列覆盖。哈希行
+    #| 的列序按首次出现排序（`sort`），不依赖哈希遍历顺序。
+    multi method frame(Positional $names, Positional $rows, :$types --> Duckula::Frame) {
+        my @cols = $names.List.map({ $_.Str }).List;
+        die Duckula::X::Frame.new(reason => 'frame: empty column list')
+            unless @cols.elems;
+
+        my @raw = $rows.List;
+        my @data;
+
+        # Raku 把 `[[1,'x'],[2,'y']]` 拍平成 `[1,'x',2,'y']`（数组字面量
+        # 不嵌套）。用户几乎都会这么写，所以整片标量时按列数重新切块。
+        if @raw.elems && !@raw.grep({ $_ ~~ Positional }).elems {
+            if @raw.elems % @cols.elems {
+                die Duckula::X::Frame.new(
+                    reason => "frame: {@raw.elems} values for {@cols.elems} columns; "
+                            ~ "rows must be a list of rows"
+                );
+            }
+            for @raw.rotor(@cols.elems) -> $r { @data.push: $r.List }
+        } else {
+            @data = @raw.map({ $_.List }).List;
+        }
+
+        self.sql(values-sql(@cols, @data, types => self!declared-types($types)));
+    }
+
+    multi method frame(Positional $rows, :$types --> Duckula::Frame) {
+        my @rows = $rows.List;
+        my @cols;
+        my %seen;
+        for @rows -> $r {
+            next unless $r ~~ Associative;
+            for $r.keys.sort -> $k {
+                @cols.push: $k.Str unless %seen{$k}++;
+            }
+        }
+        my @data = @rows.map(-> $r {
+            @cols.map({
+                my $has = ($r ~~ Associative) && ($r{$_}:exists);
+                $has ?? $r{$_} !! Any;
+            }).List
+        }).List;
+        self.sql(values-sql(@cols, @data, types => self!declared-types($types)));
     }
 
     #| 扫一次文件，落到连接级临时表，返回指向该表的 Frame。

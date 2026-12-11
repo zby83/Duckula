@@ -2,6 +2,7 @@ use v6.d;
 use Duckula::SQL;
 use Duckula::Guard;
 use Duckula::Clean;
+use Duckula::Feature;
 use Duckula::Index;
 use Duckula::IndexLabels;
 use Duckula::Reshape;
@@ -1358,5 +1359,165 @@ class Duckula::LazyFrame {
         # 引用挂在计划树的 Source 节点上：派生 LazyFrame 共享同一份计划，
         # 只要还有任何一个活着，视图就不会被 drop-views 删掉。
         self!derive(plan-source($bound, |@args, :view-holder($!session.view-ref($view))));
+    }
+
+    #| 把当前计划渲染成可独立执行的 SQL（参数已固化），只给元数据查询用。
+    method !rendered-src(--> Str) {
+        my ($sql, $params) = self!compiled;
+        $params.elems ?? render-bindings($sql, $params.List) !! $sql;
+    }
+
+    #| 独热编码，语义见 `Frame.get-dummies`。
+    multi method get-dummies(*@cols, :$prefix, Str :$sep = '_',
+                             Bool :$drop-first = False, Bool :$dummy-na = False,
+                             *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'get-dummies');
+        my @names = self.names.List;
+        my @picked = flatten-args(@cols).List;
+        need-cols(@picked, @names, 'get-dummies');
+
+        my List $items = dummy-items(
+            $!session.conn, self!rendered-src, @names, @picked, :$prefix,
+            :$sep, :$drop-first, :$dummy-na,
+        );
+        self!derive(plan-project($!plan, :items($items)));
+    }
+
+    #| 分箱，语义见 `Frame.cut`。
+    method cut(Str:D $col, :$bins!, :$labels, Bool :$right = True,
+               Bool :$include-lowest = False, Str :$name,
+               *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'cut');
+        my @names = self.names.List;
+        need-cols(($col,), @names, 'cut');
+
+        my Str $out = $name.defined ?? $name !! $col ~ '_bin';
+        die Duckula::X::Frame.new(
+            reason => "cut: output column '$out' already exists"
+        ) if $out ∈ @names.Set;
+
+        my List $edges = self!bin-edges($col, $bins, 'cut');
+        # 等宽分箱时第一箱的边界就是实测最小值，必须收进来（同 eager）。
+        my Bool $inc = $bins ~~ Int ?? True !! $include-lowest;
+        my Str $cases = cut-cases($col, $edges, $labels, :$right,
+                                  :include-lowest($inc));
+
+        my @items = @names.map({ quote-ident($_) }).List;
+        @items.push: $cases ~ ' AS ' ~ quote-ident($out);
+        self!derive(plan-project($!plan, items => @items.List));
+    }
+
+    #| `cut` / `qcut` 共用的边界解析（与 Frame 的同名私有方法同逻辑）。
+    method !bin-edges(Str:D $col, $bins, Str:D $op --> List) {
+        if $bins ~~ Positional {
+            my List $edges = $bins.List;
+            return $edges if $edges.elems >= 2;
+            die Duckula::X::Frame.new(reason => "$op: :bins needs two edges");
+        }
+        die Duckula::X::Frame.new(reason => "$op: bad :bins") unless $bins ~~ Int;
+        my @mm = $!session.conn.query(
+            'SELECT min(' ~ quote-ident($col) ~ '), max(' ~ quote-ident($col)
+            ~ ') FROM (' ~ self!rendered-src ~ ') AS __duckula_bins'
+        ).arrays[0].List;
+        equal-width-edges(@mm[0], @mm[1], $bins.Int);
+    }
+
+    #| 等频分箱，语义见 `Frame.qcut`。
+    method qcut(Str:D $col, Int :$q = 4, :$labels, Str :$name,
+                *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'qcut');
+        my @names = self.names.List;
+        need-cols(($col,), @names, 'qcut');
+
+        my Str $out = $name.defined ?? $name !! $col ~ '_qbin';
+        die Duckula::X::Frame.new(
+            reason => "qcut: output column '$out' already exists"
+        ) if $out ∈ @names.Set;
+
+        my List $edges = qcut-edges($!session.conn, self!rendered-src, $col, $q);
+        my Str $cases = cut-cases($col, $edges, $labels, :include-lowest(True));
+
+        my @items = @names.map({ quote-ident($_) }).List;
+        @items.push: $cases ~ ' AS ' ~ quote-ident($out);
+        self!derive(plan-project($!plan, items => @items.List));
+    }
+
+    #| 线性插值，语义见 `Frame.interpolate`。
+    #|
+    #| 惰性路径靠 `self.sql`：把「加行号锚 → 窗口插值」整段写成一条引用
+    #| `self` 的查询，仍然只建视图、不执行。
+    multi method interpolate(*@cols, Str :$order-by, *%extra --> Duckula::LazyFrame) {
+        reject-named(%extra, 'interpolate');
+        my @names = self.names.List;
+        # 注意：LazyFrame 的 `.dtypes` 给的是 `Duckula::Dtype`（eager 给的是
+        # 原始 DuckDB 类型串），这里统一剥成类型串。
+        my %types;
+        for self.dtypes.kv -> $k, $v {
+            %types{$k} = $v.^can('sql-type').elems ?? $v.sql-type !! $v.Str;
+        }
+
+        my @picked = flatten-args(@cols).List;
+        my @target = @picked.elems ?? @picked
+                   !! @names.grep({ is-numeric-type(%types{$_}.Str) }).List;
+
+        my @bad = @target.grep({ !is-numeric-type(%types{$_}.Str) });
+        die Duckula::X::Frame.new(
+            reason => 'interpolate: not numeric: ' ~ @bad.join(', ')
+        ) if @bad.elems;
+
+        my Str $pos = private-name(@names, '__duckula_i');
+        my Str $qpos = quote-ident($pos);
+        my Str $pos-sql = 'row_number() OVER ()';
+
+        if $order-by.defined {
+            need-cols(($order-by,), @names, 'interpolate');
+            $pos-sql = 'row_number() OVER (ORDER BY ' ~ quote-ident($order-by) ~ ')';
+        }
+
+        my Set $fill = @target.Set;
+        my Str $items = @names.map({
+            $fill{$_}
+                ?? interp-expr($_, $qpos) ~ ' AS ' ~ quote-ident($_)
+                !! quote-ident($_)
+        }).join(', ');
+
+        self.sql(
+            'SELECT ' ~ $items ~ ' FROM (SELECT *, ' ~ $pos-sql ~ ' AS '
+            ~ $qpos ~ ' FROM self) AS __duckula_interp_src'
+        );
+    }
+
+    #| 按名字加/覆盖列，语义见 `Frame.assign`。
+    multi method assign(*@pairs, *%named --> Duckula::LazyFrame) {
+        my @all = @pairs.List;
+        for %named.kv -> $k, $v { @all.push: ($k => $v) }
+        die Duckula::X::Frame.new(reason => 'assign: no columns given')
+            unless @all.elems;
+
+        my @exprs = @all.map(-> $p {
+            my Str $name = $p.key.Str;
+            my $v = $p.value;
+            $v = $v(self) if $v ~~ Callable;
+            $v ~~ Duckula::Expr
+                ?? $v.alias($name)
+                !! Duckula::Expr.new(sql => sql-literal($v), columns => Set.new)
+                               .alias($name);
+        }).List;
+
+        self.with-columns(@exprs);
+    }
+
+    method transpose(Int :$max-rows = 1000) {
+        self.collect.transpose(:$max-rows);
+    }
+
+    #| 唯一值个数的汇总只有一行，这里直接 collect（见 `Frame.nunique`）。
+    method nunique(Bool :$dropna = True --> Hash) {
+        self.collect.nunique(:$dropna);
+    }
+
+    #| Markdown 预览取前 `:limit` 行，惰性路径先 collect。
+    method to-markdown(Int :$limit = 20 --> Str) {
+        self.collect.to-markdown(:$limit);
     }
 }

@@ -3,6 +3,7 @@ use Duckula::SQL;
 use Duckula::Guard;
 use Duckula::Clean;
 use Duckula::Decode;
+use Duckula::Feature;
 use Duckula::RowsView;
 use Duckula::Index;
 use Duckula::IndexLabels;
@@ -1781,6 +1782,381 @@ class Duckula::Frame {
     #| 一行」；这里还多出类型、近似唯一值数和空值率 —— 信息量更大。
     method describe(--> Duckula::Frame) {
         self.derived(describe-sql($!relation-sql));
+    }
+
+    # =================================================================
+    # 特征工程与矩阵化（v2.4.0）
+    # =================================================================
+
+    #| 独热编码（pandas 的 `get_dummies`）。
+    #|
+    #|   $df.get-dummies('city');
+    #|   $df.get-dummies('city', :prefix<C>);          # C_北京 / C_上海
+    #|   $df.get-dummies(<city color>, :drop-first);   # 每列去掉第一档
+    #|   $df.get-dummies(:dummy-na);                   # 给 NULL 补一列 city_nan
+    #|
+    #| 不给列名时对所有 VARCHAR 列编码，其余列原样带过。输出列序和 pandas
+    #| 一致：未编码的列在前（保持原序），哑变量列按「选中列顺序 + 取值升序」
+    #| 排在后面。
+    #|
+    #| 和 pandas 的两处差别：哑变量固定是 INTEGER 0/1（pandas 3.0 起是
+    #| bool）；生成的列名撞上已有列时**报错**而不是静默覆盖 —— 覆盖会让
+    #| 下游按名取列拿到错的那一列。
+    multi method get-dummies(*@cols, :$prefix, Str :$sep = '_',
+                             Bool :$drop-first = False, Bool :$dummy-na = False,
+                             *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'get-dummies');
+        my List $names = self.names;
+        my List $picked = flatten-args(@cols);
+
+        my List $sel;
+        if $picked.elems {
+            need-cols($picked, $names, 'get-dummies');
+            $sel = $picked;
+        } else {
+            my Hash $types = self.dtypes;
+            $sel = $names.grep({
+                my Str $t = $types{$_}.Str;
+                $t eq 'VARCHAR' || $t.starts-with('ENUM')
+            }).List;
+            die Duckula::X::Frame.new(
+                reason => 'get-dummies: no VARCHAR columns to encode; '
+                        ~ 'name the columns explicitly, e.g. .get-dummies(<a b>)'
+            ) unless $sel.elems;
+        }
+
+        self.derived(get-dummies-sql(
+            $!session.conn, $!relation-sql, $names, $sel, :$prefix,
+            :$sep, :$drop-first, :$dummy-na,
+        ));
+    }
+
+    #| 分箱（pandas 的 `cut`）：把一列数值切成若干区间，新增一列区间标签。
+    #|
+    #|   $df.cut('age', :bins(4));                 # 等宽 4 箱
+    #|   $df.cut('age', :bins([0, 18, 35, 60, 100]));
+    #|   $df.cut('age', :bins(2), :labels(<未成年 成年>));
+    #|   $df.cut('age', :bins(4), :name<年龄段>);
+    #|
+    #| 默认箱名是 `(lo, hi]`（右端闭，最大值落在最后一箱）。`right=False`
+    #| 改成左闭右开，并**额外**把最后一箱的右端也收成闭区间 —— 否则最大值
+    #| 会凭空变成 NULL（pandas 在这里就是丢的）。
+    #|
+    #| 返回的是「原列 + 一列分箱」的 Frame（不是 Series）：这样能直接接
+    #| `group-by` / `value-counts`；只要那一列就 `.column('age_bin')`。
+    method cut(Str:D $col, :$bins!, :$labels, Bool :$right = True,
+               Bool :$include-lowest = False, Str :$name,
+               *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'cut');
+        my List $names = self.names;
+        need-cols(($col,), $names, 'cut');
+
+        my Str $out = $name.defined ?? $name !! $col ~ '_bin';
+        die Duckula::X::Frame.new(
+            reason => "cut: output column '$out' already exists; pass :name to "
+                    ~ 'pick another one'
+        ) if $out ∈ $names.Set;
+
+        my List $edges = self!bin-edges($col, $bins, 'cut');
+        # 等宽分箱的边界是我们自己算的，最小值必须落在第一箱里 —— 不然
+        # `:bins(4)` 这种最常见的调用会悄悄丢掉最小值。pandas 靠「把左边界
+        # 再减 0.1%」达到同样效果，我们直接把第一箱改成左闭。
+        my Bool $inc = $bins ~~ Int ?? True !! $include-lowest;
+        my Str $cases = cut-cases($col, $edges, $labels,
+                                  :$right, :include-lowest($inc));
+        self.derived(
+            'SELECT ' ~ $names.map({ quote-ident($_) }).join(', ')
+            ~ ', ' ~ $cases ~ ' AS ' ~ quote-ident($out)
+            ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_cut'
+        );
+    }
+
+    #| 等频分箱（pandas 的 `qcut`）：按分位点切，每箱行数尽量相等。
+    #|
+    #|   $df.qcut('income', :q(4));            # 四分位
+    #|   $df.qcut('income', :q(10), :labels(1..10).map(*.Str));
+    #|
+    #| 分位点重复（同一取值占了多档）时相邻重复边会合并，等价于 pandas 的
+    #| `duplicates='drop'`。整列同一个值时无法分箱，直接报错。
+    method qcut(Str:D $col, Int :$q = 4, :$labels, Str :$name,
+                *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'qcut');
+        my List $names = self.names;
+        need-cols(($col,), $names, 'qcut');
+
+        my Str $out = $name.defined ?? $name !! $col ~ '_qbin';
+        die Duckula::X::Frame.new(
+            reason => "qcut: output column '$out' already exists; pass :name to "
+                    ~ 'pick another one'
+        ) if $out ∈ $names.Set;
+
+        my List $edges = qcut-edges($!session.conn, $!relation-sql, $col, $q);
+        # qcut 的边界就是实测分位点，第一箱必须把最小值收进来。
+        my Str $cases = cut-cases($col, $edges, $labels, :include-lowest(True));
+        self.derived(
+            'SELECT ' ~ $names.map({ quote-ident($_) }).join(', ')
+            ~ ', ' ~ $cases ~ ' AS ' ~ quote-ident($out)
+            ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_qcut'
+        );
+    }
+
+    #| `cut` / `qcut` 共用的边界解析。
+    method !bin-edges(Str:D $col, $bins, Str:D $op --> List) {
+        my List $names = self.names;
+
+        if $bins ~~ Positional {
+            my List $edges = $bins.List;
+            die Duckula::X::Frame.new(
+                reason => "$op: :bins needs at least two edges"
+            ) if $edges.elems < 2;
+            for 1 ..^ $edges.elems -> $i {
+                die Duckula::X::Frame.new(
+                    reason => "$op: :bins edges must increase strictly, but "
+                            ~ "{$edges[$i - 1]} >= {$edges[$i]}"
+                ) if $edges[$i] <= $edges[$i - 1];
+            }
+            return $edges;
+        }
+
+        die Duckula::X::Frame.new(
+            reason => "$op: :bins must be an Int (equal-width bins) or a list "
+                    ~ "of edges, got {$bins.^name}"
+        ) unless $bins ~~ Int;
+
+        my Hash $types = self.dtypes;
+        die Duckula::X::Frame.new(
+            reason => "$op: equal-width :bins needs a numeric column, but "
+                    ~ "'$col' is {$types{$col}}"
+        ) unless is-numeric-type($types{$col}.Str);
+
+        my @mm = $!session.conn.query(
+            'SELECT min(' ~ quote-ident($col) ~ '), max(' ~ quote-ident($col)
+            ~ ') FROM (' ~ $!relation-sql ~ ') AS __duckula_bins'
+        ).arrays[0].List;
+
+        die Duckula::X::Frame.new(
+            reason => "$op: column '$col' is empty or all NULL; no bins to cut"
+        ) unless @mm[0].defined && @mm[1].defined;
+
+        equal-width-edges(@mm[0], @mm[1], $bins.Int);
+    }
+
+    #| 线性插值（pandas 的 `df.interpolate(method='linear')`）。
+    #|
+    #|   $df.interpolate('price');                     # 所有数值列
+    #|   $df.interpolate(<price qty>);
+    #|   $df.interpolate('price', :order-by<ts>);      # 按 ts 的顺序插（ts 可数值或时间）
+    #|
+    #| 语义跟 pandas 的默认一致：只补**中间**的空洞，前导 / 尾随的 NULL 原地
+    #| 保留；结果列统一转成 DOUBLE（pandas 也把整数列插成浮点）。
+    #| 不给 `:order-by` 时按当前行序（有 `__duckula_seq` 用它，否则用扫描序）。
+    multi method interpolate(*@cols, Str :$order-by, *%extra --> Duckula::Frame) {
+        reject-named(%extra, 'interpolate');
+        my List $names = self.names;
+        my Hash $types = self.dtypes;
+        need-cols(($order-by,), $names, 'interpolate') if $order-by.defined;
+
+        my List $picked = flatten-args(@cols);
+        my List $target;
+        if $picked.elems {
+            need-cols($picked, $names, 'interpolate');
+            $target = $picked;
+        } else {
+            $target = $names.grep({ is-numeric-type($types{$_}.Str) }).List;
+            die Duckula::X::Frame.new(
+                reason => 'interpolate: no numeric columns; name them explicitly'
+            ) unless $target.elems;
+        }
+
+        # 注意：这里必须用 `.map` 而不是 `for $target -> $c`。
+        # 本版 Rakudo（2026.11）里 `my List $x = …` 之后的 `for $x -> $one`
+        # 只迭代一次、把整个 List 当成单个元素交出来（`.map` 正常）。
+        # 踩过一次：类型检查拿整个 List 去查类型表，静默通过。
+        $target.map(-> $c {
+            die Duckula::X::Frame.new(
+                reason => "interpolate: '$c' is {$types{$c}}, not numeric"
+            ) unless is-numeric-type($types{$c}.Str);
+        });
+
+        my Str $pos = private-name($names, '__duckula_i');
+        my Str $pos-sql;
+        if $order-by.defined {
+            my Str $ot = $types{$order-by}.Str;
+            $pos-sql = $ot ~~ /^ [ 'DATE' | 'TIMESTAMP' ] /
+                ?? 'CAST(epoch_ms(' ~ quote-ident($order-by) ~ ') AS DOUBLE)'
+                !! quote-ident($order-by);
+            die Duckula::X::Frame.new(
+                reason => "interpolate: :order-by '$order-by' must be numeric "
+                        ~ "or a date/timestamp, got $ot"
+            ) unless is-numeric-type($ot) || $ot ~~ /^ [ 'DATE' | 'TIMESTAMP' ] /;
+        } else {
+            my Str $anchor = $names.Set{'__duckula_seq'}
+                ?? 'ORDER BY ' ~ quote-ident('__duckula_seq') !! '';
+            $pos-sql = 'row_number() OVER (' ~ $anchor ~ ')';
+        }
+
+        my Set $fill = $target.Set;
+        my Str $quoted-pos = quote-ident($pos);
+        my @items = $names.map({
+            $fill{$_}
+                ?? interp-expr($_, $quoted-pos) ~ ' AS ' ~ quote-ident($_)
+                !! quote-ident($_)
+        }).List;
+
+        my Hash $meta = self.dtypes;
+        $target.map({ $meta{$_} = 'DOUBLE' });
+
+        self.derived(
+            'SELECT ' ~ @items.join(', ')
+            ~ ' FROM (SELECT *, ' ~ $pos-sql ~ ' AS ' ~ $quoted-pos
+            ~ ' FROM (' ~ $!relation-sql ~ ') AS __duckula_interp_src'
+            ~ ') AS __duckula_interp',
+            :dtype-meta($meta),
+        );
+    }
+
+    #| 行列互换（pandas 的 `df.T` / `transpose`）。
+    #|
+    #| 列名变成第一列 `index`，原来的行变成列；所有值统一成 VARCHAR ——
+    #| pandas 的 `transpose` 也是「一切都变 object」。
+    #|
+    #| 转置要把行数变成列数，**必须知道有多少行**，所以这里会物化数据。
+    #| 默认最多 1000 行，超了直接报错（真要转大表请先 `head`/`filter`）。
+    #| 惰性路径请先 `.collect`。
+    method transpose(Int :$max-rows = 1000 --> Duckula::Frame) {
+        my List $names = self.names;
+        my Int $cap = $max-rows >= 1 ?? $max-rows !! 1;
+        my List $rows = self.head($cap + 1).rows.List.map({ $_.List }).List;
+
+        die Duckula::X::Frame.new(
+            reason => "transpose: the frame has more than $cap rows; "
+                    ~ 'transpose materialises the data, so pick a smaller '
+                    ~ 'frame first (or raise :max-rows)'
+        ) if $rows.elems > $cap;
+
+        # 列标签优先用行索引列的真实值，没有索引就用 0..n-1。
+        my List $labels;
+        my Int $idx = $!row-index-col.defined
+            ?? $names.first($!row-index-col, :k) !! Nil;
+        if $idx.defined && $idx >= 0 {
+            $labels = $rows.map({ my $v = $_[$idx]; $v.defined ?? $v.Str !! 'NULL' }).List;
+        } else {
+            $labels = (0 ..^ $rows.elems).map(*.Str).List;
+        }
+
+        # 标签必须唯一：重复的列名之后取不到。
+        my %seen;
+        my @uniq = $labels.map(-> $l {
+            my Str $base = $l;
+            my Str $cand = $base;
+            my Int $k = 2;
+            $cand = $base ~ '_' ~ $k++ while %seen{$cand};
+            %seen{$cand} = True;
+            $cand;
+        }).List;
+
+        my List $cols = ('index', |@uniq).List;
+        # 行要摊平：('id', 1, 2, 3) —— 第二个元素如果是 List，values-sql 会
+        # 把它当成「一个格子」交给 sql-literal，渲成 "[1, 2, 3]"。
+        my List $out = $names.pairs.map(-> $p {
+            my Int $ci = $p.key;
+            ($p.value.Str,
+             |$rows.map({ my $v = $_[$ci]; $v.defined ?? $v !! Nil })).List
+        }).List;
+
+        my Hash $meta = $cols.map({ $_ => 'VARCHAR' }).Hash;
+        self.derived(values-sql($cols, $out, :types($meta)), :dtype-meta($meta));
+    }
+
+    #| 每列的唯一值个数（pandas 的 `df.nunique()`），返回 `列名 => 个数`。
+    #|
+    #|   $df.nunique;
+    #|   $df.nunique(:!dropna);     # NULL 也算一个「值」
+    #|
+    #| 计数在数据库里做完，只回一行。返回 Hash 而不是 Series：这是一张
+    #| 「每列一个数」的汇总，下一步通常是打印或断言，不是继续算。
+    method nunique(Bool :$dropna = True --> Hash) {
+        my List $names = self.names;
+        my @items = $names.map({
+            my Str $q = quote-ident($_);
+            my Str $agg = 'count(DISTINCT ' ~ $q ~ ')';
+            $agg = 'CAST(' ~ $agg ~ ' AS BIGINT) + CASE WHEN count(*) FILTER '
+                 ~ '(WHERE ' ~ $q ~ ' IS NULL) > 0 THEN 1 ELSE 0 END'
+                 unless $dropna;
+            'CAST(' ~ $agg ~ ' AS VARCHAR) AS ' ~ $q
+        }).List;
+
+        my List $row = $!session.conn.query(
+            'SELECT ' ~ @items.join(', ') ~ ' FROM (' ~ $!relation-sql
+            ~ ') AS __duckula_nunique'
+        ).arrays[0].List;
+
+        my %out;
+        for $names.kv -> $i, $n {
+            %out{$n.Str} = $row[$i].Int;
+        }
+        %out;
+    }
+
+    #| 按名字加/覆盖列（pandas 的 `assign`）。
+    #|
+    #|   $df.assign('double' => col('x') * 2);
+    #|   $df.assign('tag' => 'a', 'n' => 1);
+    #|   $df.assign(%( a => col('b') + 1 ));
+    #|
+    #| 值是 Expr 就按表达式算，是普通值就当一个常量（走 sql-literal）。
+    #| 覆盖已有列时保持原列序（同 `with-column`）。
+    multi method assign(*@pairs, *%named --> Duckula::Frame) {
+        # `assign(c => 7)` 在 Raku 里是**具名参数**，`assign(('c' => 7))` 才是
+        # 位置 Pair；两种都收（对应 pandas `df.assign(**kwargs)`）。
+        my @all = @pairs.List;
+        for %named.kv -> $k, $v { @all.push: ($k => $v) }
+        die Duckula::X::Frame.new(reason => 'assign: no columns given')
+            unless @all.elems;
+
+        my @exprs = @all.map(-> $p {
+            my Str $name = $p.key.Str;
+            my $v = $p.value;
+            $v = $v(self) if $v ~~ Callable;   # pandas 风格的 lambda df: ...
+            $v ~~ Duckula::Expr
+                ?? $v.alias($name)
+                !! Duckula::Expr.new(sql => sql-literal($v), columns => Set.new)
+                               .alias($name);
+        }).List;
+
+        self.with-columns(@exprs);
+    }
+
+    #| 渲染成 Markdown 表格（pandas 的 `to_markdown`），默认取前 20 行。
+    #|
+    #|   say $df.to-markdown;
+    #|   say $df.to-markdown(:limit(5));
+    #|
+    #| 数字列右对齐（分隔行写成 `---:`），其余左对齐；`|` 与换行会被转义，
+    #| 免得把表格撑破。要完整表格先 `.head(n)` 再给够 `:limit`。
+    method to-markdown(Int :$limit = 20 --> Str) {
+        my Int $n = $limit >= 0 ?? $limit !! 0;
+        my List $names = self.names;
+        my List $rows = $n ?? self.head($n).rows.List.map({ $_.List }).List !! ().List;
+
+        my sub cell($v --> Str) {
+            return '' unless $v.defined;
+            my Str $s = $v ~~ Bool ?? ($v ?? 'true' !! 'false') !! $v.Str;
+            $s.trans(['|' => '\|', "\n" => ' ', "\r" => '']).Str;
+        }
+
+        my @numeric = $names.map(-> $c {
+            my Int $i = $names.first($c, :k);
+            my @vals = $rows.map({ $_[$i] }).grep(*.defined).List;
+            @vals.elems && @vals.all ~~ Numeric;
+        }).List;
+
+        my Str $out = '| ' ~ $names.map({ cell($_) }).join(' | ') ~ " |\n";
+        $out ~= '| ' ~ @numeric.map({ $_ ?? '---:' !! '---' }).join(' | ') ~ " |\n";
+        $rows.map(-> $r {
+            $out ~= '| ' ~ $r.map({ cell($_) }).join(' | ') ~ " |\n";
+        });
+        $out;
     }
 
     # =================================================================
