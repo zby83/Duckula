@@ -1,0 +1,72 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+# groupby.head / groupby.nth 下推（v2.6.0）
+# 替代 groupby.apply 做"每组取前 N / 取第 i 行"的 N+1 路径。
+my $d = duckula;
+
+my @rows = (
+    [1, 1, 10], [1, 2, 20], [1, 3, 30],
+    [2, 4, 40], [2, 5, 50],
+    [3, 6, 60],
+);
+my $df = $d.frame(<grp id v>, @rows);
+
+plan 19;
+
+# ============ head：每组前 n 行（单条 SQL，QUALIFY） ============
+my $h1 = $df.group-by('grp').head(1, :order-by<id>);
+is $h1.rows.elems, 3, 'head(1) 每组一行，共 3 组';
+is-deeply $h1.rows.map(*[1]).sort.List, (1, 4, 6), 'head(1) 取每组最小的 id';
+my $h2 = $df.group-by('grp').head(2, :order-by<id>);
+is $h2.rows.elems, 5, 'head(2) 共 5 行（1 组只有 1 行）';
+is-deeply $h2.rows.map(*[1]).sort.List, (1, 2, 4, 5, 6), 'head(2) 取每组最小两个 id';
+ok $h2.relation-sql.contains('QUALIFY'), 'head 走单条 QUALIFY SQL';
+ok $h2.relation-sql.contains('row_number() OVER (PARTITION BY "grp" ORDER BY "id" ASC) <= 2'),
+    'QUALIFY 里的窗口定义正确';
+
+# ============ head :desc ============
+my $hd = $df.group-by('grp').head(1, :order-by<v>, :desc);
+is-deeply $hd.rows.map(*[1]).sort.List, (3, 5, 6), 'head(:desc) 取每组最大值所在行';
+
+# ============ nth：每组第 i 行 ============
+my $n0 = $df.group-by('grp').nth(0, :order-by<id>);
+is-deeply $n0.rows.map(*[1]).sort.List, (1, 4, 6), 'nth(0) 等价于 head(1)';
+my $n1 = $df.group-by('grp').nth(1, :order-by<id>);
+is-deeply $n1.rows.map(*[1]).sort.List, (2, 5), 'nth(1) 只有两组有第二行';
+is $df.group-by('grp').nth(9, :order-by<id>).rows.elems, 0, 'nth(9) 越界返回空';
+
+# ============ 多列 order-by ============
+my $hmulti = $df.group-by('grp').head(1, :order-by(<v id>), :desc);
+is $hmulti.rows.elems, 3, '多列 order-by 正常工作';
+
+# ============ 参数校验 ============
+throws-like { $df.group-by('grp').head(2) }, Duckula::X::Frame,
+    message => /'needs :order-by'/, 'head 不带 :order-by 报错（行序不确定）';
+throws-like { $df.group-by('grp').nth(-1, :order-by<id>) }, Duckula::X::Frame,
+    message => /'index must be >= 0'/, 'nth 负下标被拒';
+throws-like { $df.group-by('grp').head(2, :order-by<id>, :bogus) },
+    Duckula::X::Frame, message => /'unknown named argument'/, 'head 未知命名参数被拒';
+
+# ============ 多键 ============
+my $df2 = $d.frame(<a b id>, [
+    ['x', 'p', 1], ['x', 'p', 2], ['x', 'q', 3], ['y', 'p', 4],
+]);
+is $df2.group-by(<a b>).head(1, :order-by<id>).rows.elems, 3,
+    '多键 group-by 的 head 正确';
+
+# ============ LazyFrame 同结果 ============
+my $lh = $df.lazy.group-by('grp').head(2, :order-by<id>).collect;
+is-deeply $lh.rows.map(*[1]).sort.List, (1, 2, 4, 5, 6),
+    'LazyFrame.head 与 eager 同结果';
+my $ln = $df.lazy.group-by('grp').nth(1, :order-by<id>).collect;
+is-deeply $ln.rows.map(*[1]).sort.List, (2, 5),
+    'LazyFrame.nth 与 eager 同结果';
+throws-like { $df.lazy.group-by('grp').head(2) }, Duckula::X::Frame,
+    message => /'needs :order-by'/, 'LazyFrame 也要求 :order-by';
+
+# ============ apply 仍在，且文档标注代价 ============
+is $df.group-by('grp').apply(-> $g { $g.head(1) }).rows.elems, 3,
+    'groupby.apply 仍然存在（head/nth 是它的高频替代）';

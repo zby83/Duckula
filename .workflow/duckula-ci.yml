@@ -62,3 +62,6 @@ stages:
 
           # 4) 全套测试（Windows/WSL 之外的第一道远端门禁）
           raku tools/run-tests.raku
+
+          # 5) COOKBOOK.md 的每个 ```raku 块都可执行，文档也是回归门禁
+          raku tools/check-cookbook.raku

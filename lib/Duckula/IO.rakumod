@@ -1,5 +1,6 @@
 use v6.d;
 use Duckula::SQL;
+use Duckula::Clean;
 use Duckula::X::Frame;
 
 #| 读侧文件源的 SQL 构件（JSON / Excel）。
@@ -14,6 +15,91 @@ unit module Duckula::IO;
 
 my constant JSON-FORMATS = <auto newline_delimited array unstructured>.Set;
 my constant JSON-RECORDS = <auto true false>.Set;
+
+#| 上面白名单里的选项一一对应到 csv-source-sql 的具名参数。
+#| 键名就是 DuckDB 的参数名（不是 pandas 名），避免一层隐式翻译。
+#| 字符串里出现的不是合法标识符，是文档备注，不参与分派。
+
+#| 把列名 => 类型名的 Hash 渲染成 DuckDB 的 STRUCT 字面量，类型名逐个
+#| 过 check-type-name；列名走 sql-literal（中文/空格列名安全）。
+sub csv-types-literal($types --> Str) {
+    die Duckula::X::Frame.new(reason => 'types must be a Hash of column => type') unless $types ~~ Associative;
+    my @pairs = $types.kv.map(-> $k, $v {
+        sql-literal($k.Str) ~ ': ' ~ sql-literal(check-type-name($v.Str))
+    });
+    '{' ~ @pairs.join(', ') ~ '}';
+}
+
+#| `read_csv(...)` 的来源 SQL，路径留一个 `?`。
+#|
+#|   csv-source-sql(:delim<;>, :skip(1), :types({ amount => 'INTEGER' }))
+#|   # SELECT * FROM read_csv(?, delim = ';', skip = 1, types = {'amount': 'INTEGER'})
+#|
+#| 选项一律白名单 + sql-literal；`types` 的类型名过形态校验，
+#| 不接受 SQL 片段。`names` 是列名列表，每项按字符串字面量渲染。
+#| 零选项时继续走 `read_csv_auto`（自动嗅探分隔符/类型）以保持行为兼容；
+#| 给了任一选项才走 `read_csv`，因为 `read_csv` 的默认分隔符是逗号，
+#| 不给 delim 会改变对分号/制表符文件的既有行为。
+our sub csv-source-sql(
+    Str :$delim, Str :$quote, Str :$escape, Str :$comment, Str :$nullstr,
+    Str :$new-line, Str :$dateformat, Str :$timestampformat, Str :$encoding,
+    Bool :$header, Bool :$all-varchar, Bool :$ignore-errors, Bool :$null-padding,
+    Bool :$normalize-names, Bool :$filename, Bool :$union-by-name,
+    Bool :$hive-partitioning, Bool :$allow-quoted-nulls,
+    Int :$skip, Int :$maximum-line-size, Int :$sample-size,
+    :$names, :$types,
+    --> Str
+) is export {
+    # 零选项 -> 保持老行为（自动嗅探）。给一个选项就走显式 read_csv。
+    my @given = $delim, $quote, $escape, $comment, $nullstr, $new-line,
+                $dateformat, $timestampformat, $encoding, $header, $all-varchar,
+                $ignore-errors, $null-padding, $normalize-names, $filename,
+                $union-by-name, $hive-partitioning, $allow-quoted-nulls,
+                $skip, $maximum-line-size, $sample-size, $names, $types;
+    return 'SELECT * FROM read_csv_auto(?)' unless @given.first(*.defined);
+
+    my @args = '?';
+    # 逐项拼装；选项名写在签名里，天然白名单，值一律走字面量/数值渲染。
+    @args.push('delim = ' ~ sql-literal($delim)) if $delim.defined;
+    @args.push('quote = ' ~ sql-literal($quote)) if $quote.defined;
+    @args.push('escape = ' ~ sql-literal($escape)) if $escape.defined;
+    @args.push('comment = ' ~ sql-literal($comment)) if $comment.defined;
+    @args.push('nullstr = ' ~ sql-literal($nullstr)) if $nullstr.defined;
+    @args.push('new_line = ' ~ sql-literal($new-line)) if $new-line.defined;
+    @args.push('dateformat = ' ~ sql-literal($dateformat)) if $dateformat.defined;
+    @args.push('timestampformat = ' ~ sql-literal($timestampformat)) if $timestampformat.defined;
+    @args.push('encoding = ' ~ sql-literal($encoding)) if $encoding.defined;
+    @args.push('header = ' ~ sql-literal($header)) if $header.defined;
+    @args.push('all_varchar = ' ~ sql-literal($all-varchar)) if $all-varchar.defined;
+    @args.push('ignore_errors = ' ~ sql-literal($ignore-errors)) if $ignore-errors.defined;
+    @args.push('null_padding = ' ~ sql-literal($null-padding)) if $null-padding.defined;
+    @args.push('normalize_names = ' ~ sql-literal($normalize-names)) if $normalize-names.defined;
+    @args.push('filename = ' ~ sql-literal($filename)) if $filename.defined;
+    @args.push('union_by_name = ' ~ sql-literal($union-by-name)) if $union-by-name.defined;
+    @args.push('hive_partitioning = ' ~ sql-literal($hive-partitioning)) if $hive-partitioning.defined;
+    @args.push('allow_quoted_nulls = ' ~ sql-literal($allow-quoted-nulls)) if $allow-quoted-nulls.defined;
+    @args.push("skip = {$skip}") if $skip.defined;
+    @args.push("maximum_line_size = {$maximum-line-size}") if $maximum-line-size.defined;
+    @args.push("sample_size = {$sample-size}") if $sample-size.defined;
+    if $names.defined {
+        die Duckula::X::Frame.new(reason => 'names must be a list of column names') unless $names ~~ Positional;
+        @args.push('names = [' ~ $names.map({ sql-literal($_.Str) }).join(', ') ~ ']');
+    }
+    @args.push('types = ' ~ csv-types-literal($types)) if $types.defined;
+    'SELECT * FROM read_csv(' ~ @args.join(', ') ~ ')';
+}
+
+#| `read_parquet(...)` 的来源 SQL。路径留 `?`。
+our sub parquet-source-sql(
+    Bool :$union-by-name, Bool :$hive-partitioning, Bool :$filename,
+    --> Str
+) is export {
+    my @args = '?';
+    @args.push('union_by_name = ' ~ sql-literal($union-by-name)) if $union-by-name.defined;
+    @args.push('hive_partitioning = ' ~ sql-literal($hive-partitioning)) if $hive-partitioning.defined;
+    @args.push('filename = ' ~ sql-literal($filename)) if $filename.defined;
+    'SELECT * FROM read_parquet(' ~ @args.join(', ') ~ ')';
+}
 
 #| `read_json_auto(...)` 的来源 SQL，路径留一个 `?`。
 #|

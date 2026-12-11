@@ -229,6 +229,57 @@ class Duckula::GroupBy {
                .drop($tmp);
     }
 
+    #| 每组取前 n 行（pandas 的 groupby.head）。单条 SQL。
+    #|
+    #|   $df.group-by('dept').head(2, :order-by<id>);
+    #|
+    #| SQL 的 row_number() 没有 ORDER BY 时行序不确定（DuckDB 并行执行），
+    #| 所以这里要求显式 `:order-by` 钉住"每组的前 n 行"是什么意思。
+    multi method head(Int:D $n, *%extra) {
+        self!row-number-filter($n, %extra, 'head');
+    }
+
+    #| 每组取第 i 行（0 基，pandas 的 groupby.nth）。同样要求 :order-by。
+    #|
+    #|   $df.group-by('dept').nth(1, :order-by<salary>, :desc);
+    multi method nth(Int:D $i, *%extra) {
+        die Duckula::X::Frame.new(reason => 'nth() index must be >= 0') if $i < 0;
+        self!row-number-filter($i + 1, %extra, 'nth', :exact($i + 1));
+    }
+
+    #| head / nth 共用骨架：row_number() OVER (PARTITION BY keys [ORDER BY …])，
+    #| 然后 QUALIFY rn <= n（head）或 rn = i+1（nth）。
+    method !row-number-filter(Int:D $n, %extra, Str:D $op, Int :$exact --> Any) {
+        my %opts = %extra;
+        my $ob = %opts<order-by>:delete;
+        my Bool $desc = %opts<desc>:delete // False;
+        reject-named(%opts, $op);
+        die Duckula::X::Frame.new(
+            reason => "{$op}() needs :order-by to define row order within each group"
+        ) unless $ob.defined;
+        my @cols = $ob ~~ Positional ?? $ob.List !! ($ob,);
+        my Str $dir = $desc ?? ' DESC' !! ' ASC';
+        my Str $order-by = ' ORDER BY ' ~ @cols.map({
+            $_ ~~ Duckula::Expr ?? $_.render ~ $dir
+                                !! quote-ident($_.Str) ~ $dir
+        }).join(', ');
+        my Str $rn = 'row_number() OVER (PARTITION BY '
+                   ~ (@!keys.map(*.render).join(', ') || '1')
+                   ~ $order-by ~ ')';
+        my Str $qual = $exact.defined ?? "$rn = $exact" !! "$rn <= $n";
+        my Str $sql = 'SELECT * FROM (' ~ $!frame.relation-sql ~ ') AS __duckula_g' ~ $op
+                    ~ ' QUALIFY ' ~ $qual;
+        self!group-derived($sql);
+    }
+
+    #| eager / lazy 两条派生路径共用出口。用 `^can` 问协议（本模块不能
+    #| use LazyFrame，会形成预编译循环），eager 直接 derived。
+    method !group-derived(Str:D $sql --> Any) {
+        my $frame = $!frame;
+        return $frame.group-derived($sql) if $frame.^can('group-derived');
+        $frame.derived($sql);
+    }
+
     #| 逐组调用 Raku 函数（pandas 的 groupby.apply），把结果纵向拼回。
     #|
     #|   $df.group-by('dept').apply(-> $g { $g.filter(col('v') > 0) });

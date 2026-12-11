@@ -1,0 +1,27 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+my $d = duckula;
+my $df = $d.frame(['v'], [[1], [2], [3]]);
+my $s = $df{'v'};
+
+plan 6;
+
+# 元素级比较仍走方法，返回布尔 Series
+is-deeply $s.gt(1).list.List, (False, True, True),
+    '.gt 返回逐行布尔 Series';
+is $s.gt(1).dtype.name.lc, 'boolean', '比较结果是 BOOLEAN';
+is-deeply $s.le(2).list.List, (True, True, False), '.le 正常';
+
+# 运算符误用给出明确指引，而不是核心的 "Cannot resolve caller Real"
+throws-like { my $x = ($s > 1) }, Duckula::X::Series,
+    message => /'use .gt'/,
+    '$s > 1 报出可操作的指引';
+throws-like { my $x = ($s + 1) }, Duckula::X::Series,
+    message => /'use .add'/,
+    '$s + 1 也报出指引';
+
+# 聚合方法不受影响
+is $s.sum, 6, '.sum 仍返回标量聚合';

@@ -4545,6 +4545,103 @@ v0.20.0 完成阶段 14：Series 的运算与统计也齐了。
 
 ---
 
+## 8.73 读侧参数透传与 join 语义补件（v2.5.0）
+
+差距审计（`docs/GAP-ANALYSIS.md` §2 / §3）列的两处日常落差收口。
+
+### 8.73.1 read-* / scan-* 参数透传
+
+`Session.read-csv` 以前是 `read_csv_auto(path)` + `reject-named`，任何命名参数都被拒。
+现在把 DuckDB `read_csv` 的选项按白名单透传：
+
+- 字符串：`delim / quote / escape / comment / nullstr / new-line / dateformat /
+  timestampformat / encoding`；
+- 布尔：`header / all-varchar / ignore-errors / null-padding / normalize-names /
+  filename / union-by-name / hive-partitioning / allow-quoted-nulls`；
+- 整数：`skip / maximum-line-size / sample-size`；
+- `names`（列名列表）与 `types`（列名 => SQL 类型名，走 `check-type-name`）。
+
+所有选项由 `Duckula::IO::csv-source-sql` 统一构建，值走 `sql-literal`。
+**零选项时仍走 `read_csv_auto`** —— `read_csv` 的默认分隔符是逗号，换成它
+会改变对分号/制表符文件的既有行为（自动嗅探）。`read-parquet` / `scan-parquet`
+透传 `union-by-name / hive-partitioning / filename`。
+
+输入表指纹现在带选项后缀（`!read-options-key`，键排序后 `.raku` 化）：
+同文件 + 同选项复用同一张 TEMP TABLE，同文件 + 不同选项各建一张。
+`read-json` 已有的 `|format|records|…` 指纹模式扩展到全部读入口。
+
+### 8.73.2 join 的 :validate 与 :indicator
+
+`Frame.join` / `LazyFrame.join` 新增：
+
+- `:validate<1:1|1:m|m:1|m:m>` —— pandas 式键唯一性校验。
+  eager 路径在 join 前用 `COUNT(*) = COUNT(DISTINCT key)` 检查对应侧
+  （复合键用 `COUNT(DISTINCT (a,b))`，DuckDB 的 ROW 语义），不符时报
+  `"join validate failed: left keys id are not unique (3 rows, 2 distinct keys)"`。
+  LazyFrame 明确拒绝并要求先 `collect`（校验本身是急切操作，无法下推）。
+- `:indicator` —— 追加 pandas 的 `_merge` 列，列名冲突时按既有后缀规则改名。
+  inner 恒为 `both`；left/right/full 用
+  `CASE WHEN l.key IS NULL THEN 'right_only' WHEN r.key IS NULL THEN 'left_only'
+  ELSE 'both' END`。cross/semi/anti 明确拒绝（语义不成立）。
+
+测试：`t/63-read-options.rakutest`（19 项）、`t/64-join-validate-indicator.rakutest`（18 项）。
+
+---
+
+## 8.74 groupby.head / nth 下推（v2.6.0）
+
+差距审计 §1 的 `groupby.apply` N+1 路径，把最高频的两种用法拆出来下推：
+
+- `GroupBy.head(n, :order-by, :desc)` → 单条
+  `SELECT * FROM (...) QUALIFY row_number() OVER (PARTITION BY keys ORDER BY …) <= n`；
+- `GroupBy.nth(i, :order-by)` → 同一骨架，`= i+1`（0 基）。
+
+**要求显式 `:order-by`**：DuckDB 并行执行下 `row_number()` 的
+`PARTITION BY` 内没有 `ORDER BY` 时行序不确定，给用户一个不确定的
+"前 N 行"不如当场报错。`:desc` 与 `:order-by` 之外的命名参数走
+`reject-named`。eager 走 `Frame.derived`，lazy 走新的协议方法
+`LazyFrame.group-derived`（把上游计划的参数一并接住，不丢 `?` 绑定）。
+`apply` 保留，注释里明确 head/nth 是它的高频下推替代。
+
+基准（`bench/group-head-bench.raku`，2 万行 20 组）：head 0.336 s vs
+apply 61.424 s，约 **182×**；100 组规模下 apply 420 s 仍未跑完。
+
+测试：`t/65-group-head-nth.rakutest`（19 项）。
+
+---
+
+## 8.75 scan-* :cache 与 Series 运算符误用指引（v2.7.0）
+
+### 8.75.1 lazy 路径的 `:cache`（方案订正）
+
+差距审计 §5.1 原本建议"scan-* 建视图"来消除 lazy 慢于 eager 的问题。
+**实测证明此方案无效**：DuckDB 的 VIEW 只是 SQL 别名，每次查询仍重扫
+Parquet（0.0136 s vs 直接 read_parquet 的 0.012 s），只有 TEMP TABLE 物化
+才快（0.0061 s）。所以改为复用 eager `read-*` 的按指纹命名的 TEMP TABLE：
+
+- `scan-csv` / `scan-parquet` 新增 `Bool :$cache = False`；
+- `:cache` 时先走 `!read-file` 落表（复用同文件同参数的指纹表），计划指向表；
+- 默认 False 保持"一行不读、一张表不建"的惰性语义。
+
+实测（290 万行 catalog_sales，同一 LazyFrame 重复 collect 5 次）：
+无 cache 0.012–0.030 s/次，有 cache 0.007–0.010 s/次（约 2×）。
+**反例**：三表大 join 只 collect 一次时，cache 反而更慢（0.41 s vs 0.124 s）
+——全列物化丢掉了 Parquet 的列裁剪优势。因此做成显式 opt-in，文档写明适用
+场景（反复 collect / 多次派生），不默认开启。
+
+### 8.75.2 Series 的 Real / Numeric coercion 指引
+
+`($s > 1)` / `($s + 1)` 的 Raku 核心分派会把 Series 强制转成标量，
+原先报 `Cannot resolve caller Real(Duckula::Series)`，完全没有指引。
+给 Series 加 `multi method Real` / `multi method Numeric`，两者都抛
+`Duckula::X::Series`，正文列出 `.gt/.lt/.ge/.le/.eq/.ne` 与
+`.add/.subtract/.multiply/.divide` 的正确写法。运算符重载本身仍不可行
+（见 Series.rakumod:549 的记录），这里只改善失败路径的体验。
+
+测试：`t/63` 25 项（含 6 项 :cache）、`t/66` 6 项。
+
+---
+
 ## 11. 参考索引
 
 | 用途 | 路径 |

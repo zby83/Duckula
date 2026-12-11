@@ -60,7 +60,7 @@ use Duckula::Session;
 #|   $s.read-sqlite / $df.to-sqlite  SQLite 直读直写（v1.1.0，v2.0.0 修正边界）
 unit module Duckula;
 
-our $VERSION = '2.4.0';
+our $VERSION = '2.7.0';
 
 #| 本模块的版本，作为 `Version` 对象返回（`v1.0.1` 这种形态）。
 #|

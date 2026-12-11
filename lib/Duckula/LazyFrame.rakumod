@@ -57,6 +57,16 @@ class Duckula::LazyFrame {
         $!row-index-col = $row-index-col;
     }
 
+    #| GroupBy.head / nth 的惰性出口：把已拼好的 QUALIFY SQL 塞进计划树。
+    #| 和 agg-from-spec 一样是「协议方法」——GroupBy 不能 use LazyFrame
+    #| （会形成预编译循环），只能按名字问它认不认这个协议。
+    #| 传入的 SQL 可能带着上游计划的 `?` 占位符，这里显式接住参数。
+    method group-derived(Str:D $sql, *@params --> Duckula::LazyFrame) {
+        my ($, @upstream) = self!compiled;
+        # $sql 已经把上游 SQL 嵌进去了；这里只把参数原样带上。
+        self!derive(plan-source($sql, |@upstream.List, |@params.List));
+    }
+
     #| 已经收集好的 `Frame`（`collect` 的产物），只用来避免重复执行。
     method lazy(--> Duckula::LazyFrame) { self }
 
@@ -1234,14 +1244,20 @@ class Duckula::LazyFrame {
     }
 
     #| 连接。右侧可以是 `LazyFrame`，也可以是 `Frame`（自动包成 Source 节点）。
-    method join($right, :$on, Str :$how = 'inner', Str :$suffix = '_right'
+    method join($right, :$on, Str :$how = 'inner', Str :$suffix = '_right',
+                Str :$validate, Bool :$indicator = False
                 --> Duckula::LazyFrame) {
+        die Duckula::X::Frame.new(
+            reason => 'LazyFrame.join: :validate needs an eager check; '
+                    ~ 'call .collect first, then join with :validate'
+        ) if $validate.defined;
         my $rp = $right ~~ Duckula::LazyFrame
             ?? $right.plan
             !! plan-source($right.relation-sql);
 
         my %spec = join-layout(
-            self.names.List, $right.names.List, :$on, :$how, :$suffix
+            self.names.List, $right.names.List,
+            :$on, :$how, :$suffix, :$indicator
         );
 
         self!derive(Duckula::Plan::Join.new(

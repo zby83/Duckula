@@ -586,6 +586,25 @@ class Duckula::Series does Iterable {
     method ge($other --> Duckula::Series) { series-binop('>=', self, $other) }
     method le($other --> Duckula::Series) { series-binop('<=', self, $other) }
 
+    #| Raku 核心的 `infix:<(>` 会把两边 coercion 到 Real；Series 没有标量值，
+    #| 核心报的 "Cannot resolve caller Real(Duckula::Series)" 对用户毫无指引。
+    #| 这里给 coerce 路径一个明确的说法，引导用 `.gt` 等方法。
+    multi method Real(--> Real) {
+        die Duckula::X::Series.new(
+            reason => "a Series has no scalar Real value; use .gt/.lt/.ge/.le/.eq/.ne "
+                    ~ "for element-wise comparison, or .sum/.mean for an aggregate"
+        );
+    }
+
+    #| 同一条指引也覆盖算术运算符（`+ - * /`）的 Numeric coercion 路径。
+    multi method Numeric(--> Numeric) {
+        die Duckula::X::Series.new(
+            reason => "a Series has no scalar Numeric value; use .add/.subtract/"
+                    ~ ".multiply/.divide for element-wise arithmetic, or .sum/.mean "
+                    ~ "for an aggregate"
+        );
+    }
+
     #| 四舍五入到 $digits 位（DuckDB 的 round）。
     method round(Int $digits = 0 --> Duckula::Series) {
         self!apply-expr(self!func-expr('round', $digits));

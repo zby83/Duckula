@@ -1167,9 +1167,11 @@ class Duckula::Frame {
         :$on,
         Str :$how = 'inner',
         Str :$suffix = '_right',
+        Str :$validate,
+        Bool :$indicator = False,
         --> Duckula::Frame
     ) {
-        join-frames(self, $right, :$on, :$how, :$suffix);
+        join-frames(self, $right, :$on, :$how, :$suffix, :$validate, :$indicator);
     }
 
     #| pandas 风格的近似连接（merge_asof）：按有序键找最近的前/后一行。

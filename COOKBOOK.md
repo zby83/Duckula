@@ -294,6 +294,15 @@ say $df.names;      # ("id" "city" "kind" "amount" "ts")
 say $df.elems;      # 10
 ```
 
+自定义分隔符、跳过行、指定列名与类型（v2.5.0 起）：
+
+```raku
+my $semi = $d.read-csv('semi.csv', :delim<;>, :skip(1),
+                       :names(<id amount>), :types({ amount => 'INTEGER' }));
+say $semi.names;    # (id amount)
+say $semi.dtypes<amount>;   # INTEGER
+```
+
 **关键点**
 
 - 类型自动推断：`id` → BIGINT，`amount` → DOUBLE（因为有小数），`ts` → TIMESTAMP（因为长得像时间）。
@@ -311,6 +320,10 @@ say $df.elems;      # 10
 - 代价是数据在内存里多住一份。超大文件只做一次转换时，用
   `scan-csv(...).collect` 这条惰性路径（一行不读、一张表不建），或者把库放在
   磁盘上（`$df.to-sql('t', :db<file.duckdb>)`）。
+- 惰性路径**默认每次 collect 都重扫文件**。同一 LazyFrame 要反复 collect、
+  或同一个大文件要派生多次时用 `scan-csv(..., :cache)`：首次扫盘落 TEMP TABLE，
+  之后查表不重扫（实测重复 collect 约 2×）。只 collect 一次的大 join 不要开，
+  全列物化的代价可能比 Parquet 列裁剪扫描还高。
 
 ### 3.2 Parquet / JSON
 
@@ -761,6 +774,22 @@ say $df.group-by('city').agg(col('amount').sum.alias('total'))
 - 链式调用就行；`filter` 在这时作用在**结果表**上，列名是 `total`。
 - 也可以反过来：先 `group-by('city').filter(col('amount').sum.over('city') > 300)`，得到的是原表的行（7 行）。
 
+### 6.5b 每组取前 N 行 / 第 i 行（v2.6.0）
+
+不需要写 `apply` 闭包——`head` / `nth` 下推成一条 SQL（实测比 apply 快约 182×）：
+
+```raku
+say $df.group-by('city').head(1, :order-by<id>).rows.elems;   # 4（每城 1 行）
+say $df.group-by('city').nth(1, :order-by<id>).rows.elems;    # 3（只有 3 城有第 2 行）
+say $df.group-by('city').head(1, :order-by<amount>, :desc).rows.elems;   # 4
+```
+
+**关键点**
+
+- 必须给 `:order-by` —— DuckDB 并行执行下不排序的 `row_number()` 行序不定，
+  与其给不稳定的"前 N 行"不如当场报错。`:desc` 反序。
+- `nth(i)` 是 0 基；i=0 等价于 `head(1)`。
+
 ### 6.6 拿每组做任意加工
 
 ```raku
@@ -803,6 +832,20 @@ say $df.join($cities, :on<city>, :how<anti>).rows.elems;   # 1（只有深圳）
 
 - `semi` / `anti` 只做存在性判断，**不加右表列**。
 - 它们保留左表的行，重复键也不会行数爆炸。
+
+pandas 式的键唯一性校验与来源标记（v2.5.0 起）：
+
+```raku
+my $vj = $df.join($cities, :on<city>, :how<left>,
+                  :validate<m:1>, :indicator);
+say $vj.filter(col('_merge') == 'left_only').rows.elems;   # 1（深圳）
+```
+
+**关键点**
+
+- `:validate<m:1>` 表示右表键唯一；左表有重复键会报错。另有 `1:1` / `1:m` / `m:m`。
+  校验是急切操作，`LazyFrame.join` 不支持，报错会提示先 `collect`。
+- `:indicator` 加 `_merge` 列：`both` / `left_only` / `right_only`。
 
 ### 7.3 纵向拼表
 
@@ -1002,7 +1045,9 @@ say $s.gt(100).sum;         # 5（布尔列求和 = 计数）
 
 - 加减乘除都有方法名（`add` / `subtract` / `multiply` / `divide` / `mod` / `power`），比较用 `eq` / `ne` / `gt` / `lt` / `ge` / `le`。
 - 比较结果是一列 BOOLEAN Series，可以直接 `.sum` 数个数。
-- **Series 不支持 `>` 这类运算符重载**：写 `($s > 100)` 会报 `Cannot resolve caller Real(...)`，请用 `.gt(100)`。
+- **Series 不支持 `>` / `+` 这类运算符重载**：Raku 核心分派会把 Series 强制转成
+  标量，写 `($s > 100)` 或 `($s + 1)` 会报一个**带指引的错误**
+  （`use .gt/.lt/... for element-wise comparison`），改用 `.gt(100)` / `.add(1)` 即可。
 
 ### 9.3 聚合一列（0.53.0 起走 SQL）
 

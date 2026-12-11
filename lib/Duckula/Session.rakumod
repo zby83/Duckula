@@ -284,25 +284,80 @@ class Duckula::Session {
         self.sql('SELECT * FROM ' ~ quote-ident($table));
     }
 
-    #| 读 CSV/TSV。列名与类型交给 DuckDB 自动推断（sniffing）。
+    #| 读 CSV/TSV。列名与类型默认交给 DuckDB 自动推断（sniffing）；
+    #| 也可以逐项指定 read_csv 的选项：
+    #|   $s.read-csv('orders.csv', :delim<;>, :skip(1), :header,
+    #|               :names(<id amount>), :types({ amount => 'INTEGER' }));
     #|
-    #| 路径走 sql-literal（文件名里带单引号也安全，已实测 `tmp-o'rders.csv`）。
-    #| 文件只扫一次，内容落到临时表；同一文件重复读复用那张表。
-    method read-csv(Str:D $path, *%extra --> Duckula::Frame) {
+    #| `delim/quote/escape/comment/nullstr/new-line/dateformat/timestampformat/
+    #| encoding`（字符串）、`header/all-varchar/ignore-errors/null-padding/
+    #| normalize-names/filename/union-by-name/hive-partitioning/allow-quoted-nulls`
+    #| （布尔）、`skip/maximum-line-size/sample-size`（整数）、`names`（列名列表）、
+    #| `types`（列名 => SQL 类型名）都透传给 DuckDB 的 `read_csv`。类型名过
+    #| 形态白名单，值走 sql-literal，不接受 SQL 片段。
+    #| 文件只扫一次，内容落到临时表；同一文件 + 同一组参数重复读复用那张表。
+    method read-csv(
+        Str:D $path,
+        Str :$delim, Str :$quote, Str :$escape, Str :$comment, Str :$nullstr,
+        Str :$new-line, Str :$dateformat, Str :$timestampformat, Str :$encoding,
+        Bool :$header, Bool :$all-varchar, Bool :$ignore-errors, Bool :$null-padding,
+        Bool :$normalize-names, Bool :$filename, Bool :$union-by-name,
+        Bool :$hive-partitioning, Bool :$allow-quoted-nulls,
+        Int :$skip, Int :$maximum-line-size, Int :$sample-size,
+        :$names, :$types,
+        *%extra,
+        --> Duckula::Frame
+    ) {
         reject-named(%extra, 'read-csv');
         self!read-file(
-            'csv:' ~ input-fingerprint($path),
-            'SELECT * FROM read_csv_auto(' ~ sql-literal($path) ~ ')'
+            'csv:' ~ input-fingerprint($path) ~ self!read-options-key(
+                :$delim, :$quote, :$escape, :$comment, :$nullstr, :$new-line,
+                :$dateformat, :$timestampformat, :$encoding, :$header,
+                :$all-varchar, :$ignore-errors, :$null-padding, :$normalize-names,
+                :$filename, :$union-by-name, :$hive-partitioning,
+                :$allow-quoted-nulls, :$skip, :$maximum-line-size, :$sample-size,
+                :$names, :$types
+            ),
+            render-bindings(
+                Duckula::IO::csv-source-sql(
+                    :$delim, :$quote, :$escape, :$comment, :$nullstr, :$new-line,
+                    :$dateformat, :$timestampformat, :$encoding, :$header,
+                    :$all-varchar, :$ignore-errors, :$null-padding, :$normalize-names,
+                    :$filename, :$union-by-name, :$hive-partitioning,
+                    :$allow-quoted-nulls, :$skip, :$maximum-line-size, :$sample-size,
+                    :$names, :$types
+                ),
+                ($path,)
+            )
         );
     }
 
-    #| 读 Parquet。与 `read-csv` 一样只扫一次、结果进临时表。
-    method read-parquet(Str:D $path, *%extra --> Duckula::Frame) {
+    #| 读 Parquet。选项 `union-by-name` / `hive-partitioning` / `filename`
+    #| 透传给 DuckDB 的 `read_parquet`；同一文件 + 同一组参数复用临时表。
+    method read-parquet(
+        Str:D $path,
+        Bool :$union-by-name, Bool :$hive-partitioning, Bool :$filename,
+        *%extra,
+        --> Duckula::Frame
+    ) {
         reject-named(%extra, 'read-parquet');
         self!read-file(
-            'parquet:' ~ input-fingerprint($path),
-            'SELECT * FROM read_parquet(' ~ sql-literal($path) ~ ')'
+            'parquet:' ~ input-fingerprint($path) ~ self!read-options-key(
+                :$union-by-name, :$hive-partitioning, :$filename
+            ),
+            render-bindings(
+                Duckula::IO::parquet-source-sql(
+                    :$union-by-name, :$hive-partitioning, :$filename
+                ),
+                ($path,)
+            )
         );
+    }
+
+    #| 把 read-* 的选项归一成指纹后缀：相同选项 -> 相同字符串 -> 复用同一张表；
+    #| 选项不同 -> 不同表。键按名字排序，不受调用方传参顺序影响。
+    method !read-options-key(*%opts --> Str) {
+        '|' ~ %opts.keys.sort.map({ $_ ~ '=' ~ %opts{$_}.raku }).join('|');
     }
 
     # ============================================================
@@ -500,21 +555,78 @@ class Duckula::Session {
     method list-dbs(--> List) { Duckula::SqlDb::list-dbs(self) }
 
     #| 惰性读 CSV：只建计划节点，一行都不读。`collect` 时才真正扫文件。
-    method scan-csv(Str:D $path, *%extra --> Duckula::LazyFrame) {
+    #| 选项与 `read-csv` 同名同义，透传给 `read_csv`。
+    #|
+    #| `:cache` 打开时首扫落到 TEMP TABLE，后续 collect / 派生查表不重扫
+    #| —— 和 eager 的 read-* 共用同一张按指纹命名的表。默认 False 保持
+    #| "一行不读、一张表不建"的语义；重复 collect 同一文件且文件较大时才开。
+    method scan-csv(
+        Str:D $path,
+        Str :$delim, Str :$quote, Str :$escape, Str :$comment, Str :$nullstr,
+        Str :$new-line, Str :$dateformat, Str :$timestampformat, Str :$encoding,
+        Bool :$header, Bool :$all-varchar, Bool :$ignore-errors, Bool :$null-padding,
+        Bool :$normalize-names, Bool :$filename, Bool :$union-by-name,
+        Bool :$hive-partitioning, Bool :$allow-quoted-nulls,
+        Int :$skip, Int :$maximum-line-size, Int :$sample-size,
+        :$names, :$types, Bool :$cache = False,
+        *%extra,
+        --> Duckula::LazyFrame
+    ) {
         reject-named(%extra, 'scan-csv');
+        my Str $source = Duckula::IO::csv-source-sql(
+            :$delim, :$quote, :$escape, :$comment, :$nullstr, :$new-line,
+            :$dateformat, :$timestampformat, :$encoding, :$header,
+            :$all-varchar, :$ignore-errors, :$null-padding, :$normalize-names,
+            :$filename, :$union-by-name, :$hive-partitioning,
+            :$allow-quoted-nulls, :$skip, :$maximum-line-size, :$sample-size,
+            :$names, :$types
+        );
+        return self!scan-cached(
+            'csv:' ~ input-fingerprint($path) ~ self!read-options-key(
+                :$delim, :$quote, :$escape, :$comment, :$nullstr, :$new-line,
+                :$dateformat, :$timestampformat, :$encoding, :$header,
+                :$all-varchar, :$ignore-errors, :$null-padding, :$normalize-names,
+                :$filename, :$union-by-name, :$hive-partitioning,
+                :$allow-quoted-nulls, :$skip, :$maximum-line-size, :$sample-size,
+                :$names, :$types
+            ),
+            render-bindings($source, ($path,))
+        ) if $cache;
         Duckula::LazyFrame.new(
             session => self,
-            plan    => plan-source('SELECT * FROM read_csv_auto(?)', $path),
+            plan    => plan-source($source, $path)
         );
     }
 
-    #| 惰性读 Parquet。
-    method scan-parquet(Str:D $path, *%extra --> Duckula::LazyFrame) {
+    #| 惰性读 Parquet。选项与 `read-parquet` 同名同义；`:cache` 同 scan-csv。
+    method scan-parquet(
+        Str:D $path,
+        Bool :$union-by-name, Bool :$hive-partitioning, Bool :$filename,
+        Bool :$cache = False,
+        *%extra,
+        --> Duckula::LazyFrame
+    ) {
         reject-named(%extra, 'scan-parquet');
+        my Str $source = Duckula::IO::parquet-source-sql(
+            :$union-by-name, :$hive-partitioning, :$filename
+        );
+        return self!scan-cached(
+            'parquet:' ~ input-fingerprint($path) ~ self!read-options-key(
+                :$union-by-name, :$hive-partitioning, :$filename
+            ),
+            render-bindings($source, ($path,))
+        ) if $cache;
         Duckula::LazyFrame.new(
             session => self,
-            plan    => plan-source('SELECT * FROM read_parquet(?)', $path),
+            plan    => plan-source($source, $path)
         );
+    }
+
+    #| `:cache` 的共用实现：先把来源落进 TEMP TABLE（复用 read-* 的指纹表），
+    #| 计划再指向那张表。首次 collect 付一次扫盘，之后不再重扫。
+    method !scan-cached(Str:D $key, Str:D $source-sql --> Duckula::LazyFrame) {
+        my $frame = self!read-file($key, $source-sql);
+        $frame.lazy;
     }
 
     #| 读 JSON / NDJSON（`.json` / `.ndjson` / `.jsonl`）。

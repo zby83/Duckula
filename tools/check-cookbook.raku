@@ -50,6 +50,13 @@ city,region
 广州,华南
 CSV
 
+# CSV 参数透传示例用的分号文件：首行是注释，skip(1) 后两列。
+$dir.add('semi.csv').spurt: q:to/CSV/.chomp;
+comment: generated for cookbook
+1;100
+2;250
+CSV
+
 my $d = duckula;
 my $df = $d.read-csv($dir.add('orders.csv').Str);
 $df.to-parquet($dir.add('orders.parquet').Str);

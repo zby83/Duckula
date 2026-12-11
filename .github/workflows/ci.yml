@@ -27,3 +27,7 @@ jobs:
 
       - name: Run test suite
         run: raku tools/run-tests.raku
+
+      - name: Check COOKBOOK examples
+        # COOKBOOK.md 里每个 ```raku 块都是可执行的文档，全部跑绿才算过。
+        run: raku tools/check-cookbook.raku

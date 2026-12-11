@@ -1,0 +1,71 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+# join 的 :validate / :indicator（v2.5.0）
+my $d = duckula;
+
+sub frame(@rows) { $d.frame(<id grp>, @rows) }
+
+plan 18;
+
+my $left = frame([[1, 'a'], [2, 'b'], [3, 'c']]);
+my $right-uniq = frame([[1, 'x'], [2, 'y']]);
+my $right-dup  = frame([[1, 'x'], [1, 'z'], [2, 'y']]);
+
+# ============ validate：唯一性检查 ============
+is $left.join($right-uniq, on => 'id', :how<inner>, :validate<1:m>).rows.elems, 2,
+    ':validate<1:m> 左键唯一时正常 join';
+is $left.join($right-uniq, on => 'id', :how<inner>, :validate<m:1>).rows.elems, 2,
+    ':validate<m:1> 右键唯一时正常 join';
+is $left.join($right-uniq, on => 'id', :how<inner>, :validate<1:1>).rows.elems, 2,
+    ':validate<1:1> 两侧都唯一时正常 join';
+is $left.join($right-uniq, on => 'id', :how<inner>, :validate<m:m>).rows.elems, 2,
+    ':validate<m:m> 跳过检查';
+
+throws-like { $left.join($right-dup, on => 'id', :validate<m:1>) },
+    Duckula::X::Frame, message => /'right keys id are not unique'/,
+    ':validate<m:1> 右键重复时报错（带列名）';
+throws-like { $right-dup.join($left, on => 'id', :validate<1:m>) },
+    Duckula::X::Frame, message => /'left keys id are not unique'/,
+    ':validate<1:m> 左键重复时报错';
+throws-like { $left.join($right-uniq, on => 'id', :validate<bad>) },
+    Duckula::X::Frame, message => /'unknown validate'/,
+    '非法 validate 值被拒';
+throws-like { $left.join($right-uniq, on => 'id', :how<semi>, :validate<1:m>) },
+    Duckula::X::Frame, message => /'not supported for :how<semi>'/,
+    'semi 不支持 validate';
+throws-like { $left.join($right-uniq, on => 'id', :how<cross>, :validate<1:m>) },
+    Duckula::X::Frame, message => /'not supported for :how<cross>'/,
+    'cross 不支持 validate';
+# ============ indicator：_merge 列 ============
+my $li = $left.join($right-uniq, on => 'id', :how<inner>, :indicator);
+ok $li.names.first(* eq '_merge').defined, 'inner join :indicator 增加 _merge 列';
+is-deeply $li.column('_merge').unique.List, ('both',),
+    'inner join 的 _merge 恒为 both';
+
+my $lj = $left.join($right-uniq, on => 'id', :how<left>, :indicator);
+is-deeply $lj.filter(col('_merge') == 'left_only').rows.map(*[0]).List, (3,),
+    'left join 未匹配行的 _merge 是 left_only';
+is-deeply $lj.filter(col('_merge') == 'both').rows.map(*[0]).List, (1, 2),
+    'left join 匹配行的 _merge 是 both';
+
+my $fj = $left.join($right-uniq, on => 'id', :how<full>, :indicator);
+is $fj.filter(col('_merge') == 'right_only').rows.elems, 0,
+    'full join 无 right_only 行（右侧键都在左侧）';
+my $fj2 = $left.join(frame([[9, 'z']]), on => 'id', :how<full>, :indicator);
+is-deeply $fj2.filter(col('_merge') == 'right_only').rows.map(*[0]).List, (9,),
+    'full join 右侧独有行的 _merge 是 right_only';
+
+throws-like { $left.join($right-uniq, :how<cross>, :indicator) },
+    Duckula::X::Frame, message => /'not meaningful for :how<cross>'/,
+    'cross 不支持 indicator';
+
+# ============ LazyFrame：indicator 可用，validate 明确拒绝 ============
+my $ll = $left.lazy.join($right-uniq.lazy, on => 'id', :how<left>, :indicator);
+ok $ll.collect.names.first(* eq '_merge').defined,
+    'LazyFrame.join :indicator 可用（计划里带 CASE 列）';
+throws-like { $left.lazy.join($right-uniq.lazy, on => 'id', :validate<1:m>) },
+    Duckula::X::Frame, message => /'needs an eager check'/,
+    'LazyFrame.join :validate 要求先 collect';

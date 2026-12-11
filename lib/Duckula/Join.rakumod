@@ -26,6 +26,12 @@ my constant %EXISTS-KIND = (
 # 在报错消息里会打成 `anti<TAB>True` 这种 Pair 形态，很怪。
 my constant @ALL-KINDS = (|%JOIN-SQL.keys, |%EXISTS-KIND.keys).sort;
 
+#| pandas merge 的 :validate 取值：左/右的键唯一性要求。
+my constant %VALIDATE-KINDS = set <1:1 1:m m:1 m:m>;
+
+#| `:indicator` 输出列的默认名字（pandas 是 `_merge`）。
+my constant $INDICATOR-NAME = '_merge';
+
 #| 给冲突的右侧列名找一个不冲突的输出名。
 #|
 #| 只在**真的冲突**时加后缀：左侧有 `amount`、右侧也有 `amount`，
@@ -115,6 +121,8 @@ sub join-layout(
     :$on,
     Str :$how = 'inner',
     Str :$suffix = '_right',
+    Str :$validate,
+    Bool :$indicator = False,
     --> Hash
 ) is export {
     my Str $kind = $how.trim.lc;
@@ -123,6 +131,17 @@ sub join-layout(
         reason => "unknown join kind '$how'; expected one of: {@ALL-KINDS.join(', ')}"
     ) unless %JOIN-SQL{$kind} || %EXISTS-KIND{$kind};
 
+    if $validate.defined {
+        die Duckula::X::Frame.new(
+            reason => "join: unknown validate '{$validate}'; expected one of "
+                    ~ %VALIDATE-KINDS.keys.sort.join(', ')
+        ) unless %VALIDATE-KINDS{$validate};
+        die Duckula::X::Frame.new(
+            reason => "join: :validate is not supported for :how<$kind>; "
+                    ~ 'it needs a real JOIN (inner/left/right/full)'
+        ) if %EXISTS-KIND{$kind} || $kind eq 'cross';
+    }
+
     # 收进数组而不是 `my List $x = ...`：List 赋给标量会被 itemize，
     # `for $x -> $n` 就会把整个 List 绑给 $n 而不是逐个元素。
     my @ln = $lnames.List;
@@ -130,6 +149,9 @@ sub join-layout(
 
     # ---------------- 交叉连接：不要键 ----------------
     if $kind eq 'cross' {
+        die Duckula::X::Frame.new(
+            reason => 'join: :indicator is not meaningful for :how<cross>'
+        ) if $indicator;
         my %taken;
         my @out;
         for @ln -> $n {
@@ -147,6 +169,8 @@ sub join-layout(
             exists-sql => '',
             on-sql     => '',
             items      => @out.List,
+            validate   => '',
+            indicator-col => '',
         );
     }
 
@@ -170,6 +194,8 @@ sub join-layout(
             exists-sql => %EXISTS-KIND{$kind},
             on-sql     => $on-sql,
             items      => ('l.*',),
+            validate   => '',
+            indicator-col => '',
         );
     }
 
@@ -204,13 +230,50 @@ sub join-layout(
         @out.push: 'r.' ~ quote-ident($n) ~ ' AS ' ~ quote-ident($o);
     }
 
+    # :indicator —— pandas merge 的 `_merge` 列。用第一个键的两侧原始列
+    # 判断是否匹配：inner 恒为 both，left/right/full 才出现 *_only。
+    my Str $indicator-col = '';
+    if $indicator {
+        $indicator-col = unique-name($INDICATOR-NAME, %taken, $suffix);
+        my Str $lk = 'l.' ~ quote-ident(@pairs[0][0]);
+        my Str $rk = 'r.' ~ quote-ident(@pairs[0][1]);
+        my Str $expr = $kind eq 'inner'
+            ?? "'both'"
+            !! "CASE WHEN $lk IS NULL THEN 'right_only' "
+             ~ "WHEN $rk IS NULL THEN 'left_only' ELSE 'both' END";
+        @out.push: $expr ~ ' AS ' ~ quote-ident($indicator-col);
+    }
+
     %(
         mode       => 'join',
         join-sql   => %JOIN-SQL{$kind},
         exists-sql => '',
         on-sql     => $on-sql,
         items      => @out.List,
+        validate   => $validate // '',
+        left-keys  => @pairs.map({ .[0] }).List,
+        right-keys => @pairs.map({ .[1] }).List,
+        indicator-col => $indicator-col,
     );
+}
+
+#| 用一条聚合 SQL 检查一侧的连接键是否唯一；不唯一则报出列名与重复数。
+#| 复合键用 `COUNT(DISTINCT (a, b))` —— DuckDB 的 ROW 语义逐列比较，
+#| 与 pandas 的 MultiIndex 唯一性判断一致。
+sub check-key-uniqueness($frame, @cols, Str:D $side --> Nil) {
+    return unless @cols.elems;
+    my Str $key-expr = @cols.elems == 1
+        ?? quote-ident(@cols[0])
+        !! '(' ~ @cols.map({ quote-ident($_) }).join(', ') ~ ')';
+    my Str $sql = 'SELECT count(*) AS n, count(DISTINCT ' ~ $key-expr ~ ') AS d FROM ('
+                 ~ $frame.relation-sql ~ ') AS __duckula_validate';
+    my @rows = $frame.sql($sql, :unsafe).rows;
+    my Int $n = @rows[0][0].Int;
+    my Int $d = @rows[0][1].Int;
+    die Duckula::X::Frame.new(
+        reason => "join validate failed: $side keys {@cols.join(', ')} are not unique "
+                ~ "($n rows, $d distinct keys)"
+    ) if $n != $d;
 }
 
 #| 造一个 join 后的 Frame。
@@ -224,9 +287,24 @@ sub join-frames(
     :$on,
     Str :$how = 'inner',
     Str :$suffix = '_right',
+    Str :$validate,
+    Bool :$indicator = False,
     --> Any
 ) is export {
-    my %spec = join-layout($left.names.List, $right.names.List, :$on, :$how, :$suffix);
+    my %spec = join-layout(
+        $left.names.List, $right.names.List,
+        :$on, :$how, :$suffix, :$validate, :$indicator
+    );
+
+    # pandas 式 :validate —— 在 join 之前先查两侧键的唯一性。
+    if %spec<validate>:exists && %spec<validate> ne '' {
+        given %spec<validate> {
+            when '1:1' { check-key-uniqueness($left, %spec<left-keys>.List, 'left');
+                         check-key-uniqueness($right, %spec<right-keys>.List, 'right') }
+            when '1:m' { check-key-uniqueness($left, %spec<left-keys>.List, 'left') }
+            when 'm:1' { check-key-uniqueness($right, %spec<right-keys>.List, 'right') }
+        }
+    }
 
     my Str $ls = $left.relation-sql;
     my Str $rs = $right.relation-sql;

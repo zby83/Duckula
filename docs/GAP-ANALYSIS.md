@@ -1,6 +1,7 @@
 # Duckula 与 pandas / Polars 的差距分析
 
-> 基于 v2.3.0 逐模块核对源码得出（v2.4.0 把 D4 的 API 缺口补上了，见 §10）；
+> 基于 v2.3.0 逐模块核对源码得出（v2.4.0 把 D4 的 API 缺口补上了，见 §10；
+> 2026-12-11 基准对比落地，见 §5.1 与 `bench/RESULT.md`）；
 > 每条都标注了依据（源码文件 / 文档章节），不是凭印象写的。
 > 结论先行：**API 面已经相当完整，差距集中在 ①可编程性、②IO 参数面、
 > ③join 语义、④类型系统边界、⑤性能叙事 五处。**
@@ -56,9 +57,10 @@ LazyFrame 做结构融合（相邻 filter 合并、互不依赖的 with-columns 
 
 **为什么难**：Raku 没有 NumPy 级别的向量计算生态，"回调里跑 Python 库"
 这条路在 Raku 里没有等价物。可做的缓解：
-1. `groupby.apply` 去 N+1 —— 大多数用法（每组过滤/每组 topN）可改写成
-   窗口函数单条 SQL，至少提供 `groupby.filter` / `groupby.head` / `groupby.nth`
-   这类高频场景的下推版；
+1. ~~`groupby.apply` 去 N+1~~ **✅ v2.6.0 部分收口**：`head` / `nth`
+   下推成单条 QUALIFY SQL（实测 182×，`bench/RESULT.md` §6），`filter`
+   本来就是单次执行；剩下的任意 Raku 回调场景仍只能走 apply（N+1），
+   但那是宿主语言可编程性的根本问题（见本节开头）；
 2. map 走 SQL 表达式翻译（常见 lambda 模式：条件映射、字典映射已有 map-values），
    文档引导用户少用逐行 apply。
 
@@ -134,7 +136,7 @@ method read-csv(Str:D $path, *%extra --> Duckula::Frame) {
 
 ---
 
-## 5. 性能与执行模型（差距 ★★★☆☆，且无数字背书）
+## 5. 性能与执行模型（差距 ★★★☆☆）
 
 - **每次取列重跑 SQL**：`Frame.column` 每次重新 query `relation-sql`
   拿新 Result（物化路径消耗游标，ARCHITECTURE §7.1）。Series 链式
@@ -145,10 +147,33 @@ method read-csv(Str:D $path, *%extra --> Duckula::Frame) {
 - **索引对齐是浅的**：Index 是标签元数据，没有 pandas 那种
   "两个 Series 运算按索引自动对齐"的语义（Series.combine-first /
   reindex 有，但普通算术不对齐）；
-- **无公开基准**：README/ARCHITECTURE 全文没有一条与 pandas/Polars
-  的对比数字。目前性能叙事完全靠"DuckDB 背书"，项目内记录过的
-  唯一性能数据是 Series.sum 下推（1M 行 0.80–5.37s → 0.006–0.061s）
-  和 with-columns 合并投影（5.659s → 0.017s），都是自我对比。
+- ~~无公开基准~~ **✅ 2026-12-11 已补**：TPC-DS 5 条查询对比（290 万行，
+  `bench/RESULT.md`），Duckula eager 全部 5 条最快（对 pandas 30–45×、
+  对 Polars 2–15×）。基准同时暴露了两条新的真实短板，见下面 5.1。
+
+### 5.1 基准实测暴露的新短板（2026-12-11，bench/RESULT.md）
+
+1. **LazyFrame 慢于 eager Frame（与直觉相反）**：同一查询
+   eager 0.060s vs lazy 0.124s。原因：`read-*` 把文件落进 TEMP TABLE
+   （0.55.0 语义），后续查询免重扫；而 `scan-*` 每次 `collect` 都重新
+   扫一遍 Parquet，计划构建的开销也每查询付一次。lazy 路径没有
+   任何跨查询复用 —— 这是 lazy 实现的真实短板，"lazy 应当更快"目前
+   不成立。~~可做的：scan-* 建视图而非每查询重扫、计划构建缓存~~
+   **✅ v2.7.0 已收口**：实测"建 VIEW"无效（VIEW 只是别名，仍每次重扫
+   Parquet：0.0136s vs 直接读 0.012s），只有 TEMP TABLE 物化才快（0.0061s）。
+   因此给 `scan-*` 加了 `:cache`（显式 opt-in，复用 read-* 的指纹表）：
+   同一 LazyFrame 重复 collect 约 2×（0.012–0.030s → 0.007–0.010s）。
+   但**三表大 join 只 collect 一次时 cache 反而慢**（0.41s vs 0.124s，
+   全列物化丢了列裁剪优势），所以默认仍不开启，详见 ARCHITECTURE §8.75。
+2. **Q3 窗口路径 Polars 慢 15×的教训反过来看**：Duckula 赢在把
+   `row_number + lag + filter` 直接翻成一条 `OVER (PARTITION BY …)`
+   交给 DuckDB —— 这印证了架构方向；但 Polars 的同形查询
+   （`int_range().over()`）0.26s 说明"窗口 + filter 组合"是各家
+   都容易踩的形状，Duckula 的 `filter(col('rn') <= 3)` 靠 DuckDB
+   优化器才没有物化全分区，依赖引擎行为而非计划层保证；
+3. **小数据下 Raku 开销未进入基准**：5 条查询都是整表算子，Raku 侧
+   只拼 SQL 字符串。逐行 map/apply（§1）不在此基准内 —— 那条路径
+   pandas/Polars 都有向量化实现，Duckula 没有，基准没有覆盖它。
 
 ---
 
@@ -181,12 +206,13 @@ method read-csv(Str:D $path, *%extra --> Duckula::Frame) {
 | # | 事项 | 为什么先做 | 工作量 |
 |---|---|---|---|
 | 0 | ~~D4 API 缺口~~ **✅ v2.4.0 已补齐**（造表 / 独热 / 分箱 / 插值 / 转置 / `assign` / `to-markdown` / `factorize`，见 §10） | 关系算子的"最后一公里" | 已做 |
-| 1 | **read-csv/read-json/read-parquet 参数透传** | 包 DuckDB 已有能力；reject-named 改成白名单透传即可 | 小 |
-| 2 | **groupby.apply 去 N+1** | 常见用法（每组过滤/topN/每组 head）可改写窗口函数单条 SQL；加 groupby.filter/head/nth 下推版 | 中 |
-| 3 | **join 的 :validate / :indicator** | SQL 可实现（前后 COUNT 校验 + CASE WHEN 标注），语义补齐 | 小 |
-| 4 | **发布基准对比**（TPC-DS 子集 / airline 数据，vs pandas 2.x / Polars） | 目前性能叙事零数字；也顺带把"何时该用 scan-*"讲清楚 | 中 |
-| 5 | **Series 比较语法糖**（先只做与标量的 > < >= <= 返回 Bool Series） | 高频惊吓点，COOKBOOK 里专门列了报错 | 小-中 |
-| 6 | CI 接线（GitHub Actions 或 gitee Go） | HANDOFF 一直挂着的事；基础测试脚本已有（tools/run-tests.raku） | 小 |
+| 1 | ~~read-csv/read-json/read-parquet 参数透传~~ **✅ v2.5.0 已做**（白名单透传 delim/skip/names/types/filename 等，零选项保持 read_csv_auto；`t/63` 19 项） | 已落地 | 已做 |
+| 2 | ~~groupby.apply 去 N+1~~ **✅ v2.6.0 部分收口**（head/nth 下推 QUALIFY，182×；`t/65` 19 项；任意 Raku 回调仍走 apply） | 高频场景已落地 | 已做 |
+| 3 | ~~join 的 :validate / :indicator~~ **✅ v2.5.0 已做**（键唯一性校验 + `_merge` 列；`t/64` 18 项） | 已落地 | 已做 |
+| 4 | ~~发布基准对比~~ **✅ 2026-12-11 已做**（`bench/RESULT.md`：TPC-DS 5 条 ×290 万行，Duckula eager 全胜；顺带暴露 lazy 慢于 eager 的短板，见 §5.1） | 性能叙事从"DuckDB 背书"变成自己的数字 | 已做 |
+| 4b | ~~lazy 路径补缓存~~ **✅ v2.7.0 已做**（`scan-*:cache` 复用 TEMP TABLE；VIEW 方案实测无效已订正，见 §5.1 / ARCHITECTURE §8.75） | 反复 collect 约 2×；大 join 单次不开启 | 已做 |
+| 5 | ~~Series 比较语法糖~~ **✅ v2.7.0 已做**（运算符重载仍不可行；`Real`/`Numeric` coercion 改为带 `.gt`/`.add` 指引的错误；`t/66` 6 项） | 高频惊吓点变成可操作的提示 | 已做 |
+| 6 | ~~CI 接线~~ **配置已补 cookbook 校验**（`.github/workflows/ci.yml` / `.workflow/duckula-ci.yml`；Gitee Go 网页端启用仍需作者操作） | 两份 CI 都跑全套测试 + 100 块 cookbook 示例 | 配置已做 |
 | 7 | Interval / FixedSizeList 读写 | 项目自评收益递减，最后做 | 大 |
 
 ---
@@ -195,12 +221,14 @@ method read-csv(Str:D $path, *%extra --> Duckula::Frame) {
 
 Duckula 的架构选择（"不拥有数据，只传 SQL"）让它在**关系算子、窗口函数、
 大数据不物化**这些核心场景上已经站到了正确的一边，API 覆盖面与
-pandas/Polars 的日常交集已完成约八成。剩余差距不是零散的 bug，而是四类
+pandas/Polars 的日常交集已完成约九成，TPC-DS 基准（§5.1）也证明整表
+算子路径不输 Polars、远超 pandas。剩余差距不是零散的 bug，而是三类
 结构性空白：**宿主语言可编程性**（Raku 没有向量生态，逐行回调天然慢）、
 **IO 参数面**（read_csv_auto 裸奔）、**语义补件**（join validate/indicator、
-真 Categorical）、**工程背书**（无 CI、无基准、单作者）。
-前两处靠"包 DuckDB 已有能力"就能补上；后两处需要设计决策，建议先出
-RFC 再动手。
+真 Categorical），外加刚被基准暴露的 **lazy 无复用**（§5.1）与
+**工程背书**（无 CI、单作者）。
+前两类靠"包 DuckDB 已有能力"就能补上；语义补件与 lazy 缓存需要设计
+决策，建议先出 RFC 再动手。
 
 ---
 

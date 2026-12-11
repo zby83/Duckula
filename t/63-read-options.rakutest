@@ -1,0 +1,87 @@
+use v6.d;
+use Test;
+use Duckula;
+use Duckula::Expr;
+
+# read-csv / read-parquet / scan-* 的参数透传（v2.5.0）
+# 1. 选项真的生效（delim / skip / names / types / header）
+# 2. 同一文件 + 不同参数 -> 不同临时表（指纹带选项）
+# 3. 未知命名参数仍被拒（安全面不变）
+# 4. 类型名白名单：非法类型名当场报错
+# 5. scan-csv / scan-parquet 的选项进入计划
+
+my $d = duckula;
+my $dir = $*TMPDIR.add("duckula-readopts-{$*PID}");
+$dir.mkdir;
+END { $dir.dir>>.unlink; $dir.rmdir }
+
+plan 25;
+
+my Str $semi = ($dir.add('semi.csv')).Str;
+spurt $semi, "id;amount;city\n1;100;北京\n2;250;上海\n";
+
+# ============ delim 透传 ============
+my $df = $d.read-csv($semi, :delim<;>);
+is-deeply $df.names.List, <id amount city>, 'delim 生效：分号分隔的列名正确';
+is-deeply $df.rows.map(*[1]).List, (100, 250), 'delim 生效：数值列读数正确';
+
+# 不给选项时走自动嗅探，行为与老版一致
+my $auto = $d.read-csv($semi);
+is $auto.names.elems, 3, '不给选项时走自动嗅探，行为与老版一致';
+
+# ============ skip / names / types 透传 ============
+my Str $named = ($dir.add('named.csv')).Str;
+spurt $named, "x,y\nignore,me\n1,42\n2,99\n";
+my $df2 = $d.read-csv($named, :skip(1), :names(<id amount>), :types({ amount => 'INTEGER' }));
+is-deeply $df2.names.List, <id amount>, 'skip + names 生效';
+is-deeply $df2.rows.map(*[1]).List, (42, 99), 'skip + names 读数正确';
+is $df2.dtypes<amount>.uc, 'INTEGER', 'types 生效：amount 被 CAST 成 INTEGER';
+
+# ============ 指纹带选项：同文件不同参数 -> 不同表 ============
+isnt $df.relation-sql, $auto.relation-sql, '同文件 + 不同 delim -> 不同临时表';
+is $d.read-csv($semi, :delim<;>).relation-sql, $df.relation-sql,
+    '同文件 + 相同参数 -> 复用同一张表';
+is $d.read-csv($semi, :delim<;>).rows.elems, 2, '复用表后数据仍正确';
+
+# ============ 安全面：未知命名参数 / 非法类型名 ============
+throws-like { $d.read-csv($semi, :bogus<1>) }, Duckula::X::Frame,
+    message => /'unknown named argument'/, 'read-csv 未知命名参数被拒';
+throws-like { $d.read-csv($semi, :types({ id => "INTEGER); DROP TABLE x --" })) },
+    Duckula::X::Frame,
+    message => /'not a plain SQL type name'/, '非法类型名被白名单拒绝';
+throws-like { $d.read-csv($semi, :names('not-a-list')) }, Duckula::X::Frame,
+    message => /'names must be a list'/, 'names 非列表被拒';
+
+# ============ Parquet 选项透传 ============
+my Str $pq = ($dir.add('part.parquet')).Str;
+$d.sql(
+    "COPY (SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS t(id, g)) "
+    ~ "TO '" ~ $pq ~ "' (FORMAT PARQUET)",
+    :unsafe
+);
+my $pf = $d.read-parquet($pq);
+is-deeply $pf.rows.map(*[0]).List, (1, 2), 'read-parquet 无选项时行为不变';
+my $pf2 = $d.read-parquet($pq, :filename);
+is $pf2.rows[0][*-1], $pq, 'read-parquet :filename 生效（末尾多出 filename 列）';
+isnt $pf.relation-sql, $pf2.relation-sql, '同 parquet + 不同选项 -> 不同表';
+
+# ============ scan-* 惰性路径 ============
+my $lazy = $d.scan-csv($semi, :delim<;>, :skip(1), :names(<id amount city>));
+ok $lazy.explain.contains("delim = ';'"), 'scan-csv 的 delim 进入计划';
+ok $lazy.explain.contains('names = ['), 'scan-csv 的 names 进入计划';
+is-deeply $lazy.collect.rows.map(*[0]).List, (1, 2), 'scan-csv 带选项 collect 读数正确';
+my $lpq = $d.scan-parquet($pq, :filename);
+ok $lpq.explain.contains('filename = true'), 'scan-parquet 的 filename 进入计划';
+
+# ============ scan-* :cache —— 首次扫盘后复用 TEMP TABLE ============
+my $cached = $d.scan-parquet($pq, :cache);
+is $cached.collect.rows.elems, 2, 'scan-parquet :cache 能 collect';
+ok !$cached.relation-sql.contains('read_parquet'),
+    ':cache 的计划指向 TEMP TABLE 而非 read_parquet';
+my $cached2 = $d.scan-parquet($pq, :cache);
+is $cached2.relation-sql, $cached.relation-sql,
+    '同文件 + :cache 复用同一张表（指纹相同）';
+is-deeply $cached2.collect.rows.map(*[0]).List, (1, 2), '复用表后读数正确';
+my $cached-csv = $d.scan-csv($semi, :delim<;>, :cache);
+is $cached-csv.collect.rows.elems, 2, 'scan-csv :cache 正常';
+ok !$cached-csv.explain.contains('read_csv('), ':cache 的 scan-csv 不再每次读文件';

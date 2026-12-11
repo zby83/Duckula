@@ -485,6 +485,31 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 
 ## 状态
 
+- **v2.7.0**：lazy 路径补缓存 + Series 报错指引。
+  `scan-csv/parquet` 新增 `:cache`（首次扫盘落 TEMP TABLE，后续 collect / 派生
+  查表不重扫，重复 collect 实测约 2×；默认 False 保持零物化语义）。
+  注意实测发现"建 VIEW"方案无效（视图只是别名，每次查询仍重扫 Parquet），
+  因此改为复用 read-* 的 TEMP TABLE 指纹表。Series 的 `Real` / `Numeric`
+  coercion 现在抛出带 `.gt/.add` 指引的错误，不再是无意义的
+  `Cannot resolve caller Real`。`t/63` 25 项、`t/66` 6 项。
+
+- **v2.6.0**：`groupby.head(n, :order-by)` / `groupby.nth(i, :order-by)`
+  下推成单条 `QUALIFY row_number() OVER (PARTITION BY …)`，替代
+  `groupby.apply` 做"每组取前 N / 第 i 行"的 N+1 路径（实测 182×，
+  `bench/RESULT.md` §6）。要求显式 `:order-by`（DuckDB 并行下无 ORDER BY
+  的 row_number 行序不定）。eager / lazy 双路径；`t/65` 19 项。
+
+- **v2.5.0**：按差距审计（`docs/GAP-ANALYSIS.md`）补齐第一阶段三项。
+  ① `read-csv` / `read-parquet` / `scan-csv` / `scan-parquet` 参数透传
+  （`delim` / `skip` / `names` / `types` / `filename` 等，零选项仍走
+  `read_csv_auto` 保持嗅探行为，指纹带选项保证同参复用、异参分表）；
+  ② `join` 的 `:validate<1:1|1:m|m:1|m:m>`（键唯一性校验，报错带列名）
+  与 `:indicator`（pandas 的 `_merge` 列）；
+  ③ CI 加 cookbook 校验（GitHub Actions 与 Gitee Go 两份配置都更新）。
+  另附 TPC-DS 基准（`bench/RESULT.md`，290 万行 × 5 查询，Duckula eager
+  全部快于 pandas/Polars；也暴露 lazy 无复用的短板）。回归：`t/63` 19 项、
+  `t/64` 18 项。
+
 - **v2.4.0**：D4 API 缺口补齐——`Session.frame` 从 Raku 值造表；
   `get-dummies` / `cut` / `qcut` / `interpolate` / `transpose` / `nunique` /
   `assign` / `to-markdown` 与 `Series.factorize`。等宽分箱第一箱左闭、
@@ -1189,8 +1214,13 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 ```bash
 raku -Ilib -e 'use Duckula; say $Duckula::VERSION'          # 注意 sigil：$Duckula::VERSION
 raku tools/run-tests.raku                                   # 全部回归（逐文件汇总）
+raku tools/check-cookbook.raku                              # COOKBOOK.md 每个代码块都要绿
 for f in t/*.rakutest; do raku -Ilib "$f"; done             # 不用脚本时
 ```
+
+CI 配置两份：`.github/workflows/ci.yml`（GitHub Actions 镜像）与
+`.workflow/duckula-ci.yml`（Gitee Go，需在仓库网页端新建流水线并指向该文件，
+详见 `HANDOFF.md` §3）。两份都跑全套测试 + cookbook 校验。
 
 安装：
 

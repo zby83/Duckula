@@ -13,3 +13,6 @@
 
 # 临时基准脚本（不随仓库发布）
 /bench-*.raku
+
+# 基准生成数据（可由 gen_data.py 重建，81MB 不入库）
+/bench/data/
