@@ -37,6 +37,7 @@
     "Duckula::SQL": "lib/Duckula/SQL.rakumod",
     "Duckula::SetOps": "lib/Duckula/SetOps.rakumod",
     "Duckula::Guard": "lib/Duckula/Guard.rakumod",
+    "Duckula::Feature": "lib/Duckula/Feature.rakumod",
     "Duckula::Clean": "lib/Duckula/Clean.rakumod",
     "Duckula::Reshape": "lib/Duckula/Reshape.rakumod",
     "Duckula::Accessor": "lib/Duckula/Accessor.rakumod",
