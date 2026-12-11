@@ -4640,6 +4640,15 @@ Parquet（0.0136 s vs 直接 read_parquet 的 0.012 s），只有 TEMP TABLE 物
 
 测试：`t/63` 25 项（含 6 项 :cache）、`t/66` 6 项。
 
+## 8.76 META6 provides 补登记 Duckula::Feature（v2.7.1）
+
+v2.4.0 新增 `lib/Duckula/Feature.rakumod` 时漏写 META6.json 的 provides，
+本地 `-Ilib` 靠文件系统解析一直正常，掩盖了问题；`zef install` 装出的包
+缺该模块，下游 `use Duckula` 报「Could not find Duckula::Feature」。
+在 supp-med 工作区装 2.7.0 时实测踩到。补 provides 条目，升 2.7.1，
+安装 + 全套测试 + 下游脚本实跑通过。教训：新增 lib/ 下的模块文件必须
+同步登记 provides，且发版前要用 `zef install .` 而不是只跑 `-Ilib` 测试。
+
 ---
 
 ## 11. 参考索引

@@ -1,5 +1,14 @@
 # 变更记录
 
+## 2.7.1（2026-12-11）
+
+**打包修复：META6 provides 补登记 `Duckula::Feature`。**
+
+v2.4.0 新增 `lib/Duckula/Feature.rakumod` 时漏写 META6 的 provides 条目，
+导致 `-Ilib` 本地跑测试正常，但 `zef install` 装出的包缺该模块，下游
+`use Duckula` 报「Could not find Duckula::Feature」。补条目后安装、测试、
+下游脚本（supp-med）实跑全部通过。纯打包修复，无代码行为变化。
+
 ## 2.4.0（2026-12-11）
 
 **D4 API 缺口补齐：造表与特征工程（对标 pandas）。**

@@ -485,6 +485,9 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 
 ## 状态
 
+- **v2.7.1**：META6 provides 补登记 `Duckula::Feature`（v2.4.0 引入时漏写，
+  `-Ilib` 本地跑正常、`zef install` 在下游报「Could not find Duckula::Feature」）。
+  纯打包修复，无代码行为变化。
 - **v2.7.0**：lazy 路径补缓存 + Series 报错指引。
   `scan-csv/parquet` 新增 `:cache`（首次扫盘落 TEMP TABLE，后续 collect / 派生
   查表不重扫，重复 collect 实测约 2×；默认 False 保持零物化语义）。
