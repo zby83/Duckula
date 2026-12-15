@@ -38,7 +38,7 @@ submethod BUILD(:$!result!, :$!schema!, :@!names, :$!session) { }
 #| Arrow 必须持有独立的 Result —— free() 会释放它，和 Frame 的 $!result
 #| 不能共享。所以这里仍然 query 一次 relation-sql（P0#1 只覆盖 rows()/
 #| column()，arrow() 的独立 Result 是必要的生命周期隔离）。
-method from-frame($frame --> Duckula::Arrow) {
+method from-frame(Mu $frame --> Duckula::Arrow) {
     my Str $sql = $frame.relation-sql;
     my $res = $frame.session.conn.query($sql);
     my $sch = arrow-schema($res);
@@ -69,11 +69,11 @@ method format-of(Str:D $column --> Str) {
 #|
 #| 回调可以只要 chunk（`-> $chunk { ... }`），也可以再要一个块序号
 #| （`-> $chunk, $i { ... }`）。
-method chunks(&code --> Nil) {
+method chunks(Callable:D $code --> Nil) {
     self!check-usable('chunks');
-    my Int $arity = &code.arity;
+    my Int $arity = $code.arity;
     with-arrow-table($!result, -> $schema, $chunk, $i {
-        $arity >= 2 ?? code($chunk, $i) !! code($chunk);
+        $arity >= 2 ?? $code($chunk, $i) !! $code($chunk);
     });
     Nil;
 }

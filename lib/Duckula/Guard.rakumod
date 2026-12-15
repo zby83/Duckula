@@ -38,7 +38,7 @@ our sub check-sql(
     Int :$params = 0,
     Bool :$strict = True,
     Bool :$allow-multi = False,
-    :$conn,
+    Mu :$conn = Any,
     --> Nil
 ) is export {
     die Duckula::X::Guard.new(reason => 'empty SQL statement')
@@ -161,7 +161,7 @@ our sub check-fragment(Str:D $sql, Int :$params = 0 --> Nil) is export {
 
 #| 给连接打开沙箱。切断 DuckDB 的文件读写、网络访问与扩展安装：
 #|   read_csv('/etc/passwd') / COPY ... TO / ATTACH 'http://...' / INSTALL ...
-our sub apply-sandbox($conn, Bool :$allow-external = False --> Nil) is export {
+our sub apply-sandbox(Mu $conn, Bool :$allow-external = False --> Nil) is export {
     return if $allow-external;
     $conn.execute('SET enable_external_access=false');
 }

@@ -21,7 +21,8 @@ unit module Duckula::FrameOps;
 #| 条件归一化：Expr 已经是渲染好的片段；字符串片段要过网关。
 #| 返回 (sql, 剩余列集合)：Expr 的列要交给 Frame 做白名单校验，字符串
 #| 片段里的列名是受信代码入口（和 filter(Str) 一致），返回空集合。
-our sub normalize-condition($cond, @args --> List) is export {
+our sub normalize-condition(Mu $cond,
+                            @args where { @args.all ~~ Any } --> List) is export {
     if $cond ~~ Duckula::Expr {
         die Duckula::X::Frame.new(
             reason => 'extra bind arguments are only valid with a SQL string condition'
@@ -45,7 +46,7 @@ our sub normalize-condition($cond, @args --> List) is export {
 our sub fill-expression(
     Str:D $column,
     Str:D $condition,
-    $other,
+    Mu $other,
     Bool:D :$mask = False,
     Str :$type,
     --> Str
@@ -68,7 +69,7 @@ our sub fill-expression(
 #| Raku 值 → SQL 字面量。Date/DateTime 先转字符串；NaN/Inf 交给
 #| sql-literal 的 `refusing non-finite numeric literal` 处理——这里主动
 #| 转成 NULL，因为 pandas 的 map/apply 里 NaN 是合法返回值。
-our sub cell-literal($v --> Str) is export {
+our sub cell-literal(Mu $v --> Str) is export {
     return 'NULL' unless $v.defined;
     # NaN 自不等；Inf 用直接比较，避开不同 Raku 版本的方法名差异。
     return 'NULL' if $v ~~ Num && ($v != $v || $v == Inf || $v == -Inf);
@@ -81,7 +82,8 @@ our sub cell-literal($v --> Str) is export {
 
 #| 一张 VALUES 表：两列 `__duckula_ord` / `v`，给写回 LEFT JOIN 用。
 #| 空列表时不能写 `VALUES ()`，退化成一条恒假的 SELECT。
-our sub values-table(Str:D $alias, @values --> Str) is export {
+our sub values-table(Str:D $alias,
+                     @values where { @values.all ~~ Any } --> Str) is export {
     if @values.elems {
         # row_number() 从 1 开始，VALUES 的序号也要从 1 开始。
         my @rows = @values.kv.map(-> $i, $v {
@@ -131,8 +133,8 @@ my sub join-values(
 our sub replace-column-sql(
     Str:D $source-sql,
     Str:D $column,
-    @values,
-    @names,
+    @values where { @values.all ~~ Any },
+    @names where { @names.all ~~ Any },
     --> Str
 ) is export {
     my ($ord, $tmp) = temp-names(@names);
@@ -158,8 +160,8 @@ our sub replace-column-sql(
 our sub add-column-sql(
     Str:D $source-sql,
     Str:D $column,
-    @values,
-    @names,
+    @values where { @values.all ~~ Any },
+    @names where { @names.all ~~ Any },
     --> Str
 ) is export {
     my ($ord, $tmp) = temp-names(@names);

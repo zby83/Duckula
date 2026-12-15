@@ -182,7 +182,11 @@ class Duckula::Session {
     #|   duckula.sql('select * from t where city = ?', $city);
     #|
     #| 值走参数绑定，不经过 SQL 文本；`?` 的个数必须与实参一致，否则当场 die。
-    method sql(Str:D $sql, *@args, Bool :$unsafe = False, *%extra --> Duckula::Frame) {
+    method sql(Str:D $sql,
+               *@args where { @args.all ~~ Any },
+               Bool :$unsafe = False,
+               *%extra where { %extra ~~ Associative }
+               --> Duckula::Frame) {
         reject-named(%extra, 'sql');
         my Str $text = self!clean($sql);
         check-sql($text, :params(@args.elems), :strict(!$unsafe && $!strict), :conn(self.conn));
@@ -219,7 +223,8 @@ class Duckula::Session {
     #|
     #| 列类型默认按每列**第一个非空值**推断；`%types` 可逐列覆盖。哈希行
     #| 的列序按首次出现排序（`sort`），不依赖哈希遍历顺序。
-    multi method frame(Positional $names, Positional $rows, :$types --> Duckula::Frame) {
+    multi method frame(Positional $names, Positional $rows,
+                       Mu :$types = Any --> Duckula::Frame) {
         my @cols = $names.List.map({ $_.Str }).List;
         die Duckula::X::Frame.new(reason => 'frame: empty column list')
             unless @cols.elems;
@@ -244,7 +249,7 @@ class Duckula::Session {
         self.sql(values-sql(@cols, @data, types => self!declared-types($types)));
     }
 
-    multi method frame(Positional $rows, :$types --> Duckula::Frame) {
+    multi method frame(Positional $rows, Mu :$types = Any --> Duckula::Frame) {
         my @rows = $rows.List;
         my @cols;
         my %seen;
@@ -304,8 +309,8 @@ class Duckula::Session {
         Bool :$normalize-names, Bool :$filename, Bool :$union-by-name,
         Bool :$hive-partitioning, Bool :$allow-quoted-nulls,
         Int :$skip, Int :$maximum-line-size, Int :$sample-size,
-        :$names, :$types,
-        *%extra,
+        Mu :$names = Any, Mu :$types = Any,
+        *%extra where { %extra ~~ Associative },
         --> Duckula::Frame
     ) {
         reject-named(%extra, 'read-csv');
@@ -337,7 +342,7 @@ class Duckula::Session {
     method read-parquet(
         Str:D $path,
         Bool :$union-by-name, Bool :$hive-partitioning, Bool :$filename,
-        *%extra,
+        *%extra where { %extra ~~ Associative },
         --> Duckula::Frame
     ) {
         reject-named(%extra, 'read-parquet');
@@ -374,12 +379,12 @@ class Duckula::Session {
     #| SQL 照旧过 Guard 的只读判定；路径走 sql-literal、别名走 quote-ident。
     method read-sql(
         Str:D $sql,
-        *@args,
+        *@args where { @args.all ~~ Any },
         Str :$db,
         Str :$alias = 'duckula_ext',
         Bool:D :$read-only = True,
         Bool :$unsafe = False,
-        *%extra,
+        *%extra where { %extra ~~ Associative },
         --> Duckula::Frame
     ) {
         reject-named(%extra, 'read-sql');
@@ -427,13 +432,13 @@ class Duckula::Session {
     #| 挂载后执行一段只读 SQL。`:db` 不给时等价于 `sql`。
     method read-sqlite(
         Str:D $sql,
-        *@args,
+        *@args where { @args.all ~~ Any },
         Str :$db,
         Str :$alias = 'duckula_sqlite',
         Bool:D :$read-only = True,
         Bool :$unsafe = False,
         Bool:D :$install = True,
-        *%extra,
+        *%extra where { %extra ~~ Associative },
         --> Duckula::Frame
     ) {
         reject-named(%extra, 'read-sqlite');
@@ -492,7 +497,7 @@ class Duckula::Session {
     #| 把一个结果集写进 SQLite 的表。`:if-exists` 三态 fail / replace / append。
     method to-sqlite(
         Str:D $table,
-        $source,
+        Mu $source,
         Str :$db!,
         Str :$alias = 'duckula_sqlite',
         Str:D :$if-exists = 'replace',
@@ -568,8 +573,8 @@ class Duckula::Session {
         Bool :$normalize-names, Bool :$filename, Bool :$union-by-name,
         Bool :$hive-partitioning, Bool :$allow-quoted-nulls,
         Int :$skip, Int :$maximum-line-size, Int :$sample-size,
-        :$names, :$types, Bool :$cache = False,
-        *%extra,
+        Mu :$names = Any, Mu :$types = Any, Bool :$cache = False,
+        *%extra where { %extra ~~ Associative },
         --> Duckula::LazyFrame
     ) {
         reject-named(%extra, 'scan-csv');
@@ -603,7 +608,7 @@ class Duckula::Session {
         Str:D $path,
         Bool :$union-by-name, Bool :$hive-partitioning, Bool :$filename,
         Bool :$cache = False,
-        *%extra,
+        *%extra where { %extra ~~ Associative },
         --> Duckula::LazyFrame
     ) {
         reject-named(%extra, 'scan-parquet');
@@ -642,7 +647,7 @@ class Duckula::Session {
         Str :$records,
         Int :$maximum-depth,
         Bool :$ignore-errors,
-        *%extra,
+        *%extra where { %extra ~~ Associative },
         --> Duckula::Frame
     ) {
         reject-named(%extra, 'read-json');
@@ -664,7 +669,7 @@ class Duckula::Session {
         Str :$records,
         Int :$maximum-depth,
         Bool :$ignore-errors,
-        *%extra,
+        *%extra where { %extra ~~ Associative },
         --> Duckula::LazyFrame
     ) {
         reject-named(%extra, 'scan-json');
@@ -694,7 +699,7 @@ class Duckula::Session {
         Str :$sheet,
         Bool:D :$header = True,
         Bool:D :$all-varchar = False,
-        *%extra,
+        *%extra where { %extra ~~ Associative },
         --> Duckula::Frame
     ) {
         reject-named(%extra, 'read-excel');
@@ -732,7 +737,7 @@ class Duckula::Session {
         Str :$sheet,
         Bool:D :$header = True,
         Bool:D :$all-varchar = False,
-        *%extra,
+        *%extra where { %extra ~~ Associative },
         --> Duckula::LazyFrame
     ) {
         reject-named(%extra, 'scan-excel');
@@ -744,7 +749,8 @@ class Duckula::Session {
     }
 
     #| 只看 xlsx 骨架：所有 sheet 名 + 行列数，不建临时表。
-    method describe-excel(Str:D $path, *%extra --> Hash) {
+    method describe-excel(Str:D $path,
+                          *%extra where { %extra ~~ Associative } --> Hash) {
         reject-named(%extra, 'describe-excel');
         die Duckula::X::Frame.new(
             reason => 'describe-excel needs file-system access, but this session is sandboxed'
@@ -774,7 +780,9 @@ class Duckula::Session {
     #| 路径；`name` / `native` 是具名且带默认值，以后要加新能力只会加具名
     #| 参数，不会改这两个键的名字或类型。
     method read-arrow(Str:D $path, Str :$name,
-                      Bool :$native = True, *%extra --> Duckula::Frame) {
+                      Bool :$native = True,
+                      *%extra where { %extra ~~ Associative }
+                      --> Duckula::Frame) {
         reject-named(%extra, 'read-arrow');
         die Duckula::X::Frame.new(
             reason => 'read-arrow needs file-system access, but this session is sandboxed'
@@ -868,7 +876,8 @@ class Duckula::Session {
     #|
     #|   $s.describe-arrow('out.arrow');
     #|   # {format => file, batches => 2, rows => 4096, fields => [...]}
-    method describe-arrow(Str:D $path, *%extra --> Hash) {
+    method describe-arrow(Str:D $path,
+                          *%extra where { %extra ~~ Associative } --> Hash) {
         reject-named(%extra, 'describe-arrow');
         die Duckula::X::Frame.new(
             reason => 'describe-arrow needs file-system access, but this session is sandboxed'
@@ -884,7 +893,10 @@ class Duckula::Session {
     #| 与 `sql` 的区别只有一条：不做只读校验（`sql` 在严格模式下会拒绝
     #| INSERT/UPDATE/CREATE）。单语句与占位符对齐这两道照旧检查 —— 写操作
     #| 一样不该被拼接注入。
-    method execute(Str:D $sql, *@args, *%extra --> Int) {
+    method execute(Str:D $sql,
+                   *@args where { @args.all ~~ Any },
+                   *%extra where { %extra ~~ Associative }
+                   --> Int) {
         reject-named(%extra, 'execute');
         my Str $text = self!clean($sql);
         check-sql($text, :params(@args.elems), :strict(False));
@@ -909,7 +921,7 @@ class Duckula::Session {
     #| `:replace(False)` 可改为严格 `CREATE MACRO`。
     method register-macro(
         Str:D $name,
-        :$params = (),
+        Mu :$params = (),
         Str:D :$body!,
         Bool:D :$replace = True,
         --> Nil
@@ -966,7 +978,8 @@ class Duckula::Session {
     #|
     #| 每行是与表列**按位置对齐**的序列；`Any` 写 NULL。表必须已经存在
     #| （用 `execute` 建，或者把结果集用 `Frame.to-table` 变成表）。
-    method insert(Str:D $table, @rows, Str :$schema --> Int) {
+    method insert(Str:D $table, @rows where { @rows.all ~~ Any },
+                  Str :$schema --> Int) {
         Duckula::Write::append-rows(self, $table, @rows, :$schema);
     }
 
@@ -977,7 +990,7 @@ class Duckula::Session {
     #| 与 `$df.to-table(...)` 等价，只是入口在会话上。
     method create-table(
         Str:D $name,
-        $source,
+        Mu $source,
         Bool:D :$replace = True,
         Bool:D :$temporary = False,
         --> Int
@@ -1014,7 +1027,7 @@ class Duckula::Session {
     #| 沙箱会话。`:if-exists` 三态：fail / replace（默认）/ append。
     method to-sql(
         Str:D $table,
-        $source,
+        Mu $source,
         Str :$db,
         Str :$alias = 'duckula_ext',
         Str :$schema,
@@ -1060,7 +1073,7 @@ class Duckula::Session {
     method sql-on-frame(
         Duckula::Frame $frame,
         Str:D $sql,
-        *@args,
+        *@args where { @args.all ~~ Any },
         Bool :$unsafe = False,
         --> Duckula::Frame
     ) {
@@ -1112,11 +1125,11 @@ class Duckula::Session {
 
     #| 登记/释放对临时视图的引用。`Frame` / `LazyFrame` 在 BUILD/DESTROY 里
     #| 成对调用；只有计数归零的视图才允许被 `drop-views` 删掉。
-    method retain-views(@names --> Nil) {
+    method retain-views(@names where { @names.all ~~ Any } --> Nil) {
         %!view-refs{$_}++ for @names;
     }
 
-    method release-views(@names --> Nil) {
+    method release-views(@names where { @names.all ~~ Any } --> Nil) {
         for @names -> $n {
             next unless %!view-refs{$n}:exists;
             my Int $left = %!view-refs{$n} - 1;

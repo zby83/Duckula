@@ -66,7 +66,7 @@ my sub attachments($session --> List) {
 
 #| 确保 `sqlite_scanner` 已加载。没装时默认 `INSTALL` + `LOAD`；
 #| `:!install` 只试 `LOAD`，失败就报错（适合离线、扩展已缓存的场景）。
-our sub ensure-sqlite($session, Bool:D :$install = True --> Nil) {
+our sub ensure-sqlite(Mu $session, Bool:D :$install = True --> Nil) {
     my $loaded = $session.conn.query(
         "SELECT count(*) FROM duckdb_extensions() "
         ~ "WHERE extension_name = 'sqlite_scanner' AND loaded"
@@ -93,7 +93,7 @@ our sub ensure-sqlite($session, Bool:D :$install = True --> Nil) {
 #| 同一文件换别名会被拒绝，避免 SQLite 层开第二个句柄。
 #| 读默认 `READ_ONLY`；写（`to-sqlite` / `attach-sqlite(:!read-only)`）才放开。
 our sub attach-sqlite(
-    $session,
+    Mu $session,
     Str:D $path,
     Str:D $alias = 'duckula_sqlite',
     Bool:D :$read-only = True,
@@ -150,7 +150,7 @@ our sub attach-sqlite(
 }
 
 #| 拆掉一个 SQLite 挂载。别名走 quote-ident，和 `detach-db` 同一条路径。
-our sub detach-sqlite($session, Str:D $alias --> Nil) is export {
+our sub detach-sqlite(Mu $session, Str:D $alias --> Nil) is export {
     Duckula::SqlDb::detach-db($session, $alias);
 }
 
@@ -161,12 +161,13 @@ our sub read-sqlite-table-sql(Str:D $table, Str:D :$alias! --> Str) is export {
 
 #| 挂载后读一张表，返回 Frame。
 our sub read-sqlite-table(
-    $session,
+    Mu $session,
     Str:D $table,
     Str:D :$db!,
     Str :$alias = 'duckula_sqlite',
     Bool:D :$read-only = True,
     Bool:D :$install = True
+    --> Any
 ) is export {
     attach-sqlite($session, $db, $alias, :$read-only, :$install);
     $session.sql(read-sqlite-table-sql($table, :$alias));
@@ -174,14 +175,15 @@ our sub read-sqlite-table(
 
 #| 挂载后执行一段只读 SQL，返回 Frame。`:db` 不给时等价于 `$session.sql`。
 our sub read-sqlite(
-    $session,
+    Mu $session,
     Str:D $sql,
-    *@args,
+    *@args where { @args.all ~~ Any },
     Str :$db,
     Str :$alias = 'duckula_sqlite',
     Bool:D :$read-only = True,
     Bool :$unsafe = False,
     Bool:D :$install = True
+    --> Any
 ) is export {
     attach-sqlite($session, $db, $alias, :$read-only, :$install) if $db.defined;
     $session.sql($sql, |@args, :$unsafe);
@@ -224,7 +226,7 @@ my sub reject-unsupported-types($session, Str:D $sql --> Nil) {
 #| 这类 SQLite 没有的嵌套类型会在写入前直接拒绝；DECIMAL 等标量类型按
 #| SQLite 动态类型落成 TEXT/VARCHAR，属于已知的类型映射。
 our sub write-sqlite-table(
-    $session,
+    Mu $session,
     Str:D $sql,
     Str:D $table,
     Str:D :$alias!,

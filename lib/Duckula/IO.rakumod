@@ -47,7 +47,7 @@ our sub csv-source-sql(
     Bool :$normalize-names, Bool :$filename, Bool :$union-by-name,
     Bool :$hive-partitioning, Bool :$allow-quoted-nulls,
     Int :$skip, Int :$maximum-line-size, Int :$sample-size,
-    :$names, :$types,
+    Mu :$names = Any, Mu :$types = Any,
     --> Str
 ) is export {
     # 零选项 -> 保持老行为（自动嗅探）。给一个选项就走显式 read_csv。
@@ -159,7 +159,7 @@ our sub excel-source-sql(
 #| 优先 LOAD（已经装过就不需要联网），失败再试 INSTALL + LOAD。
 #| 沙箱会话不尝试联网安装，直接判定不可用。整段不抛异常：调用方据此
 #| 决定走 SQL 路径还是 Raku 解码兜底。
-our sub excel-available($session --> Bool) is export {
+our sub excel-available(Mu $session --> Bool) is export {
     return False if $session.sandboxed;
 
     my $conn = $session.conn;

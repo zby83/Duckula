@@ -109,7 +109,7 @@ class Duckula::Series does Iterable {
 
     #| 来源 Frame。跨 Frame 运算要靠它的 index-cols 判断能否按 key 对齐；
     #| 手工构造的裸 Series 没有来源，这里给回 Nil。
-    method frame() { $!frame }
+    method frame(--> Any) { $!frame }
 
     #| 来源 Frame 声明的 key 列；裸 Series 没有来源时返回空 List。
     #| 之前这条信息只在四则运算内部读，v0.28.0 起作为公开自省入口。
@@ -304,7 +304,7 @@ class Duckula::Series does Iterable {
         );
     }
 
-    multi method index(Str:D :$name!, Int:D :$offset = 0) {
+    multi method index(Str:D :$name!, Int:D :$offset = 0 --> Duckula::Series) {
         my $f = self!source-frame;
         my $src = $name ∈ $f.names.Set
             ?? $f
@@ -313,7 +313,7 @@ class Duckula::Series does Iterable {
     }
 
     #| 按索引标签取一个值/一行：有 key 时委托给来源 Frame.loc。
-    method loc($label --> Duckula::Series) {
+    method loc(Mu $label --> Duckula::Series) {
         self!source-frame.loc($label).column($!name);
     }
 
@@ -413,6 +413,7 @@ class Duckula::Series does Iterable {
         Bool :$sort = True,
         Bool :$normalize = False,
         Bool :$keep-nulls = False,
+        --> Any
     ) {
         self!source-frame.value-counts(
             $!name, :$sort, :$normalize, :$keep-nulls,
@@ -472,7 +473,7 @@ class Duckula::Series does Iterable {
     #| 填空值，语义同 `Frame.fill-nulls`：
     #|   $s.fill-nulls(:value(0));
     #|   $s.fill-nulls(:strategy<ffill>);
-    method fill-nulls(:$value, Str :$strategy --> Duckula::Series) {
+    method fill-nulls(Mu :$value = Any, Str :$strategy --> Duckula::Series) {
         self!source-frame.fill-nulls($!name, :$value, :$strategy).column($!name);
     }
 
@@ -502,17 +503,20 @@ class Duckula::Series does Iterable {
 
     #| 改类型（pandas 的 `astype` / Polars 的 `cast`）。
     #| 既接受 SQL 类型串，也接受 Duckula::Dtype（nullable / category）。
-    method cast($type, Bool :$strict = False --> Duckula::Series) {
+    method cast(Mu $type, Bool :$strict = False --> Duckula::Series) {
         self!source-frame.cast($!name => $type, :$strict).column($!name);
     }
 
     #| `astype` 是 pandas 的拼法，`cast` 是 Polars 的；两个都留。
-    method astype($type, Bool :$strict = False --> Duckula::Series) {
+    method astype(Mu $type, Bool :$strict = False --> Duckula::Series) {
         self.cast($type, :$strict);
     }
 
     #| pandas 的 `pipe`：闭包拿当前 Series 作第一个参数。
-    method pipe(&fn, *@args, *%kw) { &fn(self, |@args, |%kw) }
+    method pipe(Callable:D $fn,
+                *@args where { @args.all ~~ Any },
+                *%kw where { %kw ~~ Associative }
+                --> Any) { $fn(self, |@args, |%kw) }
 
     #| pandas 的 `combine_first`：自己的 NULL 用另一个 Series 同 key 的值补。
     #| 同一来源直接 coalesce；不同来源要求声明过相同的 key（对齐语义）。
@@ -556,11 +560,11 @@ class Duckula::Series does Iterable {
     # 同来源直接逐行算；不同来源时两边要有相同的 set-index key，
     # 否则拒绝 —— 没有隐式行号，按位置对齐会静默算错行。
 
-    method add($other --> Duckula::Series) { series-binop('+', self, $other) }
-    method subtract($other --> Duckula::Series) { series-binop('-', self, $other) }
-    method multiply($other --> Duckula::Series) { series-binop('*', self, $other) }
-    method divide($other --> Duckula::Series) { series-binop('/', self, $other) }
-    method mod($other --> Duckula::Series) { series-binop('%', self, $other) }
+    method add(Mu $other --> Duckula::Series) { series-binop('+', self, $other) }
+    method subtract(Mu $other --> Duckula::Series) { series-binop('-', self, $other) }
+    method multiply(Mu $other --> Duckula::Series) { series-binop('*', self, $other) }
+    method divide(Mu $other --> Duckula::Series) { series-binop('/', self, $other) }
+    method mod(Mu $other --> Duckula::Series) { series-binop('%', self, $other) }
 
     #| 幂。DuckDB 用 power()，只接受标量指数。
     method power(Numeric:D $n --> Duckula::Series) {
@@ -579,12 +583,12 @@ class Duckula::Series does Iterable {
     }
 
     # ---- 比较：返回布尔 Series ----
-    method eq($other --> Duckula::Series) { series-binop('=', self, $other) }
-    method ne($other --> Duckula::Series) { series-binop('<>', self, $other) }
-    method gt($other --> Duckula::Series) { series-binop('>', self, $other) }
-    method lt($other --> Duckula::Series) { series-binop('<', self, $other) }
-    method ge($other --> Duckula::Series) { series-binop('>=', self, $other) }
-    method le($other --> Duckula::Series) { series-binop('<=', self, $other) }
+    method eq(Mu $other --> Duckula::Series) { series-binop('=', self, $other) }
+    method ne(Mu $other --> Duckula::Series) { series-binop('<>', self, $other) }
+    method gt(Mu $other --> Duckula::Series) { series-binop('>', self, $other) }
+    method lt(Mu $other --> Duckula::Series) { series-binop('<', self, $other) }
+    method ge(Mu $other --> Duckula::Series) { series-binop('>=', self, $other) }
+    method le(Mu $other --> Duckula::Series) { series-binop('<=', self, $other) }
 
     #| Raku 核心的 `infix:<(>` 会把两边 coercion 到 Real；Series 没有标量值，
     #| 核心报的 "Cannot resolve caller Real(Duckula::Series)" 对用户毫无指引。
@@ -618,7 +622,7 @@ class Duckula::Series does Iterable {
     #| 必须显式保护 NULL：DuckDB 的 greatest/least 会**忽略** NULL 参数，
     #| `least(NULL, 5)` 给 5，`greatest(5, 0)` 给 5 —— 一个空值被静默变成
     #| 上界，pandas 的 `clip` 却是 NULL 原样保留。CASE 挡一下才对齐。
-    method clip($lo, $hi --> Duckula::Series) {
+    method clip(Mu $lo, Mu $hi --> Duckula::Series) {
         my Str $q = col($!name).render;
         my Str $sql = 'CASE WHEN ' ~ $q ~ ' IS NULL THEN NULL ELSE greatest(least('
                     ~ $q ~ ', ' ~ sql-literal($hi) ~ '), ' ~ sql-literal($lo)
@@ -671,18 +675,22 @@ class Duckula::Series does Iterable {
 
     #| 逐元素映射。NULL 不经闭包、原样保留（和 pandas 的常用写法一致）。
     #| 闭包返回值支持数值、Bool、Str、Date/DateTime、Nil/Any。
-    method map(&fn --> Duckula::Series) {
-        my @vals = self.to-list.map(-> $v { $v.defined ?? &fn($v) !! $v }).List;
+    method map(Callable:D $fn --> Duckula::Series) {
+        my @vals = self.to-list.map(-> $v { $v.defined ?? $fn($v) !! $v }).List;
         self!write-values(@vals);
     }
 
     #| `apply` 在 Series 上是 `map` 的同义词。
-    method apply(&fn --> Duckula::Series) { self.map(&fn) }
+    method apply(Callable:D $fn --> Duckula::Series) { self.map($fn) }
 
     #| 条件替换（pandas 的 `Series.where`）：cond 为 True 保留原值，
     #| 否则换成 `$other`（默认 NULL）。NULL 条件按 False 处理。
     #| cond 可以是 Expr、同来源的布尔 Series，或带 `?` 绑定的 SQL 片段。
-    method where($cond, $other = Any, *@args, *%extra --> Duckula::Series) {
+    method where(Mu $cond where { $cond ~~ Str | Duckula::Expr | Duckula::Series },
+                 Mu $other = Any,
+                 *@args where { @args.all ~~ Any },
+                 *%extra where { %extra ~~ Associative }
+                 --> Duckula::Series) {
         reject-named(%extra, 'where');
         my Str $c;
         my Set $cols;
@@ -703,7 +711,11 @@ class Duckula::Series does Iterable {
     }
 
     #| `mask` 与 `where` 相反：cond 为 True 时替换，否则保留原值。
-    method mask($cond, $other = Any, *@args, *%extra --> Duckula::Series) {
+    method mask(Mu $cond where { $cond ~~ Str | Duckula::Expr | Duckula::Series },
+                Mu $other = Any,
+                *@args where { @args.all ~~ Any },
+                *%extra where { %extra ~~ Associative }
+                --> Duckula::Series) {
         reject-named(%extra, 'mask');
         my Str $c;
         my Set $cols;
@@ -804,7 +816,9 @@ class Duckula::Series does Iterable {
 
     #| `s.isin(1, 3)` / `s.isin([1,3])`：DuckDB 的 `IN (...)`。
     #| 空集合恒假 —— SQL 的 `IN ()` 不合法，写成 `false` 字面量。
-    method isin(*@vals, *%extra --> Duckula::Series) {
+    method isin(*@vals where { @vals.all ~~ Any },
+                *%extra where { %extra ~~ Associative }
+                --> Duckula::Series) {
         reject-named(%extra, 'isin');
         my @flat = @vals.elems == 1 && @vals[0] ~~ Positional
             ?? @vals[0].List !! @vals.List;
@@ -815,7 +829,7 @@ class Duckula::Series does Iterable {
     }
 
     #| `s.between(10, 20)`：闭区间，等价于 `s >= 10 & s <= 20`。
-    method between($lo, $hi --> Duckula::Series) {
+    method between(Mu $lo, Mu $hi --> Duckula::Series) {
         my Str $sql = col($!name).render ~ ' BETWEEN ' ~ sql-literal($lo)
                     ~ ' AND ' ~ sql-literal($hi);
         self!apply-expr(Duckula::Expr.new(sql => $sql, columns => Set.new($!name)));
@@ -857,8 +871,8 @@ class Duckula::Series does Iterable {
         );
     }
 
-    method starts-with($prefix --> Duckula::Series) { self!apply-expr(col($!name).starts-with($prefix)) }
-    method contains($needle --> Duckula::Series) { self!apply-expr(col($!name).contains($needle)) }
+    method starts-with(Str:D $prefix --> Duckula::Series) { self!apply-expr(col($!name).starts-with($prefix)) }
+    method contains(Str:D $needle --> Duckula::Series) { self!apply-expr(col($!name).contains($needle)) }
     method upper(--> Duckula::Series) { self!apply-expr(col($!name).upper) }
     method lower(--> Duckula::Series) { self!apply-expr(col($!name).lower) }
     method length(--> Duckula::Series) { self!apply-expr(col($!name).length) }

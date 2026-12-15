@@ -10,7 +10,8 @@ unit module Duckula::ArrowIPC;
 our sub parse-format(Str:D $f --> Hash) is export {
     Arrow::IPC::Format::parse-format($f)
 }
-our sub write-ipc($arrow, Str:D $path, Str:D :$format = 'file' --> Nil) is export {
+our sub write-ipc(Mu $arrow, Str:D $path,
+                  Str:D :$format = 'file' --> Nil) is export {
     # 先校验再碰文件：底层是"先截断目标文件、再校验 format"，非法值会把
     # 已有文件清成 0 字节。这里提前拒绝，并改用临时文件 + 改名，编码中途
     # 失败也不会留下半截文件。
@@ -25,6 +26,6 @@ our sub write-ipc($arrow, Str:D $path, Str:D :$format = 'file' --> Nil) is expor
     $path.IO.unlink if $path.IO.e;
     $tmp.IO.move($path);
 }
-our sub ipc-buf($arrow, Str:D :$format = 'stream' --> Buf) is export {
+our sub ipc-buf(Mu $arrow, Str:D :$format = 'stream' --> Buf) is export {
     Arrow::IPC::Write::ipc-buf($arrow, :$format)
 }

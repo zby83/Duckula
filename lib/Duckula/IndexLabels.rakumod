@@ -20,7 +20,7 @@ use Duckula::X::Frame;
 # Duckula::IndexLabels，对外由 Frame.index / Series.index 返回。
 
 #| 把标量 / 元组标签归一成与 level 数等长的列表。
-our sub label-values($label, Int:D $nlevels --> List) is export {
+our sub label-values(Mu $label, Int:D $nlevels --> List) is export {
     my @v = $label ~~ Positional:D ?? $label.List !! ($label,);
     die Duckula::X::Frame.new(
         reason => "index label needs $nlevels value(s), got {@v.elems}"
@@ -29,7 +29,7 @@ our sub label-values($label, Int:D $nlevels --> List) is export {
 }
 
 #| level 可以是位置（Int，负数从末尾算）或列名。
-our sub level-index(@levels, $level --> Int) is export {
+our sub level-index(@levels where { @levels.all ~~ Any }, Mu $level --> Int) is export {
     my Int $i = -1;
     if $level ~~ Int:D {
         $i = $level < 0 ?? $level + @levels.elems !! $level;
@@ -47,7 +47,7 @@ our sub level-index(@levels, $level --> Int) is export {
 }
 
 #| 摘掉一个 level，返回剩下的列名清单。
-our sub remove-level(@levels, $level --> List) is export {
+our sub remove-level(@levels where { @levels.all ~~ Any }, Mu $level --> List) is export {
     my Int $i = level-index(@levels, $level);
     my @out;
     for @levels.kv -> $k, $n { @out.push($n) unless $k == $i }
@@ -55,7 +55,7 @@ our sub remove-level(@levels, $level --> List) is export {
 }
 
 #| 交换两个 level 的位置，返回新的列名清单（纯元数据）。
-our sub swap-levels(@levels, $a, $b --> List) is export {
+our sub swap-levels(@levels where { @levels.all ~~ Any }, Mu $a, Mu $b --> List) is export {
     my Int $i = level-index(@levels, $a);
     my Int $j = level-index(@levels, $b);
     my @out = @levels.List;
@@ -65,7 +65,7 @@ our sub swap-levels(@levels, $a, $b --> List) is export {
 }
 
 #| 把完整标签编译成过滤表达式；列名过 quote-ident，值走 sql-literal。
-our sub index-loc-expr(@levels, $label --> Duckula::Expr) is export {
+our sub index-loc-expr(@levels where { @levels.all ~~ Any }, Mu $label --> Duckula::Expr) is export {
     my @vals = label-values($label, @levels.elems);
     my @pred = @levels.kv.map(-> $i, $n { col($n) == @vals[$i] });
     @pred.elems == 1 ?? @pred[0] !! @pred.reduce({ $^a & $^b });
@@ -110,7 +110,7 @@ class Duckula::IndexLabels does Iterable {
         $!row-based ?? ($!row-name,).List !! $!levels
     }
 
-    method name() {
+    method name(--> Str) {
         die Duckula::X::Frame.new(
             reason => "name needs exactly one level; got {self.nlevels} "
                     ~ "({self.names.join(', ')})"
@@ -143,8 +143,8 @@ class Duckula::IndexLabels does Iterable {
         }).Array;
     }
 
-    method iterator() { self.to-list.iterator }
-    method list() { self.to-list }
+    method iterator(--> Iterator) { self.to-list.iterator }
+    method list(--> List) { self.to-list }
 
     method sum(--> Mu) { self!series-at(0).sum }
     method min(--> Mu) { self!series-at(0).min }
@@ -167,7 +167,7 @@ class Duckula::IndexLabels does Iterable {
     }
 
     #| 标签是否存在。值一律走 sql-literal 转义。
-    method contains($label --> Bool) {
+    method contains(Mu $label --> Bool) {
         my @vals = label-values($label, self.nlevels);
         my @names = self.names.List;
         my Str $pred = @names.kv.map(-> $i, $n {
@@ -180,7 +180,7 @@ class Duckula::IndexLabels does Iterable {
         @rows.elems ?? (@rows[0][0] ?? True !! False) !! False;
     }
 
-    method get-level-values($level) {
+    method get-level-values(Mu $level --> Any) {
         die Duckula::X::Frame.new(
             reason => 'get-level-values is not available for a generated row index'
         ) if $!row-based;
@@ -189,7 +189,7 @@ class Duckula::IndexLabels does Iterable {
 
     #| 交换层只改对象里的 level 顺序，不碰 SQL。要连 Frame.index-cols
     #| 一起换，请用 Frame.swaplevel。
-    method swaplevel($a = 0, $b = 1 --> Duckula::IndexLabels) {
+    method swaplevel(Mu $a = 0, Mu $b = 1 --> Duckula::IndexLabels) {
         die Duckula::X::Frame.new(
             reason => 'swaplevel needs at least two levels'
         ) if self.nlevels < 2;
@@ -201,7 +201,7 @@ class Duckula::IndexLabels does Iterable {
         );
     }
 
-    method droplevel($level = -1 --> Duckula::IndexLabels) {
+    method droplevel(Mu $level = -1 --> Duckula::IndexLabels) {
         die Duckula::X::Frame.new(
             reason => 'droplevel is not available for a generated row index'
         ) if $!row-based;

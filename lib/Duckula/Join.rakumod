@@ -116,9 +116,9 @@ my sub normalize-keys($on, $lnames, $rnames --> List) {
 #|   on-sql     => `l."a" = r."b" AND …`
 #|   items      => 输出投影片段（`l."x" AS "x"`, …）
 sub join-layout(
-    $lnames,
-    $rnames,
-    :$on,
+    Mu $lnames,
+    Mu $rnames,
+    Mu :$on,
     Str :$how = 'inner',
     Str :$suffix = '_right',
     Str :$validate,
@@ -282,9 +282,9 @@ sub check-key-uniqueness($frame, @cols, Str:D $side --> Nil) {
 #| （Frame 会 `use` 本模块），所以只用它们的公开接口 —— `relation-sql`、
 #| `names`，以及 `derived($sql)` 造下游 Frame。
 sub join-frames(
-    $left,
-    $right,
-    :$on,
+    Mu $left,
+    Mu $right,
+    Mu :$on,
     Str :$how = 'inner',
     Str :$suffix = '_right',
     Str :$validate,

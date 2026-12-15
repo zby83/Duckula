@@ -53,7 +53,7 @@ my constant $FILL-HINT = 'ffill, bfill, mean or median';
 #|
 #| 每个收 `*@cols` 的算子都要它 —— 让 `$df.drop(<a b>)` 和 `$df.drop('a','b')`
 #| 都能用，不必让调用方记住哪一个。
-our sub flatten-args(@raw --> List) is export {
+our sub flatten-args(@raw where { @raw.all ~~ Any } --> List) is export {
     if @raw.elems == 1 && @raw[0] ~~ Positional {
         return @raw[0].List;
     }
@@ -66,7 +66,8 @@ our sub flatten-args(@raw --> List) is export {
 #| `$df.select('a', :bogus<1>)` 以前会照常返回、什么都不报。这是最容易
 #| 积累成"参数写了没生效"的坑，所以每个收 `*@` 的公开算子都显式收 `*%extra`
 #| 再调这个助手。
-our sub reject-named(%extra, Str:D $where --> Nil) is export {
+our sub reject-named(%extra where { %extra ~~ Associative },
+                     Str:D $where --> Nil) is export {
     return unless %extra.elems;
     my Str $list = %extra.keys.sort.join(', ');
     die Duckula::X::Frame.new(
@@ -75,7 +76,9 @@ our sub reject-named(%extra, Str:D $where --> Nil) is export {
 }
 
 #| 列名白名单校验。
-our sub need-cols(@cols, @names, Str:D $op --> Nil) is export {
+our sub need-cols(@cols where { @cols.all ~~ Any },
+                  @names where { @names.all ~~ Any },
+                  Str:D $op --> Nil) is export {
     my Set $known = @names.Set;
     for @cols -> $c {
         die Duckula::X::Frame.new(
@@ -86,7 +89,8 @@ our sub need-cols(@cols, @names, Str:D $op --> Nil) is export {
 }
 
 #| 给辅助列挑一个不与用户列名冲突的名字。
-our sub private-name(@names, Str:D $base --> Str) is export {
+our sub private-name(@names where { @names.all ~~ Any },
+                     Str:D $base --> Str) is export {
     my Set $known = @names.Set;
     my Str $n = $base;
     $n ~= '_' while $known{$n};
@@ -94,12 +98,13 @@ our sub private-name(@names, Str:D $base --> Str) is export {
 }
 
 #| 各算子共用的「子集为空就用全部列」规则。
-our sub cols-or-all(@cols, @names --> List) is export {
+our sub cols-or-all(@cols where { @cols.all ~~ Any },
+                    @names where { @names.all ~~ Any } --> List) is export {
     @cols.elems ?? @cols.List !! @names.List;
 }
 
 #| 把 Hash / Pair / Pair 列表归一成 Pair 列表，供 `rename` / `cast` 使用。
-our sub as-pairs($map, Str:D $op --> List) is export {
+our sub as-pairs(Mu $map, Str:D $op --> List) is export {
     my @pairs = do {
         if $map ~~ Associative   { $map.pairs.List }
         elsif $map ~~ Pair       { ($map,).List }
@@ -131,13 +136,14 @@ our sub as-pairs($map, Str:D $op --> List) is export {
 #|
 #| 也不用自己加 `ORDER BY`：SQL 的集合运算不保证行序，但 DuckDB 的实现是
 #| 顺序追加的，实测稳定（`t/18` 里钉住了这一点）。
-our sub concat-sql(@rels --> Str) is export {
+our sub concat-sql(@rels where { @rels.all ~~ Any } --> Str) is export {
     @rels.map({ 'SELECT * FROM (' ~ $_ ~ ') AS __duckula_cat' })
          .join("\nUNION ALL BY NAME\n");
 }
 
 #| `:strict` 下逐帧比对列名，报出「少了什么、多了什么」。
-our sub check-same-columns(@names-list, Str:D $op --> Nil) is export {
+our sub check-same-columns(@names-list where { @names-list.all ~~ Any },
+                           Str:D $op --> Nil) is export {
     my Set $base = @names-list[0].Set;
 
     for @names-list.kv -> $i, $names {
@@ -167,9 +173,9 @@ our sub check-same-columns(@names-list, Str:D $op --> Nil) is export {
 #|     `unique` 更可预期（它不保证保序），也更容易测。
 our sub unique-sql(
     Str:D $rel,
-    @cols,
+    @cols where { @cols.all ~~ Any },
     Str:D $keep,
-    @names
+    @names where { @names.all ~~ Any }
     --> Str
 ) is export {
     die Duckula::X::Frame.new(
@@ -230,7 +236,7 @@ our sub unique-sql(
 our sub value-counts-sql(
     Str:D $rel,
     Str:D $col,
-    @names,
+    @names where { @names.all ~~ Any },
     Bool :$sort = True,
     Bool :$normalize = False,
     Bool :$keep-nulls = False
@@ -267,7 +273,8 @@ our sub value-counts-sql(
 #|
 #| 一次调用里允许链式换名（`a => b` 加 `b => c`）：投影是一次成型的，不按
 #| 顺序串行套子查询，所以 `b` 既是被换走的旧名、又是新名，两者都对。
-our sub rename-items(@names, $map, Bool :$strict = True --> List) is export {
+our sub rename-items(@names where { @names.all ~~ Any }, Mu $map,
+                     Bool :$strict = True --> List) is export {
     my @pairs = as-pairs($map, 'rename');
     my Set $known = @names.Set;
 
@@ -312,7 +319,9 @@ our sub rename-items(@names, $map, Bool :$strict = True --> List) is export {
 }
 
 #| `drop` 的投影列表：删掉指定列后剩下的全部列。
-our sub drop-items(@names, @cols, Str:D $op = 'drop' --> List) is export {
+our sub drop-items(@names where { @names.all ~~ Any },
+                   @cols where { @cols.all ~~ Any },
+                   Str:D $op = 'drop' --> List) is export {
     need-cols(@cols, @names, $op);
 
     my Set $gone = @cols.Set;
@@ -336,7 +345,8 @@ our sub drop-items(@names, @cols, Str:D $op = 'drop' --> List) is export {
 #| 但前者与被丢掉的形状一一对应 —— 读谓词时不用在脑子里再做一次德摩根。
 #| 第一版就写反成 `NOT (a IS NOT NULL AND b IS NOT NULL)`（= 至少一个为空），
 #| 于是 `:how<all>` 只留下含空值的行，测试当场抓住。
-our sub null-predicate(@cols, Str:D $how --> Str) is export {
+our sub null-predicate(@cols where { @cols.all ~~ Any },
+                       Str:D $how --> Str) is export {
     die Duckula::X::Frame.new(
         reason => "drop-nulls: unknown how '$how'; expected any or all"
     ) unless $how eq 'any' || $how eq 'all';
@@ -352,7 +362,7 @@ our sub null-predicate(@cols, Str:D $how --> Str) is export {
 #|
 #| 两者必须恰好给一个。都不给是忘了写；都给是不知道要哪个 —— 静默挑一个
 #| 会让人以为另一个生效了。
-our sub fill-mode(:$value, Str :$strategy --> Str) is export {
+our sub fill-mode(Mu :$value = Any, Str :$strategy --> Str) is export {
     my Bool $has-value = $value.defined;
     my Bool $has-strategy = $strategy.defined;
 
@@ -383,7 +393,7 @@ our sub needs-seq(Str:D $mode --> Bool) is export { so %NEEDS-SEQ{$mode} }
 our sub fill-expr(
     Str:D $col,
     Str:D $mode,
-    :$value,
+    Mu :$value = Any,
     Str :$seq
     --> Str
 ) is export {
@@ -408,9 +418,9 @@ our sub fill-expr(
 
 #| 一批列的填充表达式。
 our sub fill-items(
-    @cols,
+    @cols where { @cols.all ~~ Any },
     Str:D $mode,
-    :$value,
+    Mu :$value = Any,
     Str :$seq = ''
     --> List
 ) is export {
@@ -427,7 +437,7 @@ our sub fill-items(
 }
 
 #| `* EXCLUDE (...)` 里的那串名字（空列表返回空串）。
-our sub quoted-list(@cols --> Str) is export {
+our sub quoted-list(@cols where { @cols.all ~~ Any } --> Str) is export {
     @cols.map({ quote-ident($_) }).join(', ');
 }
 
@@ -479,15 +489,15 @@ our sub check-type-name(Str:D $type --> Str) is export {
 # Duckula 其余「值不拼进 SQL 文本」的约定一致。
 our sub clean-ops-sql(
     Str:D $rel,
-    @names,
-    %types,
+    @names where { @names.all ~~ Any },
+    %types where { %types ~~ Associative },
     Bool :$trim = False,
-    :$cast,
-    :$coalesce,
-    :$rename,
-    :$drop-cols,
-    :$drop-null,
-    :$dedup
+    Mu :$cast = Any,
+    Mu :$coalesce = Any,
+    Mu :$rename = Any,
+    Mu :$drop-cols = Any,
+    Mu :$drop-null = Any,
+    Mu :$dedup = Any
     --> Str
 ) is export {
     my @cast-pairs = $cast.defined     ?? as-pairs($cast, 'clean')     !! ();

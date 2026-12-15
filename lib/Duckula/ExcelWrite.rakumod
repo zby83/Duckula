@@ -281,8 +281,8 @@ sub zip-store(@files --> Buf) {
 #| 写一份 .xlsx，返回数据行数（不含表头）。
 our sub write-xlsx(
     Str:D $path,
-    @names,
-    @rows,
+    @names where { @names.all ~~ Any },
+    @rows where { @rows.all ~~ Any },
     Str:D :$sheet = 'Sheet1',
     --> Int
 ) is export {

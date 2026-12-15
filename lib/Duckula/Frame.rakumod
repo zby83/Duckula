@@ -245,7 +245,7 @@ class Duckula::Frame {
     #| **零额外查询（v0.40.0）**：Session.sql 已经 query 过 relation-sql 了 ——
     #| rows() 直接复用 $!result / @!views，不再重查（见 ARCHITECTURE 评审 P0）。
     #| 已物化的 Frame 直接返回缓存 List。
-    method rows() {
+    method rows(--> Iterable) {
         if $!materialized {
             return @!rows.List;
         }
@@ -573,7 +573,10 @@ class Duckula::Frame {
 
     #| 在当前 Frame 上执行一段 SQL，`self` 指代它自己。
     #| 绑定方式见 Session.sql-on-frame（临时视图，不是子查询）。
-    method sql(Str:D $sql, *@args, *%named, Bool :$unsafe = False --> Duckula::Frame) {
+    method sql(Str:D $sql,
+               *@args where { @args.all ~~ Any },
+               *%named where { %named ~~ Associative },
+               Bool :$unsafe = False --> Duckula::Frame) {
         $!session.sql-on-frame(self, $sql, |@args, |%named, :$unsafe);
     }
 
@@ -584,7 +587,7 @@ class Duckula::Frame {
     #| `use Duckula::GroupBy` 形成预编译循环）。有了这个方法，它们只要
     #| `$frame.derived($sql)`，一个类型名都不用写。
     method derived(Str:D $sql, List :$index-cols, Hash :$dtype-meta,
-                   :$row-index-col --> Duckula::Frame) {
+                   Mu :$row-index-col --> Duckula::Frame) {
         Duckula::Frame.new(
             session    => $!session,
             relation-sql => $sql,
@@ -674,7 +677,7 @@ class Duckula::Frame {
         );
     }
 
-    multi method index(Str:D :$name!, Int:D :$offset = 0) {
+    multi method index(Str:D :$name!, Int:D :$offset = 0 --> Any) {
         my $src = $name ∈ self.names.Set
             ?? self
             !! self.with-row-index(:$name, :$offset);
@@ -687,7 +690,8 @@ class Duckula::Frame {
     #| 一列叫 `index`/`rn` 时按位置重新编号 —— 临时行号列只用于过滤，
     #| 结果里 EXCLUDE 掉（不会多出一列），也不会拿真实数据去过滤。
     #| 列里根本没有 `name` 时则新增这一列，与 Polars 的 with_row_index 一致。
-    method iloc($rows, Str:D :$name = 'index' --> Duckula::Frame) {
+    method iloc(Mu $rows where { $rows ~~ Any },
+                Str:D :$name = 'index' --> Duckula::Frame) {
         my @names = self.names;
         my Set $has = @names.Set;
         my Bool $reuse = $!row-index-col.defined
@@ -740,7 +744,7 @@ class Duckula::Frame {
 
     #| 按列值定位（pandas `.loc` 的单列形态）。多条件可链式。
     #| 值走 Expr 的参数绑定，列名过白名单。
-    multi method loc(Str:D $col, $value --> Duckula::Frame) {
+    multi method loc(Str:D $col, Mu $value --> Duckula::Frame) {
         die Duckula::X::Frame.new(
             reason => "loc: no column named '$col'; available: {self.names.join(', ')}"
         ) unless $col ∈ self.names.Set;
@@ -748,7 +752,7 @@ class Duckula::Frame {
     }
 
     #| pandas 风格的标签定位：单 level 传标量，MultiIndex 传完整标签元组。
-    multi method loc($label --> Duckula::Frame) {
+    multi method loc(Mu $label --> Duckula::Frame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(
             reason => 'loc(label) needs a key; call set-index first'
@@ -757,7 +761,7 @@ class Duckula::Frame {
     }
 
     #| MultiIndex 横切：按某一层取值过滤，并把该层从索引里摘掉。
-    method xs($value, :$level = 0 --> Duckula::Frame) {
+    method xs(Mu $value, Mu :$level = 0 --> Duckula::Frame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'xs needs a key; call set-index first')
             unless @keys.elems;
@@ -780,7 +784,7 @@ class Duckula::Frame {
     }
 
     #| 交换两层的位置，只改元数据，SQL 一行不动。
-    method swaplevel($a = 0, $b = 1 --> Duckula::Frame) {
+    method swaplevel(Mu $a = 0, Mu $b = 1 --> Duckula::Frame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'swaplevel needs at least two levels')
             unless @keys.elems >= 2;
@@ -788,7 +792,7 @@ class Duckula::Frame {
                      index-cols => swap-levels(@keys, $a, $b));
     }
 
-    method droplevel($level = -1 --> Duckula::Frame) {
+    method droplevel(Mu $level = -1 --> Duckula::Frame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'droplevel needs a key; call set-index first')
             unless @keys.elems;
@@ -796,7 +800,7 @@ class Duckula::Frame {
                      index-cols => remove-level(@keys, $level));
     }
 
-    method get-level-values($level) { self.index.get-level-values($level) }
+    method get-level-values(Mu $level --> Duckula::Series) { self.index.get-level-values($level) }
 
     # ---------------------------------------------------------------- 声明式 key 索引
     #
@@ -805,7 +809,10 @@ class Duckula::Frame {
 
     #| 把若干列声明为逻辑 key（pandas 的 `set_index`）。
     #| 与 pandas 不同：key 列**不从数据里消失**，所以不需要 reset_index 才能取回。
-    method set-index(*@cols, Bool :$append = False, *%extra --> Duckula::Frame) {
+    method set-index(*@cols where { @cols.all ~~ Any },
+                     Bool :$append = False,
+                     *%extra where { %extra ~~ Associative }
+                     --> Duckula::Frame) {
         reject-named(%extra, 'set-index');
         my @flat = flatten-args(@cols);
         my @keys = $append ?? (|$!index-cols.List, |@flat) !! @flat;
@@ -822,7 +829,7 @@ class Duckula::Frame {
     }
 
     #| 只摘掉一个 level（MultiIndex），列本身保留。
-    multi method reset-index($level, Bool :$drop = False --> Duckula::Frame) {
+    multi method reset-index(Mu $level, Bool :$drop = False --> Duckula::Frame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'reset-index needs a key; call set-index first')
             unless @keys.elems;
@@ -837,9 +844,9 @@ class Duckula::Frame {
     #|   $df.set-index(<id g>).reindex((1,'a'), (2,'b'));  # 多列 key
     #|
     #| 给定顺序原样输出；没有对应行的 key 留一行全 NULL（LEFT JOIN）。
-    multi method reindex(:$fill --> Duckula::Frame) { self.head(0) }
+    multi method reindex(Mu :$fill = Any --> Duckula::Frame) { self.head(0) }
 
-    multi method reindex(+@rows, :$fill --> Duckula::Frame) {
+    multi method reindex(+@rows where { @rows.all ~~ Any }, Mu :$fill = Any --> Duckula::Frame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(
             reason => 'reindex needs a key; call set-index first'
@@ -860,7 +867,9 @@ class Duckula::Frame {
     #| 列名一律过 quote-ident + 白名单（§9.5.3）：
     #|   - quote-ident 保证任何字符都退化成合法标识符；
     #|   - 白名单保证写错的列名当场报错，而不是静默多出一个 NULL 列。
-    method select(*@cols, *%extra --> Duckula::Frame) {
+    method select(*@cols where { @cols.all ~~ Any },
+                  *%extra where { %extra ~~ Associative }
+                  --> Duckula::Frame) {
         reject-named(%extra, 'select');
         my @flat = @cols.elems == 1 && @cols[0] ~~ Positional
             ?? @cols[0].List
@@ -912,7 +921,10 @@ class Duckula::Frame {
     #|
     #| 片段里的列名是裸写的（这是受信代码入口），但值和语句边界仍然受网关保护：
     #| 不许夹带多条语句，`?` 个数必须与实参一致。
-    multi method filter(Str:D $pred, *@args, *%extra --> Duckula::Frame) {
+    multi method filter(Str:D $pred,
+                        *@args where { @args.all ~~ Any },
+                        *%extra where { %extra ~~ Associative }
+                        --> Duckula::Frame) {
         reject-named(%extra, 'filter');
         check-fragment($pred, :params(@args.elems));
         my Str $p = @args.elems ?? render-bindings($pred, @args) !! $pred;
@@ -1013,7 +1025,9 @@ class Duckula::Frame {
     #| 增长（120 列约 5.6 万字符、构建 5.7 秒）；合并后只套一层。依赖关系
     #| （引用或覆盖了同一批里刚产生的列）出现时自动断开、另起一层，因此语义
     #| 与逐个调用完全一致。
-    multi method with-columns(*@exprs, *%extra --> Duckula::Frame) {
+    multi method with-columns(*@exprs where { @exprs.all ~~ Any },
+                               *%extra where { %extra ~~ Associative }
+                               --> Duckula::Frame) {
         reject-named(%extra, 'with-columns');
         my @flat = @exprs.elems == 1 && @exprs[0] ~~ Positional
             ?? @exprs[0].List
@@ -1121,7 +1135,9 @@ class Duckula::Frame {
     #|   $df.group-by(col('city').upper.alias('city_up')).agg(col('amount').max);
     #|
     #| 列名（含表达式里引用到的列）一律过白名单，拼错当场报错。
-    multi method group-by(*@keys, *%extra --> Duckula::GroupBy) {
+    multi method group-by(*@keys where { @keys.all ~~ Any },
+                          *%extra where { %extra ~~ Associative }
+                          --> Duckula::GroupBy) {
         reject-named(%extra, 'group-by');
         my @flat = @keys.elems == 1 && @keys[0] ~~ Positional
             ?? @keys[0].List
@@ -1143,7 +1159,9 @@ class Duckula::Frame {
     #|   $df.agg(len().alias('n'), col('amount').sum.alias('total'));
     #|
     #| 内部就是「零个分组键的 group-by」，所以两种写法的语义完全一致。
-    method agg(*@aggs, *%extra --> Duckula::Frame) {
+    method agg(*@aggs where { @aggs.all ~~ Any },
+               *%extra where { %extra ~~ Associative }
+               --> Duckula::Frame) {
         reject-named(%extra, 'agg');
         Duckula::GroupBy.new(frame => self, keys => ()).agg(|@aggs);
     }
@@ -1164,7 +1182,7 @@ class Duckula::Frame {
     #| 连接键的右侧列不重复输出（和 SQL 的 `USING` 语义一致）。
     multi method join(
         Duckula::Frame:D $right,
-        :$on,
+        Mu :$on = Any,
         Str :$how = 'inner',
         Str :$suffix = '_right',
         Str :$validate,
@@ -1184,8 +1202,8 @@ class Duckula::Frame {
     #| 第一行（无原生 ASOF 模式，代价更高）。`:how` 取 left（默认）/ inner。
     method merge-asof(
         Duckula::Frame:D $right,
-        :$on!, :$by, Str :$direction = 'backward', Str :$how = 'left',
-        :$tolerance, Str :$suffix = '_right',
+        Mu :$on!, Mu :$by = Any, Str :$direction = 'backward', Str :$how = 'left',
+        Mu :$tolerance = Any, Str :$suffix = '_right',
         --> Duckula::Frame
     ) {
         my Str $lk = $on ~~ Pair ?? $on.key.Str
@@ -1201,7 +1219,10 @@ class Duckula::Frame {
     }
 
     #| pandas 的 `pipe`：把当前 Frame 作为第一个参数交给闭包，便于链式复用。
-    method pipe(&fn, *@args, *%kw) { &fn(self, |@args, |%kw) }
+    method pipe(Callable:D $fn,
+                *@args where { @args.all ~~ Any },
+                *%kw where { %kw ~~ Associative }
+                --> Any) { $fn(self, |@args, |%kw) }
 
     #| 按声明的 key 做 FULL OUTER JOIN，每列左值优先、右值兜底。
     method combine-first(Duckula::Frame:D $other --> Duckula::Frame) {
@@ -1257,7 +1278,10 @@ class Duckula::Frame {
     #|
     #| 只认同会话的 Frame 拼接：跨会话拼出来的 SQL 会在错误的连接上执行，
     #| 结果要么报错要么含糊，不如在这里拦住。
-    multi method concat(*@others, Bool :$strict = False, *%extra --> Duckula::Frame) {
+    multi method concat(*@others where { @others.all ~~ Any },
+                        Bool :$strict = False,
+                        *%extra where { %extra ~~ Associative }
+                        --> Duckula::Frame) {
         reject-named(%extra, 'concat');
         my @flat = flatten-args(@others);
         die Duckula::X::Frame.new(
@@ -1295,7 +1319,10 @@ class Duckula::Frame {
     #|
     #| `first` / `last` / `none` 都**保持输入行序**：SQL 没有天然行序，所以
     #| 先钉扫描序行号、去重后再按它排回来（`Duckula::Clean::unique-sql`）。
-    multi method unique(*@subset, Str :$keep = 'first', *%extra --> Duckula::Frame) {
+    multi method unique(*@subset where { @subset.all ~~ Any },
+                        Str :$keep = 'first',
+                        *%extra where { %extra ~~ Associative }
+                        --> Duckula::Frame) {
         reject-named(%extra, 'unique');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
@@ -1336,7 +1363,10 @@ class Duckula::Frame {
     #|
     #| 未改名的列原样保留。新名撞上「没被换走的已有列」直接报错 —— 否则会
     #| 产出两列同名，之后按名取值只拿得到前一个。
-    multi method rename(*@maps, Bool :$strict = True, *%extra --> Duckula::Frame) {
+    multi method rename(*@maps where { @maps.all ~~ Any },
+                        Bool :$strict = True,
+                        *%extra where { %extra ~~ Associative }
+                        --> Duckula::Frame) {
         reject-named(%extra, 'rename');
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
         my @items = rename-items(self.names, $map, :$strict);
@@ -1362,7 +1392,9 @@ class Duckula::Frame {
     #|   $df.drop(<tmp raw>);
     #|
     #| 想把列删光会报错 —— 零列的 Frame 之后什么都做不了，这通常是笔误。
-    multi method drop(*@cols, *%extra --> Duckula::Frame) {
+    multi method drop(*@cols where { @cols.all ~~ Any },
+                      *%extra where { %extra ~~ Associative }
+                      --> Duckula::Frame) {
         reject-named(%extra, 'drop');
         my @dropped = flatten-args(@cols);
         my @items = drop-items(self.names, @dropped);
@@ -1381,7 +1413,10 @@ class Duckula::Frame {
     #|   $df.drop-nulls;                        # 任一列为空就丢
     #|   $df.drop-nulls(<city amount>);         # 只看这两列
     #|   $df.drop-nulls(:how<all>);             # 所有列都空才丢
-    multi method drop-nulls(*@subset, Str :$how = 'any', *%extra --> Duckula::Frame) {
+    multi method drop-nulls(*@subset where { @subset.all ~~ Any },
+                            Str :$how = 'any',
+                            *%extra where { %extra ~~ Associative }
+                            --> Duckula::Frame) {
         reject-named(%extra, 'drop-nulls');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
@@ -1408,7 +1443,10 @@ class Duckula::Frame {
     #| （`gist` / `rows` / `collect`）时才出现。因此**整帧填同一个值只在列类型
     #| 相容时成立**：`fill-nulls(:value(0))` 碰上 VARCHAR 列会被拒绝，混合类型
     #| 请指定列子集。
-    multi method fill-nulls(*@subset, :$value, Str :$strategy, *%extra --> Duckula::Frame) {
+    multi method fill-nulls(*@subset where { @subset.all ~~ Any },
+                            Mu :$value = Any, Str :$strategy,
+                            *%extra where { %extra ~~ Associative }
+                            --> Duckula::Frame) {
         reject-named(%extra, 'fill-nulls');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
@@ -1454,7 +1492,10 @@ class Duckula::Frame {
     #| 没提到的列原样保留。类型名过白名单（见 `Duckula::Clean::check-type-name`）：
     #| `CAST(x AS ...)` 里的类型不能参数绑定，只能拼文本，所以必须校验。
     #| 表达式级的转换用 `col('x').cast('BIGINT')`。
-    multi method cast(*@maps, Bool :$strict = False, *%extra --> Duckula::Frame) {
+    multi method cast(*@maps where { @maps.all ~~ Any },
+                      Bool :$strict = False,
+                      *%extra where { %extra ~~ Associative }
+                      --> Duckula::Frame) {
         reject-named(%extra, 'cast');
         my @names = self.names;
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
@@ -1487,7 +1528,10 @@ class Duckula::Frame {
     }
 
     #| pandas 的拼法；语义与 cast 完全一致。
-    multi method astype(*@maps, Bool :$strict = False, *%extra --> Duckula::Frame) {
+    multi method astype(*@maps where { @maps.all ~~ Any },
+                        Bool :$strict = False,
+                        *%extra where { %extra ~~ Associative }
+                        --> Duckula::Frame) {
         reject-named(%extra, 'astype');
         self.cast(|@maps, :$strict);
     }
@@ -1509,13 +1553,13 @@ class Duckula::Frame {
     #| 本方法不做索引元数据维护（需要保索引语义请改用 rename / drop）。
     multi method clean(
         Bool :$trim = False,
-        :$cast,
-        :$coalesce,
-        :$rename,
-        :$drop-cols,
-        :$drop-null,
-        :$dedup,
-        *%extra
+        Mu :$cast = Any,
+        Mu :$coalesce = Any,
+        Mu :$rename = Any,
+        Mu :$drop-cols = Any,
+        Mu :$drop-null = Any,
+        Mu :$dedup = Any,
+        *%extra where { %extra ~~ Associative }
         --> Duckula::Frame
     ) {
         reject-named(%extra, 'clean');
@@ -1537,7 +1581,10 @@ class Duckula::Frame {
     #|
     #| 默认把空列表与 NULL 各替换成 `[NULL]` 再展开，保留一行 NULL —— 与
     #| pandas / Polars 一致。展开列保持原名，之后还能继续 filter / select。
-    multi method explode(*@cols, Bool :$keep-empty = True, *%extra --> Duckula::Frame) {
+    multi method explode(*@cols where { @cols.all ~~ Any },
+                         Bool :$keep-empty = True,
+                         *%extra where { %extra ~~ Associative }
+                         --> Duckula::Frame) {
         reject-named(%extra, 'explode');
         my @names = self.names;
         my @items = explode-items(@names, flatten-args(@cols), :$keep-empty);
@@ -1556,9 +1603,12 @@ class Duckula::Frame {
     #|
     #| 值为 NULL 的行默认保留（`INCLUDE NULLS`，与 pandas `melt` 一致）；
     #| `:!keep-nulls` 切回丢 NULL 的旧行为。
-    multi method unpivot(*@on, :$index, Str :$variable-name = 'variable',
+    multi method unpivot(*@on where { @on.all ~~ Any },
+                         Mu :$index = Any, Str :$variable-name = 'variable',
                          Str :$value-name = 'value',
-                         Bool :$keep-nulls = True, *%extra --> Duckula::Frame) {
+                         Bool :$keep-nulls = True,
+                         *%extra where { %extra ~~ Associative }
+                         --> Duckula::Frame) {
         reject-named(%extra, 'unpivot');
         my @names = self.names;
         my @idx = $index.defined ?? flatten-args(($index,)) !! ();
@@ -1576,9 +1626,12 @@ class Duckula::Frame {
     #|
     #| 位置参数的 `@on` 与 `:value-vars` 等价，`:id-vars` 与 `:index` 等价；
     #| 两者同时给时以 `:index` / `:value-vars` 为准（pandas 的命名习惯）。
-    multi method melt(*@on, :$index, :$id-vars, :$value-vars,
+    multi method melt(*@on where { @on.all ~~ Any },
+                      Mu :$index = Any, Mu :$id-vars = Any, Mu :$value-vars = Any,
                       Str :$var-name = 'variable', Str :$value-name = 'value',
-                      Bool :$keep-nulls = True, *%extra --> Duckula::Frame) {
+                      Bool :$keep-nulls = True,
+                      *%extra where { %extra ~~ Associative }
+                      --> Duckula::Frame) {
         reject-named(%extra, 'melt');
         my $idx = $index.defined ?? $index !! $id-vars;
         my @un = @on.elems
@@ -1601,9 +1654,9 @@ class Duckula::Frame {
     #| 为什么不用 DuckDB 原生 PIVOT：它被语句分类器判成 MULTI，过不了只读
     #| 守卫；条件聚合达到同样效果，列名还可控（§8.17）。
     method pivot(
-        :$on!,
-        :$index,
-        :$values,
+        Mu :$on!,
+        Mu :$index = Any,
+        Mu :$values = Any,
         Str :$agg = 'sum',
         Bool :$keep-nulls = False,
         --> Duckula::Frame
@@ -1639,12 +1692,12 @@ class Duckula::Frame {
     #| `normalize` 接受 'all' / 'index' / 'columns'，True 等价于 'all'，False 等价于 ''。
     #| 给了 `values` 就变成加权表：`aggfunc(values)` 而不是每行计 1。
     method crosstab(
-        :$index!,
-        :$columns!,
-        :$values,
+        Mu :$index!,
+        Mu :$columns!,
+        Mu :$values = Any,
         Str :$agg = 'count',
-        :$normalize = '',
-        :$fill-value,
+        Mu :$normalize = '',
+        Mu :$fill-value = Any,
         Bool :$keep-nulls = False,
         --> Duckula::Frame
     ) {
@@ -1673,12 +1726,12 @@ class Duckula::Frame {
     #| 默认聚合是 `mean`（pandas 的默认值），和 `pivot` 的 `sum` 不同。
     #| `margins` 加一行/一列合计（键名 'All'），走 GROUPING SETS。
     method pivot-table(
-        :$index!,
-        :$columns!,
-        :$values,
+        Mu :$index!,
+        Mu :$columns!,
+        Mu :$values = Any,
         Str :$agg = 'mean',
         Bool :$margins = False,
-        :$fill-value,
+        Mu :$fill-value = Any,
         Bool :$keep-nulls = False,
         --> Duckula::Frame
     ) {
@@ -1713,7 +1766,7 @@ class Duckula::Frame {
     #|
     #| `n` 走 `RESERVOIR`、`frac` 走 `BERNOULLI`，两者只能给一个。种子走
     #| `REPEATABLE`，同一输入同一种子必得同一批行。
-    method sample(Int :$n, :$frac, Int :$seed --> Duckula::Frame) {
+    method sample(Int :$n, Mu :$frac = Any, Int :$seed --> Duckula::Frame) {
         self.derived(sample-sql($!relation-sql, :$n, :$frac, :$seed));
     }
 
@@ -1721,12 +1774,12 @@ class Duckula::Frame {
 
     #| 相关矩阵。首列是行标签（真实列，声明为 key），其余列名是原数值列。
     #| pearson / spearman；:$columns 不给时用全部列。
-    method corr(Str:D :$method = 'pearson', :$columns --> Duckula::Frame) {
+    method corr(Str:D :$method = 'pearson', Mu :$columns = Any --> Duckula::Frame) {
         self!stats-matrix(:fn<corr>, :$method, :$columns);
     }
 
     #| 协方差矩阵；:$ddof(0) 改为总体协方差。
-    method cov(Int:D :$ddof = 1, :$columns --> Duckula::Frame) {
+    method cov(Int:D :$ddof = 1, Mu :$columns = Any --> Duckula::Frame) {
         self!stats-matrix(:fn(cov-fn(:$ddof)), :$columns);
     }
 
@@ -1744,12 +1797,12 @@ class Duckula::Frame {
     }
 
     #| 每列偏度 / 超额峰度，返回单行 Frame（列名保持原样）。
-    method skew(:$columns --> Duckula::Frame) {
+    method skew(Mu :$columns = Any --> Duckula::Frame) {
         my @cols = norm-stat-cols($columns, self.names, 'skew');
         require-numeric(@cols, self.dtypes, 'skew');
         self.derived(row-stats-sql($!relation-sql, @cols, 'skewness'));
     }
-    method kurt(:$columns --> Duckula::Frame) {
+    method kurt(Mu :$columns = Any --> Duckula::Frame) {
         my @cols = norm-stat-cols($columns, self.names, 'kurt');
         require-numeric(@cols, self.dtypes, 'kurt');
         self.derived(row-stats-sql($!relation-sql, @cols, 'kurtosis'));
@@ -1757,7 +1810,7 @@ class Duckula::Frame {
 
     #| 按列值取前 / 后 n 行（pandas 的 nlargest / nsmallest）。
     #| $columns 可给一列或多列，不给时按全部列排序；keep 见 Stats 构件层。
-    method nlargest(Int:D $n, $columns = Nil,
+    method nlargest(Int:D $n, Mu $columns = Nil,
                     Str:D :$keep = 'first' --> Duckula::Frame) {
         my @by = $columns.defined
             ?? norm-stat-cols($columns, self.names, 'nlargest')
@@ -1765,7 +1818,7 @@ class Duckula::Frame {
         self.derived(top-n-sql($!relation-sql, @by, $n,
                                desc => True, :$keep, known => self.names));
     }
-    method nsmallest(Int:D $n, $columns = Nil,
+    method nsmallest(Int:D $n, Mu $columns = Nil,
                      Str:D :$keep = 'first' --> Duckula::Frame) {
         my @by = $columns.defined
             ?? norm-stat-cols($columns, self.names, 'nsmallest')
@@ -1804,9 +1857,11 @@ class Duckula::Frame {
     #| 和 pandas 的两处差别：哑变量固定是 INTEGER 0/1（pandas 3.0 起是
     #| bool）；生成的列名撞上已有列时**报错**而不是静默覆盖 —— 覆盖会让
     #| 下游按名取列拿到错的那一列。
-    multi method get-dummies(*@cols, :$prefix, Str :$sep = '_',
+    multi method get-dummies(*@cols where { @cols.all ~~ Any },
+                             Mu :$prefix = Any, Str :$sep = '_',
                              Bool :$drop-first = False, Bool :$dummy-na = False,
-                             *%extra --> Duckula::Frame) {
+                             *%extra where { %extra ~~ Associative }
+                             --> Duckula::Frame) {
         reject-named(%extra, 'get-dummies');
         my List $names = self.names;
         my List $picked = flatten-args(@cols);
@@ -1846,9 +1901,10 @@ class Duckula::Frame {
     #|
     #| 返回的是「原列 + 一列分箱」的 Frame（不是 Series）：这样能直接接
     #| `group-by` / `value-counts`；只要那一列就 `.column('age_bin')`。
-    method cut(Str:D $col, :$bins!, :$labels, Bool :$right = True,
+    method cut(Str:D $col, Mu :$bins!, Mu :$labels = Any, Bool :$right = True,
                Bool :$include-lowest = False, Str :$name,
-               *%extra --> Duckula::Frame) {
+               *%extra where { %extra ~~ Associative }
+               --> Duckula::Frame) {
         reject-named(%extra, 'cut');
         my List $names = self.names;
         need-cols(($col,), $names, 'cut');
@@ -1880,8 +1936,9 @@ class Duckula::Frame {
     #|
     #| 分位点重复（同一取值占了多档）时相邻重复边会合并，等价于 pandas 的
     #| `duplicates='drop'`。整列同一个值时无法分箱，直接报错。
-    method qcut(Str:D $col, Int :$q = 4, :$labels, Str :$name,
-                *%extra --> Duckula::Frame) {
+    method qcut(Str:D $col, Int :$q = 4, Mu :$labels = Any, Str :$name,
+                *%extra where { %extra ~~ Associative }
+                --> Duckula::Frame) {
         reject-named(%extra, 'qcut');
         my List $names = self.names;
         need-cols(($col,), $names, 'qcut');
@@ -1952,7 +2009,10 @@ class Duckula::Frame {
     #| 语义跟 pandas 的默认一致：只补**中间**的空洞，前导 / 尾随的 NULL 原地
     #| 保留；结果列统一转成 DOUBLE（pandas 也把整数列插成浮点）。
     #| 不给 `:order-by` 时按当前行序（有 `__duckula_seq` 用它，否则用扫描序）。
-    multi method interpolate(*@cols, Str :$order-by, *%extra --> Duckula::Frame) {
+    multi method interpolate(*@cols where { @cols.all ~~ Any },
+                             Str :$order-by,
+                             *%extra where { %extra ~~ Associative }
+                             --> Duckula::Frame) {
         reject-named(%extra, 'interpolate');
         my List $names = self.names;
         my Hash $types = self.dtypes;
@@ -2108,7 +2168,9 @@ class Duckula::Frame {
     #|
     #| 值是 Expr 就按表达式算，是普通值就当一个常量（走 sql-literal）。
     #| 覆盖已有列时保持原列序（同 `with-column`）。
-    multi method assign(*@pairs, *%named --> Duckula::Frame) {
+    multi method assign(*@pairs where { @pairs.all ~~ Any },
+                        *%named where { %named ~~ Associative }
+                        --> Duckula::Frame) {
         # `assign(c => 7)` 在 Raku 里是**具名参数**，`assign(('c' => 7))` 才是
         # 位置 Pair；两种都收（对应 pandas `df.assign(**kwargs)`）。
         my @all = @pairs.List;
@@ -2305,31 +2367,42 @@ class Duckula::Frame {
     }
 
     #| 条件为真的位置保留原值，其余替换为 `$other`（默认 NULL）。
-    method where($cond, $other = Any, *@args, *%extra --> Duckula::Frame) {
+    method where(Mu $cond where { $cond ~~ Str | Duckula::Expr | Duckula::Series },
+                 Mu $other = Any,
+                 *@args where { @args.all ~~ Any },
+                 *%extra where { %extra ~~ Associative }
+                 --> Duckula::Frame) {
         reject-named(%extra, 'where');
         self!fill-frame($cond, $other, @args, :!mask);
     }
 
     #| 条件为真的位置替换为 `$other`，其余保留原值。
-    method mask($cond, $other = Any, *@args, *%extra --> Duckula::Frame) {
+    method mask(Mu $cond where { $cond ~~ Str | Duckula::Expr | Duckula::Series },
+                Mu $other = Any,
+                *@args where { @args.all ~~ Any },
+                *%extra where { %extra ~~ Associative }
+                --> Duckula::Frame) {
         reject-named(%extra, 'mask');
         self!fill-frame($cond, $other, @args, :mask);
     }
 
     #| pandas 的 `query`：就是 SQL 片段过滤，`and/or/not` 都能用；
     #| 值走 `?` 绑定（`$df.query('amount > ?', 100)`）。
-    method query(Str:D $expr, *@args, *%extra --> Duckula::Frame) {
+    method query(Str:D $expr,
+                 *@args where { @args.all ~~ Any },
+                 *%extra where { %extra ~~ Associative }
+                 --> Duckula::Frame) {
         reject-named(%extra, 'query');
         self.filter($expr, |@args);
     }
 
     #| 把 Raku 闭包作用在指定列上，返回整张 Frame（该列被替换）。
     #| 闭包作用于每个非 NULL 元素；NULL 原样保留。
-    method map(&fn, Str:D :$column! --> Duckula::Frame) {
+    method map(Callable:D $fn, Str:D :$column! --> Duckula::Frame) {
         die Duckula::X::Frame.new(reason => "no column named '$column'")
             unless $column ∈ self.names.Set;
         my @vals = self.column($column).to-list(:typed)
-                       .map(-> $v { $v.defined ?? &fn($v) !! $v }).List;
+                       .map(-> $v { $v.defined ?? $fn($v) !! $v }).List;
         self.derived(replace-column-sql(
             $!relation-sql, $column, @vals, self.names));
     }
@@ -2341,17 +2414,17 @@ class Duckula::Frame {
     #| 与 pandas 的区别：pandas 的 axis=0 是把**整列 Series** 交给闭包；
     #| 这里按元素调用，更好预测，也避免把计算搬出 DuckDB 之后还要重建
     #| Series。需要整列语义时直接写 `$df.column('x')` 再交给闭包。
-    method apply(&fn, Int:D :$axis = 0 --> Duckula::Frame) {
+    method apply(Callable:D $fn, Int:D :$axis = 0 --> Duckula::Frame) {
         die Duckula::X::Frame.new(reason => 'apply axis must be 0 or 1')
             unless $axis == 0 || $axis == 1;
 
         if $axis == 0 {
             my $f = self;
-            $f = $f.map(&fn, :column($_)) for self.names;
+            $f = $f.map($fn, :column($_)) for self.names;
             return $f;
         }
 
-        my @vals = self.rows.map(-> $row { &fn($row) }).List;
+        my @vals = self.rows.map(-> $row { $fn($row) }).List;
         my Str $col = '__duckula_apply';
         $col ~= '_' while $col ∈ self.names.Set;
         self.derived(add-column-sql(
@@ -2359,7 +2432,7 @@ class Duckula::Frame {
     }
 
     #| pandas 的 `DataFrame.applymap`：逐元素映射，等价于 apply(:axis(0))。
-    method applymap(&fn --> Duckula::Frame) { self.apply(&fn, :axis(0)) }
+    method applymap(Callable:D $fn --> Duckula::Frame) { self.apply($fn, :axis(0)) }
 
     #| 时间重采样。`$df.resample('15min', :on<ts>).agg(col('v').sum.alias('s'))`。
     #| 先按规则把时间列换成桶起点，再走 group-by，所以聚合语义、列名

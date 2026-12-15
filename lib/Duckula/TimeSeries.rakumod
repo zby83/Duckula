@@ -101,27 +101,27 @@ our sub resample-bucket-sql(Str:D $rule, Str:D $column --> Str) is export {
 class Duckula::Rolling {
     has &.run is required;
     has Int $.window is required;
-    method sum   { &!run('sum') }
-    method mean  { &!run('mean') }
-    method min   { &!run('min') }
-    method max   { &!run('max') }
-    method count { &!run('count') }
-    method std   { &!run('std') }
-    method var   { &!run('var') }
-    method median { &!run('median') }
+    method sum(--> Any)   { &!run('sum') }
+    method mean(--> Any)  { &!run('mean') }
+    method min(--> Any)   { &!run('min') }
+    method max(--> Any)   { &!run('max') }
+    method count(--> Any) { &!run('count') }
+    method std(--> Any)   { &!run('std') }
+    method var(--> Any)   { &!run('var') }
+    method median(--> Any) { &!run('median') }
 }
 
 #| `s.expanding` 返回的对象，方法与 Rolling 一致。
 class Duckula::Expanding {
     has &.run is required;
-    method sum   { &!run('sum') }
-    method mean  { &!run('mean') }
-    method min   { &!run('min') }
-    method max   { &!run('max') }
-    method count { &!run('count') }
-    method std   { &!run('std') }
-    method var   { &!run('var') }
-    method median { &!run('median') }
+    method sum(--> Any)   { &!run('sum') }
+    method mean(--> Any)  { &!run('mean') }
+    method min(--> Any)   { &!run('min') }
+    method max(--> Any)   { &!run('max') }
+    method count(--> Any) { &!run('count') }
+    method std(--> Any)   { &!run('std') }
+    method var(--> Any)   { &!run('var') }
+    method median(--> Any) { &!run('median') }
 }
 
 #| `s.ewm(...)` 返回的对象。DuckDB 没有指数加权窗口函数，这里在 Raku
@@ -133,7 +133,7 @@ class Duckula::Ewm {
     has Int:D $.min-periods = 1;
     has &.write is required;
 
-    method mean {
+    method mean(--> Any) {
         my @out;
         my Num $num = 0e0;
         my Num $den = 0e0;
@@ -180,7 +180,9 @@ class Duckula::Resample {
     has Str:D $.column is required;
     has Str:D $.bucket is required;
 
-    method agg(*@exprs, *%extra) {
+    method agg(*@exprs where { @exprs.all ~~ Any },
+               *%extra where { %extra ~~ Associative }
+               --> Any) {
         reject-named(%extra, 'resample().agg');
         die Duckula::X::Frame.new(reason => 'resample().agg() needs at least one expression')
             unless @exprs.elems;

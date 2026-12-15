@@ -43,10 +43,10 @@ our sub crosstab-sql(
     Str:D $rel,
     Str:D $row,
     Str:D $col,
-    @keys,
+    @keys where { @keys.all ~~ Any },
     Str :$normalize = '',
-    :$fill-value,
-    :$values,
+    Mu :$fill-value = Any,
+    Mu :$values = Any,
     Str :$agg = 'count',
     --> Str
 ) is export {
@@ -98,13 +98,13 @@ our sub crosstab-sql(
 #| 补成 'All'，和 pandas 一致；代价是 index 列的类型会变成字符串。
 our sub pivot-table-sql(
     Str:D $rel,
-    @index,
-    @on,
-    @keys,
-    @values,
+    @index where { @index.all ~~ Any },
+    @on where { @on.all ~~ Any },
+    @keys where { @keys.all ~~ Any },
+    @values where { @values.all ~~ Any },
     Str:D $agg,
     Bool :$margins = False,
-    :$fill-value,
+    Mu :$fill-value = Any,
     --> Str
 ) is export {
     my @cols = @on.List;

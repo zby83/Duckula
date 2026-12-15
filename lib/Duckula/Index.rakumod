@@ -45,7 +45,9 @@ our sub with-row-index-sql(
 
 #| 行号列必须显式存在。不偷偷加一列，免得 `iloc` 在用户没意识到的
 #| 情况下把「当前扫描序」当成永久身份。
-our sub check-index-column(Str:D $name, @names, Str:D $op --> Nil) is export {
+our sub check-index-column(Str:D $name,
+                           @names where { @names.all ~~ Any },
+                           Str:D $op --> Nil) is export {
     die Duckula::X::Frame.new(
         reason => "$op: no index column '$name'; call with-row-index first "
                 ~ "(available: {@names.join(', ')})"
@@ -58,7 +60,7 @@ my sub idx-value(Int:D $i, Str:D $nq --> Str) {
 }
 
 #| 把 Int / Range / Positional 归一成 WHERE 谓词。
-our sub iloc-predicate($rows, Str:D $name, Str:D $nq --> Str) is export {
+our sub iloc-predicate(Mu $rows, Str:D $name, Str:D $nq --> Str) is export {
     my Str $q = quote-ident($name);
 
     if $rows ~~ Int:D {
@@ -112,8 +114,9 @@ my sub iloc-order($rows, Str:D $name, Str:D $nq --> Str) {
 #| `:$drop` 额外排掉一列（v0.52.0）：用户数据里本来就有同名 `index`
 #| 列、又不是我们标记的行号时，`Frame.iloc` 会临时造一行号列做过滤，
 #| 过滤完必须把它扔掉 —— 否则结果会悄悄多出一列。
-our sub iloc-sql(Str:D $sql, Str:D $name, $rows, @names = (),
-                 :$drop --> Str) is export {
+our sub iloc-sql(Str:D $sql, Str:D $name, Mu $rows,
+                 @names where { @names.all ~~ Any } = (),
+                 Mu :$drop = Any --> Str) is export {
     my Set $known = @names.Set;
     my Str $n  = '__duckula_n';
     $n ~= '_' while $n ∈ $known;
@@ -169,7 +172,9 @@ our sub iloc-sql(Str:D $sql, Str:D $name, $rows, @names = (),
 # 之后它们还在，Frame 派生时只需把列名清单带过去。
 
 #| 校验 key 列确实存在，且不与自己重复。
-our sub check-index-cols(@cols, @names, Str:D $op --> Nil) is export {
+our sub check-index-cols(@cols where { @cols.all ~~ Any },
+                         @names where { @names.all ~~ Any },
+                         Str:D $op --> Nil) is export {
     need-cols(@cols, @names, $op);
     my %seen;
     for @cols -> $c {
@@ -185,7 +190,11 @@ our sub check-index-cols(@cols, @names, Str:D $op --> Nil) is export {
 #| 用一张 `VALUES` 临时键表带 `__duckula_ord` 列来保序，而不是
 #| `ORDER BY CASE`：多列 key 时 CASE 写起来很丑，而且值要绑两次。
 #| `@rows` 是 List of List，每个内层 List 与 `@keys` 一一对应。
-our sub reindex-sql(Str:D $sql, @keys, @rows, @names = (), :$fill --> Str) is export {
+our sub reindex-sql(Str:D $sql,
+                    @keys where { @keys.all ~~ Any },
+                    @rows where { @rows.all ~~ Any },
+                    @names where { @names.all ~~ Any } = (),
+                    Mu :$fill = Any --> Str) is export {
     my @qk = @keys.map({ quote-ident($_) });
     my Set $key-set = @keys.Set;
     my $ord = '__duckula_ord';
@@ -228,7 +237,7 @@ our sub reindex-sql(Str:D $sql, @keys, @rows, @names = (), :$fill --> Str) is ex
 #| index 对齐语义。key 重复时两边做笛卡尔积，和 pandas 一致。
 our sub align-binop-sql(
     Str:D $lsql, Str:D $rsql,
-    @keys, Str:D $lcol, Str:D $rcol,
+    @keys where { @keys.all ~~ Any }, Str:D $lcol, Str:D $rcol,
     Str:D $op, Str:D $out,
     --> Str
 ) is export {
@@ -250,7 +259,7 @@ our sub align-binop-sql(
 #| 按 key 对齐后取 coalesce（v0.31.0）：pandas `Series.combine_first`。
 our sub align-coalesce-sql(
     Str:D $lsql, Str:D $rsql,
-    @keys, Str:D $lcol, Str:D $rcol, Str:D $out,
+    @keys where { @keys.all ~~ Any }, Str:D $lcol, Str:D $rcol, Str:D $out,
     --> Str
 ) is export {
     my @sel = @keys.map({
@@ -271,7 +280,10 @@ our sub align-coalesce-sql(
 #| 整张 Frame 的 combine_first：按声明的 key 做 FULL OUTER JOIN，
 #| 每列取左值优先、右值兜底；右边独有的列也一并带进来。
 our sub combine-first-sql(
-    Str:D $lsql, Str:D $rsql, @keys, @lnames, @rnames,
+    Str:D $lsql, Str:D $rsql,
+    @keys where { @keys.all ~~ Any },
+    @lnames where { @lnames.all ~~ Any },
+    @rnames where { @rnames.all ~~ Any },
     --> Str
 ) is export {
     my @sel = @keys.map({

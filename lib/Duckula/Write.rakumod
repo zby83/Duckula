@@ -79,7 +79,7 @@ sub count-rows($session, Str:D $sql --> Int) {
 #|
 #| 返回写出的行数。压缩算法见 `PARQUET-COMPRESSION`，默认 zstd。
 our sub write-parquet(
-    $session,
+    Mu $session,
     Str:D $sql,
     Str:D $path,
     Str:D :$compression = 'zstd',
@@ -109,7 +109,7 @@ our sub write-parquet(
 #| 返回写出的行数。`:$null` 给定后，NULL 写成那个字符串（DuckDB 的 NULL
 #| 选项）；不给就按 DuckDB 默认（空字段）。
 our sub write-csv(
-    $session,
+    Mu $session,
     Str:D $sql,
     Str:D $path,
     Bool:D :$header = True,
@@ -142,7 +142,7 @@ our sub write-csv(
 #| `ARRAY true` 产出一个 JSON 数组，`FORMAT NDJSON` 产出行分隔 JSON。
 #| 和读入侧一样，路径走 sql-literal，格式字符串走白名单。
 our sub write-json(
-    $session,
+    Mu $session,
     Str:D $sql,
     Str:D $path,
     Str:D :$format = 'array',
@@ -181,12 +181,12 @@ our sub write-json(
 #| `$rows` / `$names` 可以是可调用对象（惰性 thunk）：原生路径不会调用它，
 #| 只有兜底路径才求值，避免白白把整张表拉进内存。
 our sub write-excel(
-    $session,
+    Mu $session,
     Str:D $sql,
     Str:D $path,
     Str:D :$sheet = 'Sheet1',
-    :$rows = Nil,
-    :$names = Nil,
+    Mu :$rows = Nil,
+    Mu :$names = Nil,
     --> Int
 ) is export {
     need-file-access($session, 'to-excel');
@@ -243,7 +243,7 @@ our sub write-excel(
 #| 数据不出 DuckDB，所以比写文件快，也**不受沙箱限制**。返回表里的行数。
 #| `:replace` 默认 True —— 与 pandas `to_sql(if_exists='replace')` 对齐。
 our sub create-table(
-    $session,
+    Mu $session,
     Str:D $sql,
     Str:D $name,
     Bool:D :$replace = True,
@@ -261,7 +261,7 @@ our sub create-table(
 #|
 #| 数据同样不出 DuckDB。返回实际插入的行数。
 our sub insert-into(
-    $session,
+    Mu $session,
     Str:D $sql,
     Str:D $name,
     --> Int
@@ -277,9 +277,9 @@ our sub insert-into(
 #| 一行不过 Raku；这边是「数据本来就在 Raku 里」，必须逐行过 Appender。
 #| 一次失败整批回滚，不会留下半截数据（DB::DuckDB 的既有语义）。
 our sub append-rows(
-    $session,
+    Mu $session,
     Str:D $table,
-    @rows,
+    @rows where { @rows.all ~~ Any },
     Str :$schema,
     --> Int
 ) is export {

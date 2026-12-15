@@ -87,8 +87,8 @@ my constant %REVERSE = (
 #|   dtype('category', categories => <a b>, ordered => True)
 #|   dtype('datetime64[ns, Asia/Shanghai]')  带时区的 aware 时间
 our sub dtype(
-    $spec,
-    :@categories = (),
+    Mu $spec,
+    :@categories where { @categories.all ~~ Any } = (),
     Bool :$ordered = False,
     Bool :$nullable,
     --> Duckula::Dtype
@@ -161,13 +161,15 @@ our sub dtype-from-sql(Str:D $sql --> Duckula::Dtype) is export {
 }
 
 #| cast / astype 的统一入口：Dtype 原样用，其余字符串过 dtype()。
-our sub as-dtype($spec --> Duckula::Dtype) is export {
+our sub as-dtype(Mu $spec --> Duckula::Dtype) is export {
     $spec ~~ Duckula::Dtype ?? $spec !! dtype($spec);
 }
 
 #| 类别未指定时从数据里推断（pandas `astype('category')` 的行为）。
 #| 用 CAST(... AS VARCHAR) 统一类别值的表示，NULL 不算一个类别。
-our sub infer-categories($session, Str:D $source-sql, Str:D $col, @params = () --> List) is export {
+our sub infer-categories(Mu $session, Str:D $source-sql, Str:D $col,
+                         @params where { @params.all ~~ Any } = ()
+                         --> List) is export {
     my Str $q = 'SELECT DISTINCT CAST(' ~ quote-ident($col) ~ ' AS VARCHAR) '
               ~ 'FROM (' ~ $source-sql ~ ') AS __duckula_cat '
               ~ 'WHERE ' ~ quote-ident($col) ~ ' IS NOT NULL ORDER BY 1';
@@ -178,15 +180,19 @@ our sub infer-categories($session, Str:D $source-sql, Str:D $col, @params = () -
 }
 
 #| 推断缺失的 categories；其他 Dtype 原样返回。
-our sub resolve-dtype($session, Str:D $source-sql, Str:D $col,
-                      Duckula::Dtype:D $d, @params = () --> Duckula::Dtype) is export {
+our sub resolve-dtype(Mu $session, Str:D $source-sql, Str:D $col,
+                      Duckula::Dtype:D $d,
+                      @params where { @params.all ~~ Any } = ()
+                      --> Duckula::Dtype) is export {
     return $d unless $d.is-categorical && !$d.categories.elems;
     $d.clone(categories => infer-categories($session, $source-sql, $col, @params));
 }
 
 #| 非空约束：dtype('int64') / :strict 时检查源列有没有 NULL。
-our sub check-dtype-nulls($session, Str:D $source-sql, Str:D $col,
-                          Duckula::Dtype:D $d, @params = (), Bool:D :$strict = False --> Nil) is export {
+our sub check-dtype-nulls(Mu $session, Str:D $source-sql, Str:D $col,
+                          Duckula::Dtype:D $d,
+                          @params where { @params.all ~~ Any } = (),
+                          Bool:D :$strict = False --> Nil) is export {
     return unless $strict || !$d.nullable;
     # count() 是 nullable BIGINT，rakupp 上有 bitmap 解码缺陷；VARCHAR 稳定。
     my Str $q = 'SELECT CAST(count(*) FILTER (WHERE ' ~ quote-ident($col)
@@ -204,7 +210,9 @@ our sub check-dtype-nulls($session, Str:D $source-sql, Str:D $col,
 
 #| Categorical 用的列表达式。类别值走字面量，列名走 quote-ident。
 #| 未知值映射到 NULL，与 pandas 的 CategoricalDtype 行为一致。
-our sub categorical-expr(Str:D $col, @categories --> Duckula::Expr) is export {
+our sub categorical-expr(Str:D $col,
+                         @categories where { @categories.all ~~ Any }
+                         --> Duckula::Expr) is export {
     my @when = @categories.kv.map(-> $i, $c {
         'WHEN ' ~ quote-ident($col) ~ ' = ' ~ sql-literal($c.Str) ~ ' THEN ' ~ $i
     });
@@ -237,5 +245,5 @@ class Duckula::CatAccessor {
 
     method categories(--> List) { $!dtype.categories.List }
     method ordered(--> Bool) { $!dtype.ordered }
-    method codes() { $!apply.(categorical-expr($!col, $!dtype.categories)) }
+    method codes(--> Any) { $!apply.(categorical-expr($!col, $!dtype.categories)) }
 }

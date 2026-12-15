@@ -121,7 +121,7 @@ multi sub sql-literal(Blob:D $value --> Str) is export {
     die "unsupported SQL literal: Blob (use a hex string or a VARCHAR parameter)";
 }
 
-multi sub sql-literal($value --> Str) is export {
+multi sub sql-literal(Mu $value --> Str) is export {
     die "unsupported SQL literal: {$value.raku}";
 }
 
@@ -387,7 +387,8 @@ our sub replace-bare-ident(
 #| 要能塞进 `CREATE TEMP VIEW ... AS <sql>`，而视图定义不允许带绑定参数。
 #| 值都来自调用方的 Raku 变量，经 sql-literal 转义后内联，语义与绑定等价。
 #| 执行时仍然走真绑定（值不经过 SQL 文本），内联版本只用于回溯引用。
-our sub render-bindings(Str:D $sql, @values --> Str) is export {
+our sub render-bindings(Str:D $sql,
+                        @values where { @values.all ~~ Any } --> Str) is export {
     my @ch = $sql.comb;
     my @mask = code-mask($sql);
     my Int $n = @ch.elems;

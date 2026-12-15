@@ -61,7 +61,8 @@ class Duckula::LazyFrame {
     #| 和 agg-from-spec 一样是「协议方法」——GroupBy 不能 use LazyFrame
     #| （会形成预编译循环），只能按名字问它认不认这个协议。
     #| 传入的 SQL 可能带着上游计划的 `?` 占位符，这里显式接住参数。
-    method group-derived(Str:D $sql, *@params --> Duckula::LazyFrame) {
+    method group-derived(Str:D $sql, *@params where { @params.all ~~ Any }
+                         --> Duckula::LazyFrame) {
         my ($, @upstream) = self!compiled;
         # $sql 已经把上游 SQL 嵌进去了；这里只把参数原样带上。
         self!derive(plan-source($sql, |@upstream.List, |@params.List));
@@ -117,12 +118,12 @@ class Duckula::LazyFrame {
 
     #| 取一列成 Series；惰性路径只能先 `collect`。返回类型不写
     #| `Duckula::Series` —— 本模块刻意不 use Series（前向引用会崩 resolver）。
-    method column(Str:D $name) {
+    method column(Str:D $name --> Any) {
         self.collect.column($name);
     }
 
     #| 真的执行。等价于 `duckula.sql(计划渲染出的 SQL)`，但参数走绑定。
-    method collect() {
+    method collect(--> Any) {
         my ($sql, $params) = self!compiled;
         my $f = $params.elems
             ?? $!session.sql($sql, |$params)
@@ -137,7 +138,7 @@ class Duckula::LazyFrame {
     #|
     #| 惰性路径没法把 Arrow 也推迟 —— Arrow 的 chunk 就是执行结果本身 ——
     #| 所以这里是计划树的终点，语义等同 `self.collect.arrow`。
-    method arrow() {
+    method arrow(--> Any) {
         self.collect.arrow;
     }
 
@@ -279,14 +280,20 @@ class Duckula::LazyFrame {
         self!derive(plan-filter($!plan, $pred.render));
     }
 
-    multi method filter(Str:D $pred, *@args, *%extra --> Duckula::LazyFrame) {
+    multi method filter(Str:D $pred,
+                        *@args where { @args.all ~~ Any },
+                        *%extra where { %extra ~~ Associative }
+                        --> Duckula::LazyFrame) {
         reject-named(%extra, 'filter');
         check-fragment($pred, :params(@args.elems));
         self!derive(plan-filter($!plan, $pred, |@args));
     }
 
     #| pandas 风格别名：与 filter(Str) 完全同义。
-    method query(Str:D $expr, *@args, *%extra --> Duckula::LazyFrame) {
+    method query(Str:D $expr,
+                 *@args where { @args.all ~~ Any },
+                 *%extra where { %extra ~~ Associative }
+                 --> Duckula::LazyFrame) {
         reject-named(%extra, 'query');
         self.filter($expr, |@args);
     }
@@ -295,27 +302,35 @@ class Duckula::LazyFrame {
     #| 类型（`schema` 本身要执行一次 DESCRIBE），所以这两步在惰性路径上是
     #| **物化点**：先 `collect` 成 Frame、做完再 `.lazy` 回去。结果语义与
     #| eager 版本完全一致（t/12 的 eager/lazy 对账）。行数与列序不变。
-    multi method where($cond, $other = Any, *@args, *%extra --> Duckula::LazyFrame) {
+    multi method where(Mu $cond where { $cond ~~ Str | Duckula::Expr || $cond.^can('frame') },
+                       Mu $other = Any,
+                       *@args where { @args.all ~~ Any },
+                       *%extra where { %extra ~~ Associative }
+                       --> Duckula::LazyFrame) {
         reject-named(%extra, 'where');
         self.collect.where($cond, $other, |@args).lazy;
     }
 
-    multi method mask($cond, $other = Any, *@args, *%extra --> Duckula::LazyFrame) {
+    multi method mask(Mu $cond where { $cond ~~ Str | Duckula::Expr || $cond.^can('frame') },
+                      Mu $other = Any,
+                      *@args where { @args.all ~~ Any },
+                      *%extra where { %extra ~~ Associative }
+                      --> Duckula::LazyFrame) {
         reject-named(%extra, 'mask');
         self.collect.mask($cond, $other, |@args).lazy;
     }
 
     #| 闭包映射要走 Raku 侧计算，天然是物化点；语义同 `Frame.map`。
-    method map(&fn, Str:D :$column! --> Duckula::LazyFrame) {
-        self.collect.map(&fn, :$column).lazy;
+    method map(Callable:D $fn, Str:D :$column! --> Duckula::LazyFrame) {
+        self.collect.map($fn, :$column).lazy;
     }
 
     #| 语义同 `Frame.apply`；闭包在 Raku 里跑，所以先 `collect`。
-    method apply(&fn, Int:D :$axis = 0 --> Duckula::LazyFrame) {
-        self.collect.apply(&fn, :$axis).lazy;
+    method apply(Callable:D $fn, Int:D :$axis = 0 --> Duckula::LazyFrame) {
+        self.collect.apply($fn, :$axis).lazy;
     }
 
-    method applymap(&fn --> Duckula::LazyFrame) { self.apply(&fn, :axis(0)) }
+    method applymap(Callable:D $fn --> Duckula::LazyFrame) { self.apply($fn, :axis(0)) }
 
     # ---------------------------------------------------------------- 逻辑索引
     # 与 Frame 同语义：行号是一列显式投影，不藏元数据。能进 Plan 树的
@@ -339,7 +354,7 @@ class Duckula::LazyFrame {
         );
     }
 
-    multi method index(Str:D :$name!, Int:D :$offset = 0) {
+    multi method index(Str:D :$name!, Int:D :$offset = 0 --> Any) {
         my $src = $name ∈ self.names.Set
             ?? self
             !! self.with-row-index(:$name, :$offset);
@@ -349,7 +364,8 @@ class Duckula::LazyFrame {
     #| 按行号取子集（语义见 `Frame.iloc`）。只有被 `with-row-index` 标记过
     #| 的列才复用；数据里恰好同名的列按位置重新编号，临时行号列过滤后
     #| EXCLUDE 掉，不会在结果里多出一列。
-    method iloc($rows, Str:D :$name = 'index' --> Duckula::LazyFrame) {
+    method iloc(Mu $rows where { $rows ~~ Any },
+                Str:D :$name = 'index' --> Duckula::LazyFrame) {
         my @names = self.names;
         my Set $has = @names.Set;
         my Bool $reuse = $!row-index-col.defined
@@ -391,14 +407,14 @@ class Duckula::LazyFrame {
         );
     }
 
-    multi method loc(Str:D $col, $value --> Duckula::LazyFrame) {
+    multi method loc(Str:D $col, Mu $value --> Duckula::LazyFrame) {
         die Duckula::X::Frame.new(
             reason => "loc: no column named '$col'; available: {self.names.join(', ')}"
         ) unless $col ∈ self.names.Set;
         self.filter(col($col) == $value);
     }
 
-    multi method loc($label --> Duckula::LazyFrame) {
+    multi method loc(Mu $label --> Duckula::LazyFrame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(
             reason => 'loc(label) needs a key; call set-index first'
@@ -406,7 +422,7 @@ class Duckula::LazyFrame {
         self.filter(index-loc-expr(@keys, $label));
     }
 
-    method xs($value, :$level = 0 --> Duckula::LazyFrame) {
+    method xs(Mu $value, Mu :$level = 0 --> Duckula::LazyFrame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'xs needs a key; call set-index first')
             unless @keys.elems;
@@ -430,26 +446,29 @@ class Duckula::LazyFrame {
         ));
     }
 
-    method swaplevel($a = 0, $b = 1 --> Duckula::LazyFrame) {
+    method swaplevel(Mu $a = 0, Mu $b = 1 --> Duckula::LazyFrame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'swaplevel needs at least two levels')
             unless @keys.elems >= 2;
         self!derive($!plan, index-cols => swap-levels(@keys, $a, $b));
     }
 
-    method droplevel($level = -1 --> Duckula::LazyFrame) {
+    method droplevel(Mu $level = -1 --> Duckula::LazyFrame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'droplevel needs a key; call set-index first')
             unless @keys.elems;
         self!derive($!plan, index-cols => remove-level(@keys, $level));
     }
 
-    method get-level-values($level) { self.collect.index.get-level-values($level) }
+    method get-level-values(Mu $level --> List) { self.collect.index.get-level-values($level) }
 
     # ---------------------------------------------------------------- 声明式 key 索引
     # 与 eager 同语义：key 清单是元数据，不进 Plan 树；collect 时贴回 Frame。
 
-    method set-index(*@cols, Bool :$append = False, *%extra --> Duckula::LazyFrame) {
+    method set-index(*@cols where { @cols.all ~~ Any },
+                     Bool :$append = False,
+                     *%extra where { %extra ~~ Associative }
+                     --> Duckula::LazyFrame) {
         reject-named(%extra, 'set-index');
         my @flat = flatten-args(@cols);
         my @keys = $append ?? (|$!index-cols.List, |@flat) !! @flat;
@@ -464,7 +483,7 @@ class Duckula::LazyFrame {
         $drop ?? $f.drop(@keys) !! $f;
     }
 
-    multi method reset-index($level, Bool :$drop = False --> Duckula::LazyFrame) {
+    multi method reset-index(Mu $level, Bool :$drop = False --> Duckula::LazyFrame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'reset-index needs a key; call set-index first')
             unless @keys.elems;
@@ -473,9 +492,9 @@ class Duckula::LazyFrame {
         $drop ?? $f.drop((@keys[level-index(@keys, $level)],).List) !! $f;
     }
 
-    multi method reindex(:$fill --> Duckula::LazyFrame) { self.head(0) }
+    multi method reindex(Mu :$fill = Any --> Duckula::LazyFrame) { self.head(0) }
 
-    multi method reindex(+@rows, :$fill --> Duckula::LazyFrame) {
+    multi method reindex(+@rows where { @rows.all ~~ Any }, Mu :$fill = Any --> Duckula::LazyFrame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(
             reason => 'reindex needs a key; call set-index first'
@@ -493,7 +512,9 @@ class Duckula::LazyFrame {
     }
 
     #| 投影。列名过白名单。
-    method select(*@cols, *%extra --> Duckula::LazyFrame) {
+    method select(*@cols where { @cols.all ~~ Any },
+                  *%extra where { %extra ~~ Associative }
+                  --> Duckula::LazyFrame) {
         reject-named(%extra, 'select');
         my @flat = @cols.elems == 1 && @cols[0] ~~ Positional
             ?? @cols[0].List
@@ -570,7 +591,9 @@ class Duckula::LazyFrame {
     #| 一次加多列（Polars 的 `with_columns`）。语义与逐个 `with-column` 相同，
     #| 但把**互不依赖**的表达式合并进同一个计划节点：否则 N 列会套 N 层
     #| Project，渲染出的 SQL 长度按平方增长。
-    multi method with-columns(*@exprs, *%extra --> Duckula::LazyFrame) {
+    multi method with-columns(*@exprs where { @exprs.all ~~ Any },
+                               *%extra where { %extra ~~ Associative }
+                               --> Duckula::LazyFrame) {
         reject-named(%extra, 'with-columns');
         my @flat = @exprs.elems == 1 && @exprs[0] ~~ Positional
             ?? @exprs[0].List
@@ -667,7 +690,9 @@ class Duckula::LazyFrame {
 
     #| 分组，返回中间对象（和 eager 路径是同一个类）。
     #| `GroupBy.agg` 会调我们的 `agg-from-spec`，于是聚合也进计划树。
-    method group-by(*@keys, *%extra --> Duckula::GroupBy) {
+    method group-by(*@keys where { @keys.all ~~ Any },
+                    *%extra where { %extra ~~ Associative }
+                    --> Duckula::GroupBy) {
         reject-named(%extra, 'group-by');
         my @flat = @keys.elems == 1 && @keys[0] ~~ Positional
             ?? @keys[0].List
@@ -684,7 +709,9 @@ class Duckula::LazyFrame {
         Duckula::GroupBy.new(frame => self, keys => @exprs);
     }
 
-    method agg(*@aggs, *%extra --> Duckula::LazyFrame) {
+    method agg(*@aggs where { @aggs.all ~~ Any },
+               *%extra where { %extra ~~ Associative }
+               --> Duckula::LazyFrame) {
         reject-named(%extra, 'agg');
         Duckula::GroupBy.new(frame => self, keys => ()).agg(|@aggs);
     }
@@ -784,7 +811,10 @@ class Duckula::LazyFrame {
     #     照样保留（子查询 SQL 总在外层子句之前）。
 
     #| 纵向拼接（同 `Frame.concat`，右侧可以混用 Frame 与 LazyFrame）。
-    multi method concat(*@others, Bool :$strict = False, *%extra --> Duckula::LazyFrame) {
+    multi method concat(*@others where { @others.all ~~ Any },
+                        Bool :$strict = False,
+                        *%extra where { %extra ~~ Associative }
+                        --> Duckula::LazyFrame) {
         reject-named(%extra, 'concat');
         my @flat = flatten-args(@others);
         die Duckula::X::Frame.new(
@@ -829,7 +859,10 @@ class Duckula::LazyFrame {
     }
 
     #| 去重（语义见 `Frame.unique`）。
-    multi method unique(*@subset, Str :$keep = 'first', *%extra --> Duckula::LazyFrame) {
+    multi method unique(*@subset where { @subset.all ~~ Any },
+                        Str :$keep = 'first',
+                        *%extra where { %extra ~~ Associative }
+                        --> Duckula::LazyFrame) {
         reject-named(%extra, 'unique');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
@@ -858,7 +891,10 @@ class Duckula::LazyFrame {
     }
 
     #| 改列名（语义见 `Frame.rename`）。进计划树，所以后面接 filter 能合并。
-    multi method rename(*@maps, Bool :$strict = True, *%extra --> Duckula::LazyFrame) {
+    multi method rename(*@maps where { @maps.all ~~ Any },
+                        Bool :$strict = True,
+                        *%extra where { %extra ~~ Associative }
+                        --> Duckula::LazyFrame) {
         reject-named(%extra, 'rename');
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
         my $f = self!derive(plan-project(
@@ -879,7 +915,9 @@ class Duckula::LazyFrame {
     }
 
     #| 删列（语义见 `Frame.drop`）。
-    multi method drop(*@cols, *%extra --> Duckula::LazyFrame) {
+    multi method drop(*@cols where { @cols.all ~~ Any },
+                      *%extra where { %extra ~~ Associative }
+                      --> Duckula::LazyFrame) {
         reject-named(%extra, 'drop');
         my @dropped = flatten-args(@cols);
         my $f = self!derive(plan-project(
@@ -894,7 +932,10 @@ class Duckula::LazyFrame {
     }
 
     #| 删掉含空值的行（语义见 `Frame.drop-nulls`）。这就是一个过滤，能合并。
-    multi method drop-nulls(*@subset, Str :$how = 'any', *%extra --> Duckula::LazyFrame) {
+    multi method drop-nulls(*@subset where { @subset.all ~~ Any },
+                            Str :$how = 'any',
+                            *%extra where { %extra ~~ Associative }
+                            --> Duckula::LazyFrame) {
         reject-named(%extra, 'drop-nulls');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
@@ -904,7 +945,10 @@ class Duckula::LazyFrame {
     }
 
     #| 填空值（语义见 `Frame.fill-nulls`）。
-    multi method fill-nulls(*@subset, :$value, Str :$strategy, *%extra --> Duckula::LazyFrame) {
+    multi method fill-nulls(*@subset where { @subset.all ~~ Any },
+                            Mu :$value = Any, Str :$strategy,
+                            *%extra where { %extra ~~ Associative }
+                            --> Duckula::LazyFrame) {
         reject-named(%extra, 'fill-nulls');
         my @names = self.names;
         my @cols = cols-or-all(flatten-args(@subset), @names);
@@ -934,7 +978,10 @@ class Duckula::LazyFrame {
     }
 
     #| 改列类型（语义见 `Frame.cast`）。
-    multi method cast(*@maps, Bool :$strict = False, *%extra --> Duckula::LazyFrame) {
+    multi method cast(*@maps where { @maps.all ~~ Any },
+                      Bool :$strict = False,
+                      *%extra where { %extra ~~ Associative }
+                      --> Duckula::LazyFrame) {
         reject-named(%extra, 'cast');
         my @names = self.names;
         my $map = @maps.elems == 1 ?? @maps[0] !! @maps.List;
@@ -965,7 +1012,10 @@ class Duckula::LazyFrame {
     }
 
     #| pandas 的拼法；语义与 cast 一致。
-    multi method astype(*@maps, Bool :$strict = False, *%extra --> Duckula::LazyFrame) {
+    multi method astype(*@maps where { @maps.all ~~ Any },
+                        Bool :$strict = False,
+                        *%extra where { %extra ~~ Associative }
+                        --> Duckula::LazyFrame) {
         reject-named(%extra, 'astype');
         self.cast(|@maps, :$strict);
     }
@@ -976,13 +1026,13 @@ class Duckula::LazyFrame {
     #| （和 `schema` 一样只问 schema、不搬数据），其余操作直接压进计划树。
     multi method clean(
         Bool :$trim = False,
-        :$cast,
-        :$coalesce,
-        :$rename,
-        :$drop-cols,
-        :$drop-null,
-        :$dedup,
-        *%extra
+        Mu :$cast = Any,
+        Mu :$coalesce = Any,
+        Mu :$rename = Any,
+        Mu :$drop-cols = Any,
+        Mu :$drop-null = Any,
+        Mu :$dedup = Any,
+        *%extra where { %extra ~~ Associative }
         --> Duckula::LazyFrame
     ) {
         reject-named(%extra, 'clean');
@@ -1028,7 +1078,10 @@ class Duckula::LazyFrame {
     }
 
     #| 展开列表列（语义见 `Frame.explode`）。unnest 是合法投影，进计划树。
-    multi method explode(*@cols, Bool :$keep-empty = True, *%extra --> Duckula::LazyFrame) {
+    multi method explode(*@cols where { @cols.all ~~ Any },
+                         Bool :$keep-empty = True,
+                         *%extra where { %extra ~~ Associative }
+                         --> Duckula::LazyFrame) {
         reject-named(%extra, 'explode');
         my @names = self.names;
         my @items = explode-items(@names, flatten-args(@cols), :$keep-empty);
@@ -1036,9 +1089,12 @@ class Duckula::LazyFrame {
     }
 
     #| 宽转长（语义见 `Frame.unpivot`）。UNPIVOT 是表函数，断成 Source 节点。
-    multi method unpivot(*@on, :$index, Str :$variable-name = 'variable',
+    multi method unpivot(*@on where { @on.all ~~ Any },
+                         Mu :$index = Any, Str :$variable-name = 'variable',
                          Str :$value-name = 'value',
-                         Bool :$keep-nulls = True, *%extra --> Duckula::LazyFrame) {
+                         Bool :$keep-nulls = True,
+                         *%extra where { %extra ~~ Associative }
+                         --> Duckula::LazyFrame) {
         reject-named(%extra, 'unpivot');
         my @names = self.names;
         my @idx = $index.defined ?? flatten-args(($index,)) !! ();
@@ -1056,9 +1112,12 @@ class Duckula::LazyFrame {
     }
 
     #| pandas 命名的 `unpivot`（语义见 `Frame.melt`）。
-    multi method melt(*@on, :$index, :$id-vars, :$value-vars,
+    multi method melt(*@on where { @on.all ~~ Any },
+                      Mu :$index = Any, Mu :$id-vars = Any, Mu :$value-vars = Any,
                       Str :$var-name = 'variable', Str :$value-name = 'value',
-                      Bool :$keep-nulls = True, *%extra --> Duckula::LazyFrame) {
+                      Bool :$keep-nulls = True,
+                      *%extra where { %extra ~~ Associative }
+                      --> Duckula::LazyFrame) {
         reject-named(%extra, 'melt');
         my $idx = $index.defined ?? $index !! $id-vars;
         my @un = @on.elems
@@ -1071,9 +1130,9 @@ class Duckula::LazyFrame {
     #| 长转宽（语义见 `Frame.pivot`）。分组值要先查一遍数据，因此这里和 eager
     #| 一样会在建算子时跑一次 DISTINCT；计划树本身退化成 Source 节点。
     method pivot(
-        :$on!,
-        :$index,
-        :$values,
+        Mu :$on!,
+        Mu :$index = Any,
+        Mu :$values = Any,
         Str :$agg = 'sum',
         Bool :$keep-nulls = False,
         --> Duckula::LazyFrame
@@ -1105,12 +1164,12 @@ class Duckula::LazyFrame {
 
     #| 频率交叉表（语义见 `Frame.crosstab`）。退成 Source，因为要先 DISTINCT 取值。
     method crosstab(
-        :$index!,
-        :$columns!,
-        :$values,
+        Mu :$index!,
+        Mu :$columns!,
+        Mu :$values = Any,
         Str :$agg = 'count',
-        :$normalize = '',
-        :$fill-value,
+        Mu :$normalize = '',
+        Mu :$fill-value = Any,
         Bool :$keep-nulls = False,
         --> Duckula::LazyFrame
     ) {
@@ -1133,12 +1192,12 @@ class Duckula::LazyFrame {
 
     #| 聚合透视表（语义见 `Frame.pivot-table`）。
     method pivot-table(
-        :$index!,
-        :$columns!,
-        :$values,
+        Mu :$index!,
+        Mu :$columns!,
+        Mu :$values = Any,
         Str :$agg = 'mean',
         Bool :$margins = False,
-        :$fill-value,
+        Mu :$fill-value = Any,
         Bool :$keep-nulls = False,
         --> Duckula::LazyFrame
     ) {
@@ -1167,7 +1226,7 @@ class Duckula::LazyFrame {
     }
 
     #| 采样（语义见 `Frame.sample`）。USING SAMPLE 属于 FROM 子句，退成 Source。
-    method sample(Int :$n, :$frac, Int :$seed --> Duckula::LazyFrame) {
+    method sample(Int :$n, Mu :$frac = Any, Int :$seed --> Duckula::LazyFrame) {
         my ($sql, $params) = self!compiled;
         self!derive(plan-source(
             sample-sql($sql, :$n, :$frac, :$seed), |$params.List
@@ -1178,10 +1237,10 @@ class Duckula::LazyFrame {
     # 统计矩阵 / top-n 都是「整表重排 + 聚合」，不进 Plan 树，包成 Source；
     # :index-cols 让 collect() 把矩阵的行标签声明贴回 Frame（见 §8.20）。
 
-    method corr(Str:D :$method = 'pearson', :$columns --> Duckula::LazyFrame) {
+    method corr(Str:D :$method = 'pearson', Mu :$columns = Any --> Duckula::LazyFrame) {
         self!stats-source(:fn<corr>, :$method, :$columns);
     }
-    method cov(Int:D :$ddof = 1, :$columns --> Duckula::LazyFrame) {
+    method cov(Int:D :$ddof = 1, Mu :$columns = Any --> Duckula::LazyFrame) {
         self!stats-source(:fn(cov-fn(:$ddof)), :$columns);
     }
 
@@ -1199,14 +1258,14 @@ class Duckula::LazyFrame {
                     index-cols => ($label,).List);
     }
 
-    method skew(:$columns --> Duckula::LazyFrame) {
+    method skew(Mu :$columns = Any --> Duckula::LazyFrame) {
         my @cols = norm-stat-cols($columns, self.names, 'skew');
         require-numeric(@cols, self.schema, 'skew');
         my ($sql, $params) = self!compiled;
         self!derive(plan-source(row-stats-sql($sql, @cols, 'skewness'),
                                 |$params.List));
     }
-    method kurt(:$columns --> Duckula::LazyFrame) {
+    method kurt(Mu :$columns = Any --> Duckula::LazyFrame) {
         my @cols = norm-stat-cols($columns, self.names, 'kurt');
         require-numeric(@cols, self.schema, 'kurt');
         my ($sql, $params) = self!compiled;
@@ -1214,7 +1273,7 @@ class Duckula::LazyFrame {
                                 |$params.List));
     }
 
-    method nlargest(Int:D $n, $columns = Nil,
+    method nlargest(Int:D $n, Mu $columns = Nil,
                     Str:D :$keep = 'first' --> Duckula::LazyFrame) {
         my @by = $columns.defined
             ?? norm-stat-cols($columns, self.names, 'nlargest')
@@ -1225,7 +1284,7 @@ class Duckula::LazyFrame {
             |$params.List,
         ));
     }
-    method nsmallest(Int:D $n, $columns = Nil,
+    method nsmallest(Int:D $n, Mu $columns = Nil,
                      Str:D :$keep = 'first' --> Duckula::LazyFrame) {
         my @by = $columns.defined
             ?? norm-stat-cols($columns, self.names, 'nsmallest')
@@ -1244,7 +1303,8 @@ class Duckula::LazyFrame {
     }
 
     #| 连接。右侧可以是 `LazyFrame`，也可以是 `Frame`（自动包成 Source 节点）。
-    method join($right, :$on, Str :$how = 'inner', Str :$suffix = '_right',
+    method join(Mu $right where { $right ~~ Duckula::LazyFrame || $right.^can('relation-sql') },
+                Mu :$on = Any, Str :$how = 'inner', Str :$suffix = '_right',
                 Str :$validate, Bool :$indicator = False
                 --> Duckula::LazyFrame) {
         die Duckula::X::Frame.new(
@@ -1274,9 +1334,9 @@ class Duckula::LazyFrame {
     #| 近似连接，语义见 Frame.merge-asof。右侧的占位符先固化为字面量，
     #| 左侧参数留到 collect 再绑定；所以这一步仍算半个计划边界。
     method merge-asof(
-        $right,
-        :$on!, :$by, Str :$direction = 'backward', Str :$how = 'left',
-        :$tolerance, Str :$suffix = '_right',
+        Mu $right where { $right ~~ Duckula::LazyFrame || $right.^can('relation-sql') },
+        Mu :$on!, Mu :$by = Any, Str :$direction = 'backward', Str :$how = 'left',
+        Mu :$tolerance = Any, Str :$suffix = '_right',
         --> Duckula::LazyFrame
     ) {
         my ($lsql, $lparams) = self!compiled;
@@ -1300,10 +1360,14 @@ class Duckula::LazyFrame {
     }
 
     #| pandas 的 `pipe`：闭包拿当前 LazyFrame 作第一个参数。
-    method pipe(&fn, *@args, *%kw) { &fn(self, |@args, |%kw) }
+    method pipe(Callable:D $fn,
+                *@args where { @args.all ~~ Any },
+                *%kw where { %kw ~~ Associative }
+                --> Any) { $fn(self, |@args, |%kw) }
 
     #| 语义见 Frame.combine-first；右侧参数同样固化。
-    method combine-first($right --> Duckula::LazyFrame) {
+    method combine-first(Mu $right where { $right ~~ Duckula::LazyFrame || $right.^can('relation-sql') }
+                         --> Duckula::LazyFrame) {
         my @ka = self.index-cols.List;
         my @kb = $right.index-cols.List;
         die Duckula::X::Frame.new(
@@ -1348,7 +1412,11 @@ class Duckula::LazyFrame {
     #| **这是计划树的边界**：`self` 要绑成临时视图，而建视图必须立刻执行
     #| `CREATE VIEW`，没法推迟到 collect —— 所以这里会把上游先渲染成 SQL、
     #| 建好视图，再把用户 SQL 包成一个 Source 节点继续往下攒。
-    method sql(Str:D $sql, *@args, Bool :$unsafe = False, *%extra --> Duckula::LazyFrame) {
+    method sql(Str:D $sql,
+               *@args where { @args.all ~~ Any },
+               Bool :$unsafe = False,
+               *%extra where { %extra ~~ Associative }
+               --> Duckula::LazyFrame) {
         reject-named(%extra, 'sql');
         my ($body, $params) = self!compiled;
 
@@ -1384,9 +1452,11 @@ class Duckula::LazyFrame {
     }
 
     #| 独热编码，语义见 `Frame.get-dummies`。
-    multi method get-dummies(*@cols, :$prefix, Str :$sep = '_',
+    multi method get-dummies(*@cols where { @cols.all ~~ Any },
+                             Mu :$prefix = Any, Str :$sep = '_',
                              Bool :$drop-first = False, Bool :$dummy-na = False,
-                             *%extra --> Duckula::LazyFrame) {
+                             *%extra where { %extra ~~ Associative }
+                             --> Duckula::LazyFrame) {
         reject-named(%extra, 'get-dummies');
         my @names = self.names.List;
         my @picked = flatten-args(@cols).List;
@@ -1400,9 +1470,10 @@ class Duckula::LazyFrame {
     }
 
     #| 分箱，语义见 `Frame.cut`。
-    method cut(Str:D $col, :$bins!, :$labels, Bool :$right = True,
+    method cut(Str:D $col, Mu :$bins!, Mu :$labels = Any, Bool :$right = True,
                Bool :$include-lowest = False, Str :$name,
-               *%extra --> Duckula::LazyFrame) {
+               *%extra where { %extra ~~ Associative }
+               --> Duckula::LazyFrame) {
         reject-named(%extra, 'cut');
         my @names = self.names.List;
         need-cols(($col,), @names, 'cut');
@@ -1439,8 +1510,9 @@ class Duckula::LazyFrame {
     }
 
     #| 等频分箱，语义见 `Frame.qcut`。
-    method qcut(Str:D $col, Int :$q = 4, :$labels, Str :$name,
-                *%extra --> Duckula::LazyFrame) {
+    method qcut(Str:D $col, Int :$q = 4, Mu :$labels = Any, Str :$name,
+                *%extra where { %extra ~~ Associative }
+                --> Duckula::LazyFrame) {
         reject-named(%extra, 'qcut');
         my @names = self.names.List;
         need-cols(($col,), @names, 'qcut');
@@ -1462,7 +1534,10 @@ class Duckula::LazyFrame {
     #|
     #| 惰性路径靠 `self.sql`：把「加行号锚 → 窗口插值」整段写成一条引用
     #| `self` 的查询，仍然只建视图、不执行。
-    multi method interpolate(*@cols, Str :$order-by, *%extra --> Duckula::LazyFrame) {
+    multi method interpolate(*@cols where { @cols.all ~~ Any },
+                             Str :$order-by,
+                             *%extra where { %extra ~~ Associative }
+                             --> Duckula::LazyFrame) {
         reject-named(%extra, 'interpolate');
         my @names = self.names.List;
         # 注意：LazyFrame 的 `.dtypes` 给的是 `Duckula::Dtype`（eager 给的是
@@ -1504,7 +1579,9 @@ class Duckula::LazyFrame {
     }
 
     #| 按名字加/覆盖列，语义见 `Frame.assign`。
-    multi method assign(*@pairs, *%named --> Duckula::LazyFrame) {
+    multi method assign(*@pairs where { @pairs.all ~~ Any },
+                        *%named where { %named ~~ Associative }
+                        --> Duckula::LazyFrame) {
         my @all = @pairs.List;
         for %named.kv -> $k, $v { @all.push: ($k => $v) }
         die Duckula::X::Frame.new(reason => 'assign: no columns given')
@@ -1523,7 +1600,7 @@ class Duckula::LazyFrame {
         self.with-columns(@exprs);
     }
 
-    method transpose(Int :$max-rows = 1000) {
+    method transpose(Int :$max-rows = 1000 --> Any) {
         self.collect.transpose(:$max-rows);
     }
 

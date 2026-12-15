@@ -487,11 +487,12 @@ PY
 
 #| 主入口：解析 xlsx -> 临时表 -> Frame。
 our sub read-excel(
-    $session,
+    Mu $session,
     Str:D $path,
     Str :$sheet,
     Bool:D :$header = True,
     Bool:D :$all-varchar = False,
+    --> Any
 ) is export {
     fail('read-excel needs file-system access, but this session is sandboxed')
         if $session.sandboxed;

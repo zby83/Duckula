@@ -287,7 +287,7 @@ my sub decode-arrow(Str:D $path --> Hash) {
 #| 解码。两条路给出的 Frame 语义一致：都指向本连接里的一张临时表。
 #|
 #| `:native(False)` 是单次调用级别的同一开关，调试用。
-our sub read-arrow($session, Str:D $path, Str :$name,
+our sub read-arrow(Mu $session, Str:D $path, Str :$name,
                    Bool :$native = True --> Duckula::Frame) is export {
     die Duckula::X::Frame.new(reason => "read-arrow: no such file '$path'")
         unless $path.IO.f;

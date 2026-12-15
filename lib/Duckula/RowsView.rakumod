@@ -14,7 +14,7 @@ class Duckula::RowsView::Iterator does Iterator {
         $!n = $n;
     }
 
-    method pull-one() {
+    method pull-one(--> Mu) {
         return IterationEnd if $!i >= $!n;
         $!rows-view.row-at($!i++)
     }
@@ -77,8 +77,8 @@ class Duckula::RowsView does Positional does Iterable {
     }
 
     #| 按位置取一行（Array）。
-    multi method AT-POS(Int:D $i) { self!row($i) }
-    multi method AT-POS(WhateverCode:D $w) {
+    multi method AT-POS(Int:D $i --> Any) { self!row($i) }
+    multi method AT-POS(WhateverCode:D $w --> Any) {
         my Int $i = $w($!n);
         die "RowsView.index($i) out of range (0..$!n)"
             if $i < 0 || $i >= $!n;
@@ -86,7 +86,7 @@ class Duckula::RowsView does Positional does Iterable {
     }
 
     #| Range 切片 —— 逐行 pull iterator，不预解码。
-    multi method AT-POS(Range:D $r) {
+    multi method AT-POS(Range:D $r --> Any) {
         my Int $from = $r.minmax[0].Int;
         my Int $to   = $r.minmax[1].Int;
         # WhateverCode 处理负索引

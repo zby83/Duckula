@@ -61,7 +61,7 @@ our sub check-agg(Str:D $agg --> Str) is export {
 }
 
 #| 去重 column list：保持顺序、去掉重复（pivot 的分组值 / explode 的列）。
-our sub distinct-list(@xs --> List) is export {
+our sub distinct-list(@xs where { @xs.all ~~ Any } --> List) is export {
     my %seen;
     @xs.grep({ %seen{$_}++ == 0 }).List;
 }
@@ -73,7 +73,9 @@ our sub distinct-list(@xs --> List) is export {
 #| 未展开的列原样 `"c" AS "c"`；展开的列写成
 #| `unnest(CASE WHEN "x" IS NULL OR len("x") = 0 THEN [NULL] ELSE "x" END) AS "x"`。
 #| 保持列名不变，这样展开后还能接着 `filter('x > ?', 5)`。
-our sub explode-items(@names, @cols, Bool:D :$keep-empty = True --> List) is export {
+our sub explode-items(@names where { @names.all ~~ Any },
+                      @cols where { @cols.all ~~ Any },
+                      Bool:D :$keep-empty = True --> List) is export {
     need-cols(@cols, @names, 'explode');
     die Duckula::X::Frame.new(reason => 'explode needs at least one column')
         unless @cols.elems;
@@ -94,7 +96,9 @@ our sub explode-items(@names, @cols, Bool:D :$keep-empty = True --> List) is exp
 }
 
 #| 把投影列表包成一条完整的 SELECT。
-our sub project-sql(Str:D $rel, @items, Str:D $alias = '__duckula_rs' --> Str) is export {
+our sub project-sql(Str:D $rel,
+                    @items where { @items.all ~~ Any },
+                    Str:D $alias = '__duckula_rs' --> Str) is export {
     'SELECT ' ~ @items.join(', ') ~ ' FROM (' ~ $rel ~ ') AS ' ~ $alias;
 }
 
@@ -112,8 +116,8 @@ our sub project-sql(Str:D $rel, @items, Str:D $alias = '__duckula_rs' --> Str) i
 #| 全展开没有锚列，得到的 `(name, value)` 行无法回溯到原行，通常不是想要的。
 our sub unpivot-sql(
     Str:D $rel,
-    @on,
-    @index,
+    @on where { @on.all ~~ Any },
+    @index where { @index.all ~~ Any },
     Str:D $var,
     Str:D $val,
     Bool:D :$keep-nulls = True
@@ -131,7 +135,9 @@ our sub unpivot-sql(
 }
 
 #| 校验 `on` 与 `index` 不重叠 —— UNPIVOT 里同一列不能既展开又保留。
-our sub check-unpivot-columns(@on, @index, @names --> Nil) is export {
+our sub check-unpivot-columns(@on where { @on.all ~~ Any },
+                              @index where { @index.all ~~ Any },
+                              @names where { @names.all ~~ Any } --> Nil) is export {
     need-cols(@on, @names, 'unpivot');
     need-cols(@index, @names, 'unpivot');
 
@@ -153,10 +159,10 @@ our sub check-unpivot-columns(@on, @index, @names --> Nil) is export {
 #|
 #| v0.60.0 起支持多键：一个键是一列（`List` 里一个元素），多键是一组列值。
 our sub pivot-key-tuples(
-    $conn,
+    Mu $conn,
     Str:D $rel,
-    @on,
-    @params = (),
+    @on where { @on.all ~~ Any },
+    @params where { @params.all ~~ Any } = (),
     Bool :$keep-nulls = False
     --> List
 ) is export {
@@ -176,10 +182,10 @@ our sub pivot-key-tuples(
 
 #| 单键版本的便捷入口（crosstab 和旧的单列 pivot 用）。
 our sub pivot-keys(
-    $conn,
+    Mu $conn,
     Str:D $rel,
     Str:D $on,
-    @params = (),
+    @params where { @params.all ~~ Any } = (),
     Bool :$keep-nulls = False
     --> List
 ) is export {
@@ -212,10 +218,10 @@ our sub pivot-item(
 #| 同理，不补这一刀 eager/lazy 两次跑出的行序可能不同。
 our sub pivot-sql(
     Str:D $rel,
-    @on,
-    @index,
-    @values,
-    @keys,
+    @on where { @on.all ~~ Any },
+    @index where { @index.all ~~ Any },
+    @values where { @values.all ~~ Any },
+    @keys where { @keys.all ~~ Any },
     Str:D $agg,
     Bool :$keep-nulls = False
     --> Str
@@ -277,7 +283,7 @@ our sub pivot-sql(
 our sub sample-sql(
     Str:D $rel,
     Int :$n,
-    :$frac,
+    Mu :$frac = Any,
     Int :$seed
     --> Str
 ) is export {

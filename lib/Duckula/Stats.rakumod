@@ -54,7 +54,9 @@ our sub cov-fn(Int:D :$ddof = 1 --> Str) is export {
 }
 
 #| 把 :columns 归一成列名列表：未给时用全部列，给单个 Str 或 List 都收成 List。
-our sub norm-stat-cols($cols, @names, Str:D $op --> List) is export {
+our sub norm-stat-cols(Mu $cols,
+                       @names where { @names.all ~~ Any },
+                       Str:D $op --> List) is export {
     return @names.List unless $cols.defined;
     my @raw = $cols ~~ Positional ?? $cols.List !! ($cols,).List;
     my Set $known = Set.new(@names.map(*.Str));
@@ -75,7 +77,9 @@ my constant %NUMERIC-EXACT = set <
 #| 只放行数值列。cov/corr/skew/kurt 直接把列塞进 DuckDB 聚合，
 #| 遇到 VARCHAR 以前抛 `Binder Error: No function matches ...`（还带一长串
 #| 候选函数），看不出是哪一列的问题；这里提前给出列名与类型。
-our sub require-numeric(@cols, %types, Str:D $op --> Nil) is export {
+our sub require-numeric(@cols where { @cols.all ~~ Any },
+                        %types where { %types ~~ Associative },
+                        Str:D $op --> Nil) is export {
     my @bad;
     for @cols -> $c {
         my $d = %types{$c.Str};
@@ -139,7 +143,7 @@ our sub pair-stat-sql(
 #| pearson / cov：一次扫描 + CROSS JOIN 标签表 + CASE 条件聚合。
 #| spearman：内层先给每列投影 rank，外层对 rank 做 corr；同样一次扫描。
 our sub stats-matrix-sql(
-    Str:D $sql, @cols,
+    Str:D $sql, @cols where { @cols.all ~~ Any },
     Str:D :$fn = 'corr',
     Str:D :$method = 'pearson',
     Str:D :$label = 'index',
@@ -211,7 +215,9 @@ our sub stats-matrix-sql(
 }
 
 #| 单行多列：skew / kurt。列名保持原样，调用方直接读第一行。
-our sub row-stats-sql(Str:D $sql, @cols, Str:D $fn --> Str) is export {
+our sub row-stats-sql(Str:D $sql,
+                      @cols where { @cols.all ~~ Any },
+                      Str:D $fn --> Str) is export {
     die Duckula::X::Frame.new(reason => 'row stats needs at least one column')
         unless @cols.elems;
     my Str $agg = check-row-fn($fn);
@@ -226,10 +232,12 @@ our sub row-stats-sql(Str:D $sql, @cols, Str:D $fn --> Str) is export {
 #| 按 @by 列排序取前 $n 行，保留全部原列。
 #| keep=first（默认）按扫描序破平局，last 反扫描序，all 用 rank 保留并列。
 our sub top-n-sql(
-    Str:D $sql, @by, Int:D $n,
+    Str:D $sql,
+    @by where { @by.all ~~ Any },
+    Int:D $n,
     Bool:D :$desc = True,
     Str:D  :$keep = 'first',
-    :$known = (),
+    Mu :$known = (),
     --> Str
 ) is export {
     die Duckula::X::Frame.new(reason => 'top-n needs a non-negative count, got ' ~ $n)
@@ -270,7 +278,8 @@ our sub top-n-sql(
 #| 两个 Frame 按 key 对齐后求一列对的相关/协方差。
 #| spearman 先投影 rank 再聚合（同矩阵的理由）。
 our sub align-stat-sql(
-    Str:D $lsql, Str:D $rsql, @keys,
+    Str:D $lsql, Str:D $rsql,
+    @keys where { @keys.all ~~ Any },
     Str:D $lcol, Str:D $rcol,
     Str:D $fn, Str:D :$method = 'pearson',
     --> Str

@@ -44,7 +44,7 @@ my sub normalize-asof-keys($spec, @lnames, @rnames, Str:D $what --> List) {
 #|
 #| 早先时间类型写成 `INTERVAL n seconds`，而 `abs(ts_l - ts_r)` 在 DuckDB 里
 #| 得到的是 INTERVAL —— `abs(INTERVAL)` 不存在，nearest/tolerance 直接挂。
-our sub asof-tolerance-sql($tolerance, $dtype --> Str) is export {
+our sub asof-tolerance-sql(Mu $tolerance, Mu $dtype --> Str) is export {
     die Duckula::X::Frame.new(
         reason => 'merge_asof tolerance must be a non-negative number'
     ) unless $tolerance ~~ Numeric && $tolerance >= 0;
@@ -58,14 +58,15 @@ our sub asof-tolerance-sql($tolerance, $dtype --> Str) is export {
 
 #| 检查参数并生成投影项 / 连接条件。不碰 Frame 类型，eager / lazy 共用。
 our sub asof-layout(
-    @lnames, @rnames,
-    :$on!,
-    :$by = Nil,
+    @lnames where { @lnames.all ~~ Any },
+    @rnames where { @rnames.all ~~ Any },
+    Mu :$on!,
+    Mu :$by = Nil,
     Str :$direction = 'backward',
     Str :$how = 'left',
-    :$tolerance = Nil,
+    Mu :$tolerance = Nil,
     Str :$suffix = '_right',
-    :$key-dtype = Nil,
+    Mu :$key-dtype = Nil,
     --> Hash
 ) is export {
     my Str $dir = $direction.trim.lc;

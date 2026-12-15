@@ -53,7 +53,10 @@ class Duckula::GroupBy {
 
     #| 分组键（Expr 列表）。
     #| pandas 的 `GroupBy.pipe`。
-    method pipe(&fn, *@args, *%kw) { &fn(self, |@args, |%kw) }
+    method pipe(Callable:D $fn,
+                *@args where { @args.all ~~ Any },
+                *%kw where { %kw ~~ Associative }
+                --> Any) { $fn(self, |@args, |%kw) }
 
     method keys(--> List) { @!keys.List }
 
@@ -64,7 +67,9 @@ class Duckula::GroupBy {
     #| 非聚合/窗口表达式的拒绝）：`Frame` 的字符串拼接，和 `LazyFrame`
     #| 的计划树节点。两套实现分叉的话，迟早会出现「eager 报错、lazy 不报」
     #| 这种最难查的不一致。
-    method spec(*@aggs, *%extra --> Hash) {
+    method spec(*@aggs where { @aggs.all ~~ Any },
+                *%extra where { %extra ~~ Associative }
+                --> Hash) {
         reject-named(%extra, 'spec');
         my @flat = self!flatten(@aggs);
         die Duckula::X::Frame.new(reason => 'agg() needs at least one aggregate expression')
@@ -127,7 +132,9 @@ class Duckula::GroupBy {
     #| 列名规则：显式 `.alias(...)` 优先，否则用 Expr 推出来的名字
     #| （`col('amount').sum` → `amount_sum`）。推不出来就当场报错，
     #| 不会让 DuckDB 给一个 `sum("amount")` 这样的怪列名。
-    multi method agg(*@aggs, *%extra) {
+    multi method agg(*@aggs where { @aggs.all ~~ Any },
+                     *%extra where { %extra ~~ Associative }
+                     --> Any) {
         reject-named(%extra, 'agg');
         my %spec = self.spec(|@aggs);
         my $frame = $!frame;
@@ -156,7 +163,7 @@ class Duckula::GroupBy {
     }
 
     #| 每组行数，列名 `count`。等价于 `agg(len().alias('count'))`。
-    method count() {
+    method count(--> Any) {
         self.agg(len().alias('count'));
     }
 
@@ -167,7 +174,9 @@ class Duckula::GroupBy {
     #| 输入必须是**聚合**表达式；`Expr.over(keys)` 把它变成逐行的窗口值，
     #| 再交给 Frame.with-columns 写回同名列。行数和行序都不变。
     #| 这和手写 `col('salary').mean.over('dept')` 等价，只是 key 不用重复写。
-    multi method transform(*@exprs, *%extra) {
+    multi method transform(*@exprs where { @exprs.all ~~ Any },
+                           *%extra where { %extra ~~ Associative }
+                           --> Any) {
         reject-named(%extra, 'transform');
         my @flat = self!flatten(@exprs);
         die Duckula::X::Frame.new(reason => 'transform() needs at least one expression')
@@ -216,7 +225,7 @@ class Duckula::GroupBy {
     #| 谓词本身要写成窗口表达式 —— 没有 OVER 的聚合会把整表折成一行，
     #| 那不是 groupby.filter。这里只做一次字符串提醒，真正拦不住的由
     #| DuckDB 报错；校验谓词树成本更高，收益有限。
-    method filter(Duckula::Expr:D $pred) {
+    method filter(Duckula::Expr:D $pred --> Any) {
         # SQL 的 WHERE 不允许窗口函数，所以先把整条谓词投影成一列，
         # 再在外层按这列过滤，最后把临时列摘掉。
         my Str $tmp = '__duckula_gfilter';
@@ -235,14 +244,14 @@ class Duckula::GroupBy {
     #|
     #| SQL 的 row_number() 没有 ORDER BY 时行序不确定（DuckDB 并行执行），
     #| 所以这里要求显式 `:order-by` 钉住"每组的前 n 行"是什么意思。
-    multi method head(Int:D $n, *%extra) {
+    multi method head(Int:D $n, *%extra where { %extra ~~ Associative } --> Any) {
         self!row-number-filter($n, %extra, 'head');
     }
 
     #| 每组取第 i 行（0 基，pandas 的 groupby.nth）。同样要求 :order-by。
     #|
     #|   $df.group-by('dept').nth(1, :order-by<salary>, :desc);
-    multi method nth(Int:D $i, *%extra) {
+    multi method nth(Int:D $i, *%extra where { %extra ~~ Associative } --> Any) {
         die Duckula::X::Frame.new(reason => 'nth() index must be >= 0') if $i < 0;
         self!row-number-filter($i + 1, %extra, 'nth', :exact($i + 1));
     }
@@ -291,7 +300,7 @@ class Duckula::GroupBy {
     #| 只接受**裸列**作分组键：表达式键（`col('x').upper.alias('u')`）在原
     #| Frame 里没有同名列，没法拿值回去过滤，明确拒绝而不是静默算错。
     #| 同理只支持 eager Frame；LazyFrame 先 collect 再 apply。
-    method apply(&fn) {
+    method apply(Callable:D $fn --> Any) {
         die Duckula::X::Frame.new(
             reason => 'groupby.apply needs an eager Frame; call .collect first'
         ) unless $!frame.^can('relation-sql');
@@ -306,7 +315,7 @@ class Duckula::GroupBy {
         # 没有 key 就是一整组，直接用全表调一次 —— 不必查
         # SELECT DISTINCT 1（那在 rakupp 后端会踩 DB::DuckDB 的 null-mask bug）。
         unless @!keys.elems {
-            my $whole = &fn($!frame);
+            my $whole = $fn($!frame);
             die Duckula::X::Frame.new(
                 reason => "groupby.apply: function must return a Duckula::Frame, "
                         ~ "got {$whole.WHAT.gist}"
@@ -330,7 +339,7 @@ class Duckula::GroupBy {
                         columns => Set.new($name),
                     ));
             }
-            my $out = &fn($sub);
+            my $out = $fn($sub);
             die Duckula::X::Frame.new(
                 reason => "groupby.apply: function must return a Duckula::Frame, "
                         ~ "got {$out.WHAT.gist}"

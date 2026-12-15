@@ -39,7 +39,7 @@ my sub need-db-access($session, Str:D $what --> Nil) {
 #| 别名相同但路径不同时 DuckDB 会报错，正好提醒调用方换别名。
 #| `:read-only` 让 ATTACH 带 `READ_ONLY`，写操作会在 DuckDB 层被拒。
 our sub attach-db(
-    $session,
+    Mu $session,
     Str:D $path,
     Str:D $alias,
     Bool:D :$read-only = False,
@@ -80,14 +80,14 @@ our sub attach-db(
 }
 
 #| 把一个已挂库的 alias 拆掉。别名用 quote-ident 处理。
-our sub detach-db($session, Str:D $alias --> Nil) is export {
+our sub detach-db(Mu $session, Str:D $alias --> Nil) is export {
     need-db-access($session, 'DETACH');
     check-alias($alias);
     $session.conn.execute('DETACH IF EXISTS ' ~ quote-ident($alias));
 }
 
 #| 列出当前连接挂着的库：`%(name, path, type, read-only)` 的列表。
-our sub list-dbs($session --> List) is export {
+our sub list-dbs(Mu $session --> List) is export {
     # duckdb_databases() 的 path 是 nullable、readonly 是 BOOLEAN，两类列在
     # rakupp 上都会踩 DB::DuckDB 的 nullable-bitmap 解码缺陷。用 string_agg
     # 在 SQL 侧拼成单个非 nullable 字符串再 Raku 侧 split，一列纯 VARCHAR，
@@ -132,7 +132,7 @@ our sub read-sql-table-sql(Str:D $table, Str :$alias, Str :$schema --> Str) is e
 #| 判断一张表是否存在。用 information_schema 而不是 duckdb_tables()，
 #| 因为前者能按 catalog/schema 精确限定，且表名走绑定参数（不是拼文本）。
 our sub table-exists(
-    $session,
+    Mu $session,
     Str:D $table,
     Str :$alias,
     Str :$schema,
@@ -155,7 +155,7 @@ our sub table-exists(
 #|
 #| 返回写进去的行数。表在外部库时 alias 必须由调用方先 ATTACH 好。
 our sub write-sql-table(
-    $session,
+    Mu $session,
     Str:D $sql,
     Str:D $table,
     Str:D :$if-exists = 'replace',

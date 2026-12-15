@@ -45,12 +45,12 @@ our sub is-numeric-type(Str:D $type --> Bool) is export {
 
 #| 一个值在 SQL 里该怎么「说」它是哪一列的取值。
 #| 数字用它本身，字符串用单引号字面量 —— 都走 sql-literal，这里只做分流。
-our sub edge-literal($v --> Str) is export { sql-literal($v) }
+our sub edge-literal(Mu $v --> Str) is export { sql-literal($v) }
 
 #| 分箱边界怎么显示在标签里。
 #| pandas 用 `(0.994, 3.0]`；我们让 Raku 的 `.Str` 说话：整数不带小数点
 #| （`3` 而不是 `3.0`），小数保留最短往返表示（`3.25`、`0.994`）。
-our sub fmt-edge($v --> Str) is export {
+our sub fmt-edge(Mu $v --> Str) is export {
     given $v {
         when Int { $v.Str }
         when Num { $v == $v.Int ?? $v.Int.Str !! $v.Str }
@@ -62,7 +62,7 @@ our sub fmt-edge($v --> Str) is export {
 #|
 #| 排序是**语义的一部分**：pandas 的 `get_dummies` 按取值排序出列，我们跟
 #| 它保持一致，否则同一份数据两次跑出来的列序不同，diff 起来很难看。
-our sub distinct-values($conn, Str:D $src, Str:D $col --> List) is export {
+our sub distinct-values(Mu $conn, Str:D $src, Str:D $col --> List) is export {
     $conn.query(
         'SELECT DISTINCT ' ~ quote-ident($col) ~ ' AS v FROM (' ~ $src
         ~ ') AS __duckula_dv WHERE ' ~ quote-ident($col) ~ ' IS NOT NULL ORDER BY 1'
@@ -70,7 +70,7 @@ our sub distinct-values($conn, Str:D $src, Str:D $col --> List) is export {
 }
 
 #| 这一列有没有 NULL。
-our sub has-nulls($conn, Str:D $src, Str:D $col --> Bool) is export {
+our sub has-nulls(Mu $conn, Str:D $src, Str:D $col --> Bool) is export {
     my $n = $conn.query(
         'SELECT count(*) FROM (' ~ $src ~ ') AS __duckula_hn WHERE '
         ~ quote-ident($col) ~ ' IS NULL'
@@ -79,12 +79,12 @@ our sub has-nulls($conn, Str:D $src, Str:D $col --> Bool) is export {
 }
 
 #| 哑变量列的列名：`prefix + sep + 取值`。
-our sub dummy-label(Str:D $prefix, Str:D $sep, $value --> Str) is export {
+our sub dummy-label(Str:D $prefix, Str:D $sep, Mu $value --> Str) is export {
     $prefix ~ $sep ~ $value.Str;
 }
 
 #| 一列可能有的前缀：`%prefix<col>` 优先，其次全局 `$prefix`，最后用列名。
-our sub dummy-prefix($prefix, Str:D $col --> Str) is export {
+our sub dummy-prefix(Mu $prefix, Str:D $col --> Str) is export {
     given $prefix {
         when Associative { ($prefix{$col} // $col).Str }
         when Str         { $prefix }
@@ -97,7 +97,10 @@ our sub dummy-prefix($prefix, Str:D $col --> Str) is export {
 #| 返回一串 SQL 项：未选中的列原样在前（保持原列序），哑变量列按选中列
 #| 的顺序、每列内按取值升序排在后面 —— 与 pandas 的列序一致。
 our sub dummy-items(
-    $conn, Str:D $src, @names, @cols, :$prefix,
+    Mu $conn, Str:D $src,
+    @names where { @names.all ~~ Any },
+    @cols where { @cols.all ~~ Any },
+    Mu :$prefix = Any,
     Str :$sep = '_',
     Bool :$drop-first = False,
     Bool :$dummy-na = False,
@@ -148,7 +151,10 @@ our sub dummy-items(
 }
 
 our sub get-dummies-sql(
-    $conn, Str:D $src, @names, @cols, :$prefix,
+    Mu $conn, Str:D $src,
+    @names where { @names.all ~~ Any },
+    @cols where { @cols.all ~~ Any },
+    Mu :$prefix = Any,
     Str :$sep = '_',
     Bool :$drop-first = False,
     Bool :$dummy-na = False,
@@ -167,7 +173,9 @@ our sub get-dummies-sql(
 #|     否则最大值会凭空变成 NULL（pandas 在这里会把它丢掉，是个坑）；
 #|   - `include-lowest`：第一箱的左端改成闭区间（等宽分箱时把 min 收进来）。
 our sub cut-cases(
-    Str:D $col, @edges, $labels,
+    Str:D $col,
+    @edges where { @edges.all ~~ Any },
+    Mu $labels,
     Bool :$right = True,
     Bool :$include-lowest = False,
     --> Str
@@ -211,7 +219,7 @@ our sub cut-cases(
 }
 
 #| 等宽分箱的边界：`$n` 个箱就是 `$n + 1` 条边。
-our sub equal-width-edges($min, $max, Int:D $n --> List) is export {
+our sub equal-width-edges(Mu $min, Mu $max, Int:D $n --> List) is export {
     die Duckula::X::Frame.new(reason => 'cut: :bins must be at least 1')
         if $n < 1;
     die Duckula::X::Frame.new(
@@ -226,7 +234,7 @@ our sub equal-width-edges($min, $max, Int:D $n --> List) is export {
 #| `qcut` 的分位边界：`$q` 等分就是 `$q + 1` 个分位点。
 #| 分位点可能重复（例如大量相同的值），这里做**相邻去重** —— 等价于 pandas
 #| 的 `duplicates='drop'`：重复的边合并成一箱，而不是报错。
-our sub qcut-edges($conn, Str:D $src, Str:D $col, Int:D $q --> List) is export {
+our sub qcut-edges(Mu $conn, Str:D $src, Str:D $col, Int:D $q --> List) is export {
     die Duckula::X::Frame.new(reason => 'qcut: :q must be at least 1')
         if $q < 1;
 
@@ -286,7 +294,7 @@ our sub interp-expr(Str:D $col, Str:D $pos --> Str) is export {
 
 #| 一列 Raku 值（或哈希）推断出的 DuckDB 类型。
 #| 只用于「从 Raku 造表」与 `transpose`，不参与查询结果的类型映射。
-our sub infer-type($v --> Str) is export {
+our sub infer-type(Mu $v --> Str) is export {
     return 'VARCHAR' unless $v.defined;
     given $v {
         when Bool     { 'BOOLEAN' }
@@ -308,7 +316,9 @@ our sub infer-type($v --> Str) is export {
 #| 每一格都显式 `CAST` 成列类型：DuckDB 对 `VALUES` 的类型推断是「按行合并」，
 #| 一行 `1` 一行 `'x'` 会直接报错 —— 显式 cast 让报错落在那一个值上，也
 #| 让 `%types` 覆盖能生效。空行数据用 `WHERE 1 = 0` 造一个带类型的空表。
-our sub values-sql(@names, @rows, :%types --> Str) is export {
+our sub values-sql(@names where { @names.all ~~ Any },
+                   @rows where { @rows.all ~~ Any },
+                   :%types where { %types ~~ Associative } --> Str) is export {
     my @cols = @names.map({ $_.Str }).List;
 
     my @types = @cols.map({

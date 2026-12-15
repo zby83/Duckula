@@ -361,11 +361,14 @@ multi sub plan-query(Duckula::Plan::Join $p --> Duckula::Plan::Query) {
 
 # ---------------------------------------------------------------- 构造
 
-sub plan-source(Str:D $sql, *@params, :$view-holder --> Duckula::Plan::Source) is export {
+sub plan-source(Str:D $sql,
+                *@params where { @params.all ~~ Any },
+                Mu :$view-holder = Any --> Duckula::Plan::Source) is export {
     Duckula::Plan::Source.new(:$sql, params => @params.List, :$view-holder);
 }
 
-sub plan-filter(Duckula::Plan:D $p, Str:D $pred, *@params --> Duckula::Plan) is export {
+sub plan-filter(Duckula::Plan:D $p, Str:D $pred,
+                *@params where { @params.all ~~ Any } --> Duckula::Plan) is export {
     # 相邻 filter 建树时就合并：`WHERE a AND b` 比两层子查询干净得多，
     # 而且合并掉之后渲染器根本不用操心这件事。
     if $p ~~ Duckula::Plan::Filter {
