@@ -368,7 +368,8 @@ sub plan-source(Str:D $sql,
 }
 
 sub plan-filter(Duckula::Plan:D $p, Str:D $pred,
-                *@params where { @params.all ~~ Any } --> Duckula::Plan) is export {
+                *@params where { @params.all ~~ Any }
+                --> Duckula::Plan::Filter) is export {
     # 相邻 filter 建树时就合并：`WHERE a AND b` 比两层子查询干净得多，
     # 而且合并掉之后渲染器根本不用操心这件事。
     if $p ~~ Duckula::Plan::Filter {
@@ -403,7 +404,8 @@ sub plan-sort(Duckula::Plan:D $p, List :$order! --> Duckula::Plan) is export {
     Duckula::Plan::Sort.new(:input($p), :$order);
 }
 
-sub plan-limit(Duckula::Plan:D $p, Int $limit, Int $offset = 0 --> Duckula::Plan) is export {
+sub plan-limit(Duckula::Plan:D $p, Int $limit, Int $offset = 0
+               --> Duckula::Plan::Limit) is export {
     # 相邻 limit 合并：`LIMIT 10` 套 `LIMIT 5` 就是 `LIMIT 5`。
     # 不合并的话渲染器会把内层物化成子查询，白白多一层。
     if $p ~~ Duckula::Plan::Limit {

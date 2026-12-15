@@ -413,16 +413,16 @@ sub python-probe(@cmd --> Bool) {
     CATCH { default { return False } }
 }
 
-sub python-command(--> Any) {
-    if %*ENV<DUCKULA_XLSX_PY_DISABLE>:exists
-        && %*ENV<DUCKULA_XLSX_PY_DISABLE> ne '0' {
-        return Nil;
-    }
+# 快路径是否可用：环境开关 + 探测一次 python duckdb（探测结果缓存）。
+# 返回值是纯 Bool，不存在「Nil vs 值」的歧义。
+sub python-available(--> Bool) {
+    return False if %*ENV<DUCKULA_XLSX_PY_DISABLE>:exists
+        && %*ENV<DUCKULA_XLSX_PY_DISABLE> ne '0';
     # v0.35.0: 默认关闭，只在显式 DUCKULA_XLSX_PY=1 时启用。
     # 原生 read_xlsx 已覆盖常规大文件，不需要额外引入 Python 依赖。
-    return Nil unless %*ENV<DUCKULA_XLSX_PY>:exists
+    return False unless %*ENV<DUCKULA_XLSX_PY>:exists
         && %*ENV<DUCKULA_XLSX_PY> ne '0';
-    return $PY-CMD if $PY-PROBED;
+    return True if $PY-PROBED;
     $PY-PROBED = True;
 
     my @candidates;
@@ -434,14 +434,20 @@ sub python-command(--> Any) {
     for @candidates -> @cmd {
         next unless python-probe(@cmd);
         $PY-CMD = @cmd.Array;
-        return $PY-CMD;
+        return True;
     }
-    Nil;
+    False;
 }
 
-sub python-csv-cache(Str:D $path, Str :$sheet, Bool:D :$all-varchar --> Any) {
-    my $py = python-command();
-    return Nil unless $py;
+# 已探测到的 Python 命令；未探测到/不可用时返回空列表（调用方先查
+# python-available 再取命令）。
+sub python-command(--> List) {
+    $PY-CMD.defined ?? $PY-CMD.List !! ();
+}
+
+sub python-csv-cache(Str:D $path, Str :$sheet, Bool:D :$all-varchar --> Str) {
+    return Str unless python-available();
+    my @py = python-command();
 
     my IO::Path $src = $path.IO;
     my Str $tag = ($all-varchar ?? 'v' !! 't') ~ '|' ~ ($sheet // '')
@@ -470,7 +476,7 @@ if all_varchar:
 sql += ", ignore_errors = true)"
 con.execute("COPY (" + sql + ") TO " + q(out) + " (FORMAT CSV, HEADER)")
 PY
-    my @args = |$py, '-c', $code, $path, $out, ($all-varchar ?? '1' !! '0');
+    my @args = |@py, '-c', $code, $path, $out, ($all-varchar ?? '1' !! '0');
     @args.push($sheet) if $sheet.defined;
     my $proc = run(|@args, :out, :err);
     $proc.out.slurp;
@@ -478,7 +484,7 @@ PY
     unless $proc.exitcode == 0 && $out.IO.e && $out.IO.s > 0 {
         note "xlsx: python duckdb cache failed: {$err.trim}" if %*ENV<DUCKULA_VERBOSE>;
         $out.IO.unlink if $out.IO.e;
-        return Nil;
+        return Str;
     }
     note "xlsx: via python duckdb csv cache ($out)" if %*ENV<DUCKULA_VERBOSE>;
     %CACHE{$path ~ $tag} = $out;
