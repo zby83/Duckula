@@ -4670,6 +4670,15 @@ Reku fork 漏检：`plan-filter`/`plan-limit` 实际返回子类，标注收敛�
 `IterationEnd` 这类 `Mu` 对象；`&fn`→`Callable:D $fn` 要同步改函数体内的
 调用点。
 
+## 8.78 数据规模 slurpy 的 where 校验降 O(1)（v2.8.1）
+
+2.8.0 的 slurpy 约束 `where { @x.all ~~ Any }` 是逐元素 junction：列名/绑定
+参数等小列表无感，但 `insert`/`map`/`frame`/`reindex` 的 `@rows`/`@values`
+是数据规模参数，实测 10 万元素一次调用 +6ms、290 万 +166ms。改为
+`where { @x ~~ Positional }`（对数组恒真，O(1)），语义与审计约束都不变。
+原则：**数据规模的 slurpy 用容器级校验，元数据规模的 slurpy 才用元素级
+校验**。
+
 ---
 
 ## 11. 参考索引

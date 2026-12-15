@@ -101,7 +101,7 @@ our sub pivot-table-sql(
     @index where { @index.all ~~ Any },
     @on where { @on.all ~~ Any },
     @keys where { @keys.all ~~ Any },
-    @values where { @values.all ~~ Any },
+    @values where { @values ~~ Positional },
     Str:D $agg,
     Bool :$margins = False,
     Mu :$fill-value = Any,

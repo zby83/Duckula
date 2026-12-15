@@ -485,6 +485,9 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 
 ## 状态
 
+- **v2.8.1**：性能修复——`insert`/`map`/`frame`/`reindex` 等数据规模 slurpy
+  的 where 校验从 O(n) junction 降到 O(1) 容器检查（实测 290 万元素一次调用
+  省约 166ms）。
 - **v2.8.0**：全量签名补齐（strict-all 审计，32 模块 371 处参数/返回类型标注）
   + Reku 类型检查漏检修复（`plan-filter`/`plan-limit` 标注具体子类；
   `ExcelRead` 拆 `python-available`/`python-command`）。行为不变；

@@ -978,7 +978,7 @@ class Duckula::Session {
     #|
     #| 每行是与表列**按位置对齐**的序列；`Any` 写 NULL。表必须已经存在
     #| （用 `execute` 建，或者把结果集用 `Frame.to-table` 变成表）。
-    method insert(Str:D $table, @rows where { @rows.all ~~ Any },
+    method insert(Str:D $table, @rows where { @rows ~~ Positional },
                   Str :$schema --> Int) {
         Duckula::Write::append-rows(self, $table, @rows, :$schema);
     }

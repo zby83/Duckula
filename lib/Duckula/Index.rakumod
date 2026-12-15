@@ -192,7 +192,7 @@ our sub check-index-cols(@cols where { @cols.all ~~ Any },
 #| `@rows` 是 List of List，每个内层 List 与 `@keys` 一一对应。
 our sub reindex-sql(Str:D $sql,
                     @keys where { @keys.all ~~ Any },
-                    @rows where { @rows.all ~~ Any },
+                    @rows where { @rows ~~ Positional },
                     @names where { @names.all ~~ Any } = (),
                     Mu :$fill = Any --> Str) is export {
     my @qk = @keys.map({ quote-ident($_) });

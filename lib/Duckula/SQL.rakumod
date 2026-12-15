@@ -388,7 +388,7 @@ our sub replace-bare-ident(
 #| 值都来自调用方的 Raku 变量，经 sql-literal 转义后内联，语义与绑定等价。
 #| 执行时仍然走真绑定（值不经过 SQL 文本），内联版本只用于回溯引用。
 our sub render-bindings(Str:D $sql,
-                        @values where { @values.all ~~ Any } --> Str) is export {
+                        @values where { @values ~~ Positional } --> Str) is export {
     my @ch = $sql.comb;
     my @mask = code-mask($sql);
     my Int $n = @ch.elems;

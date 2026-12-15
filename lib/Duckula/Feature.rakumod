@@ -317,7 +317,7 @@ our sub infer-type(Mu $v --> Str) is export {
 #| 一行 `1` 一行 `'x'` 会直接报错 —— 显式 cast 让报错落在那一个值上，也
 #| 让 `%types` 覆盖能生效。空行数据用 `WHERE 1 = 0` 造一个带类型的空表。
 our sub values-sql(@names where { @names.all ~~ Any },
-                   @rows where { @rows.all ~~ Any },
+                   @rows where { @rows ~~ Positional },
                    :%types where { %types ~~ Associative } --> Str) is export {
     my @cols = @names.map({ $_.Str }).List;
 

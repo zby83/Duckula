@@ -282,7 +282,7 @@ sub zip-store(@files --> Buf) {
 our sub write-xlsx(
     Str:D $path,
     @names where { @names.all ~~ Any },
-    @rows where { @rows.all ~~ Any },
+    @rows where { @rows ~~ Positional },
     Str:D :$sheet = 'Sheet1',
     --> Int
 ) is export {

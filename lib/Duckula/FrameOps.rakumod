@@ -83,7 +83,7 @@ our sub cell-literal(Mu $v --> Str) is export {
 #| 一张 VALUES 表：两列 `__duckula_ord` / `v`，给写回 LEFT JOIN 用。
 #| 空列表时不能写 `VALUES ()`，退化成一条恒假的 SELECT。
 our sub values-table(Str:D $alias,
-                     @values where { @values.all ~~ Any } --> Str) is export {
+                     @values where { @values ~~ Positional } --> Str) is export {
     if @values.elems {
         # row_number() 从 1 开始，VALUES 的序号也要从 1 开始。
         my @rows = @values.kv.map(-> $i, $v {
@@ -133,7 +133,7 @@ my sub join-values(
 our sub replace-column-sql(
     Str:D $source-sql,
     Str:D $column,
-    @values where { @values.all ~~ Any },
+    @values where { @values ~~ Positional },
     @names where { @names.all ~~ Any },
     --> Str
 ) is export {
@@ -160,7 +160,7 @@ our sub replace-column-sql(
 our sub add-column-sql(
     Str:D $source-sql,
     Str:D $column,
-    @values where { @values.all ~~ Any },
+    @values where { @values ~~ Positional },
     @names where { @names.all ~~ Any },
     --> Str
 ) is export {

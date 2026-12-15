@@ -279,7 +279,7 @@ our sub insert-into(
 our sub append-rows(
     Mu $session,
     Str:D $table,
-    @rows where { @rows.all ~~ Any },
+    @rows where { @rows ~~ Positional },
     Str :$schema,
     --> Int
 ) is export {

@@ -494,7 +494,7 @@ class Duckula::LazyFrame {
 
     multi method reindex(Mu :$fill = Any --> Duckula::LazyFrame) { self.head(0) }
 
-    multi method reindex(+@rows where { @rows.all ~~ Any }, Mu :$fill = Any --> Duckula::LazyFrame) {
+    multi method reindex(+@rows where { @rows ~~ Positional }, Mu :$fill = Any --> Duckula::LazyFrame) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(
             reason => 'reindex needs a key; call set-index first'

@@ -220,7 +220,7 @@ our sub pivot-sql(
     Str:D $rel,
     @on where { @on.all ~~ Any },
     @index where { @index.all ~~ Any },
-    @values where { @values.all ~~ Any },
+    @values where { @values ~~ Positional },
     @keys where { @keys.all ~~ Any },
     Str:D $agg,
     Bool :$keep-nulls = False
