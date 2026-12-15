@@ -485,6 +485,10 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 
 ## 状态
 
+- **v2.8.0**：全量签名补齐（strict-all 审计，32 模块 371 处参数/返回类型标注）
+  + Reku 类型检查漏检修复（`plan-filter`/`plan-limit` 标注具体子类；
+  `ExcelRead` 拆 `python-available`/`python-command`）。行为不变；
+  68 文件 2279 项测试 0 失败。
 - **v2.7.1**：META6 provides 补登记 `Duckula::Feature`（v2.4.0 引入时漏写，
   `-Ilib` 本地跑正常、`zef install` 在下游报「Could not find Duckula::Feature」）。
   纯打包修复，无代码行为变化。

@@ -4649,6 +4649,27 @@ v2.4.0 新增 `lib/Duckula/Feature.rakumod` 时漏写 META6.json 的 provides，
 安装 + 全套测试 + 下游脚本实跑通过。教训：新增 lib/ 下的模块文件必须
 同步登记 provides，且发版前要用 `zef install .` 而不是只跑 `-Ilib` 测试。
 
+## 8.77 全量签名补齐与 Reku 漏检修复（v2.8.0）
+
+strict-all 审计收口：32 模块 371 处公开签名补参数类型与返回类型。约定：
+标量用具体类型（`Str:D`/`Int:D`/`Callable:D`）；多型参数用
+`Mu $x where { $x ~~ A | B }`；通用值参数显式 `Mu $x`（可空具名补 `= Any`，
+否则省略时会传 `Mu` 类型对象、弄坏下游 `Any` 参数）；slurpy 一律加 `where`
+约束。编译循环无法引用目标类型的场合（`Accessor`→`Series`、
+`GroupBy`/`Series`→`Frame`、`LazyFrame`→`Frame/Series/Arrow`）返回标注用
+`Any`——这是 Raku 模块加载顺序的硬限制，不是偷懒。
+
+Reku fork 漏检：`plan-filter`/`plan-limit` 实际返回子类，标注收敛到
+`Duckula::Plan::Filter`/`Limit`；`ExcelRead` 的 `python-command`（`--> Any`
++ `return Nil`，运行时被 coerce 成 `Any` 类型对象）拆成布尔判断与命令取值
+两个函数，`python-csv-cache` 失败路径改返回未定义的 `Str`。
+
+顺手修掉两处真实缺陷：`RowsView.pull-one` 返回 `IterationEnd` 撞上
+`--> Any`（运行时 TypeCheck），改 `--> Mu`；`Arrow.chunks` 的 `&code`
+调用漏改 `$code`。教训：批量标注返回类型时，`--> Any` 会拒绝
+`IterationEnd` 这类 `Mu` 对象；`&fn`→`Callable:D $fn` 要同步改函数体内的
+调用点。
+
 ---
 
 ## 11. 参考索引

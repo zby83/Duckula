@@ -1,5 +1,24 @@
 # 变更记录
 
+## 2.8.0（2026-12-15）
+
+**全量签名补齐（strict-all 审计）+ Reku 类型检查漏检修复。**
+
+- **32 模块 371 处签名标注**：公开方法/导出 sub 全部补上参数类型与返回类型
+  （`Str:D` / `Int:D` / `Callable:D` / `Mu $x where {…}` / slurpy `where` 约束），
+  编译循环无法引用类型处（如 `Accessor`→`Series`、`GroupBy`→`Frame`）用 `Any`
+  兜底。行为不变，API 契约从「裸参数」变为显式类型。
+- **Reku fork 类型检查修复**：`plan-filter` / `plan-limit` 返回标注改为具体子类
+  `Duckula::Plan::Filter` / `Duckula::Plan::Limit`；`ExcelRead` 的
+  `python-command` 拆成 `python-available(--> Bool)` + `python-command(--> List)`，
+  `python-csv-cache` 返回域改为 `Str`（失败返回未定义的 `Str`，不再把 `Nil`
+  coerce 成 `Any` 类型对象）。
+- 补齐过程中顺手修掉两处真实缺陷：`RowsView.pull-one` 返回 `IterationEnd`
+  （`--> Any` 会运行时 TypeCheck 崩）、`Arrow.chunks` 的 `&code` 调用未随
+  `Callable:D` 化更新。
+
+验证：35 模块全部编译通过；全量测试 68 文件 2279 项 0 失败。
+
 ## 2.7.1（2026-12-11）
 
 **打包修复：META6 provides 补登记 `Duckula::Feature`。**
