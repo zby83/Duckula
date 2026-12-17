@@ -485,6 +485,9 @@ C:\rakudo\bin\raku.exe -Ilib examples\polars-api.raku    # Polars 风格 lazy + 
 
 ## 状态
 
+- **v2.8.2**：Reku 全量格式化（36 个 Raku 源文件，仅格式调整、行为不变；
+  `reku check .` 通过）+ 补齐 `lib/Duckula.rakumod` 的 `$VERSION` 与
+  `META6.json` 同步（2.8.1 只升了 `META6.json`）。68 文件 2279 项测试 0 失败。
 - **v2.8.1**：性能修复——`insert`/`map`/`frame`/`reindex` 等数据规模 slurpy
   的 where 校验从 O(n) junction 降到 O(1) 容器检查（实测 290 万元素一次调用
   省约 166ms）。

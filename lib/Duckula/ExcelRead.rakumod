@@ -118,8 +118,8 @@ sub zip-entries(Buf:D $data --> Hash) {
         my Buf $raw = $data.subbuf($start, $csize);
 
         %entries{$name} = do given $method {
-            when 0 { $raw.decode('utf8') }              # stored
-            when 8 { inflate-raw($raw, $usize) }        # deflate
+            when 0 { $raw.decode('utf8') }        # stored
+            when 8 { inflate-raw($raw, $usize) }  # deflate
             default { fail("xlsx: unsupported ZIP method $method for $name") }
         }
         $off += 46 + $nlen + $elen + $clen;
@@ -135,11 +135,11 @@ sub xml-text(Str:D $s --> Str) {
     return $s unless $s.contains('&');
     $s.subst(/'&#x' (<[0..9 a..f A..F]>+) ';'/, -> $/ { :16(~$0).chr }, :g)
       .subst(/'&#' (\d+) ';'/, -> $/ { $0.Int.chr }, :g)
-      .subst('&lt;',   '<',  :g)
-      .subst('&gt;',   '>',  :g)
-      .subst('&quot;', '"',  :g)
-      .subst('&apos;', "'",  :g)
-      .subst('&amp;',  '&',  :g);
+      .subst('&lt;', '<', :g)
+      .subst('&gt;', '>', :g)
+      .subst('&quot;', '"', :g)
+      .subst('&apos;', "'", :g)
+      .subst('&amp;', '&', :g);
 }
 
 #| 从标签属性串里取 `name="..."`。手写 index，避免每行每列都跑一次 regex。
@@ -597,10 +597,10 @@ our sub read-excel(
             # （t/28 的"两条路径一致"契约）。只有超出 2^53、DOUBLE 必然丢精度
             # 的整数才改用 BIGINT / HUGEINT，宁可与原生不同也不静默改值。
             !! @all-int[$c] ?? (
-                   @int-max[$c] <= 9007199254740992 ?? 'DOUBLE'
-                   !! @int-max[$c] <= 9223372036854775807 ?? 'BIGINT'
-                   !! 'HUGEINT'
-               )
+                @int-max[$c] <= 9007199254740992 ?? 'DOUBLE'
+                !! @int-max[$c] <= 9223372036854775807 ?? 'BIGINT'
+                !! 'HUGEINT'
+            )
             !! @all-num[$c] ?? 'DOUBLE'
             !! 'VARCHAR'
         }).Array;

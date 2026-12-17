@@ -204,9 +204,9 @@ my $base = $d.sql(q{select * from (values
 # ---------- 用 pyarrow 当裁判 ----------
 {
     my $has-pyarrow = (try {
-        my $p = run('python', '-c', 'import pyarrow', :out, :err);
-        $p.exitcode == 0;
-    }) // False;
+            my $p = run('python', '-c', 'import pyarrow', :out, :err);
+            $p.exitcode == 0;
+        }) // False;
 
     if $has-pyarrow {
         my $data = $dir.add('verify.arrow').Str;

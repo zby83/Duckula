@@ -18,8 +18,8 @@ use Duckula::X::Frame;
 #| 会形成预编译循环。这里只在运行时构造 `Duckula::Frame`，不做类型约束。
 class Duckula::GroupBy {
     has $.frame is required;
-    has @.keys;        # List[Duckula::Expr]
-    has @.key-names;   # List[Str]
+    has @.keys;       # List[Duckula::Expr]
+    has @.key-names;  # List[Str]
 
     submethod BUILD(:$!frame!, :$keys) {
         # 用标量参数接 `keys` 而不是 `: @keys`：后者在把数组当命名参数传进来时
@@ -244,21 +244,35 @@ class Duckula::GroupBy {
     #|
     #| SQL 的 row_number() 没有 ORDER BY 时行序不确定（DuckDB 并行执行），
     #| 所以这里要求显式 `:order-by` 钉住"每组的前 n 行"是什么意思。
-    multi method head(Int:D $n, *%extra where { %extra ~~ Associative } --> Any) {
+    multi method head(
+        Int:D $n,
+        *%extra where { %extra ~~ Associative },
+        --> Any
+    ) {
         self!row-number-filter($n, %extra, 'head');
     }
 
     #| 每组取第 i 行（0 基，pandas 的 groupby.nth）。同样要求 :order-by。
     #|
     #|   $df.group-by('dept').nth(1, :order-by<salary>, :desc);
-    multi method nth(Int:D $i, *%extra where { %extra ~~ Associative } --> Any) {
+    multi method nth(
+        Int:D $i,
+        *%extra where { %extra ~~ Associative },
+        --> Any
+    ) {
         die Duckula::X::Frame.new(reason => 'nth() index must be >= 0') if $i < 0;
         self!row-number-filter($i + 1, %extra, 'nth', :exact($i + 1));
     }
 
     #| head / nth 共用骨架：row_number() OVER (PARTITION BY keys [ORDER BY …])，
     #| 然后 QUALIFY rn <= n（head）或 rn = i+1（nth）。
-    method !row-number-filter(Int:D $n, %extra, Str:D $op, Int :$exact --> Any) {
+    method !row-number-filter(
+        Int:D $n,
+        %extra,
+        Str:D $op,
+        Int :$exact,
+        --> Any
+    ) {
         my %opts = %extra;
         my $ob = %opts<order-by>:delete;
         my Bool $desc = %opts<desc>:delete // False;

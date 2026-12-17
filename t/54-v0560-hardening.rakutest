@@ -55,11 +55,11 @@ is $src.filter(col('v').is-null).elems, 1, 'Expr.is-null 选出空值行';
 is $src.filter(col('v').is-not-null).elems, 2, 'Expr.is-not-null 排除空值行';
 
 # ============ Series.ewm 接受 Rat ============
-my $ewm = $src.column('id').ewm(:alpha(1/2)).mean;
+my $ewm = $src.column('id').ewm(:alpha(1 / 2)).mean;
 is $ewm.elems, 3, 'ewm(:alpha(0.5)) 不再被 Num 签名拒绝';
 is-approx $ewm.to-list.List[0], 1, 'ewm 第一项 = 1';
-is-approx $ewm.to-list.List[1], 5/3, 'ewm 第二项 = 5/3';
-is-approx $ewm.to-list.List[2], 17/7, 'ewm 第三项 = 17/7';
+is-approx $ewm.to-list.List[1], 5 / 3, 'ewm 第二项 = 5/3';
+is-approx $ewm.to-list.List[2], 17 / 7, 'ewm 第三项 = 17/7';
 
 # ============ LazyFrame 补齐的 API ============
 my $lf = $src.lazy;

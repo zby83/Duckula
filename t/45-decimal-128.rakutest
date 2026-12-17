@@ -39,9 +39,9 @@ my $d = duckula;
             CAST((-12.5)::DECIMAL(38,2)   AS VARCHAR)  AS big_txt
     });
     my @t = $f.rows[0];
-    is @t[0], '-0.0001',  'DECIMAL(20,4) 文本真值';
-    is @t[1], '-1',       'HUGEINT 文本真值';
-    is @t[2], '-12.50',   'DECIMAL(38,2) 文本真值（保留 scale）';
+    is @t[0], '-0.0001', 'DECIMAL(20,4) 文本真值';
+    is @t[1], '-1', 'HUGEINT 文本真值';
+    is @t[2], '-12.50', 'DECIMAL(38,2) 文本真值（保留 scale）';
 }
 
 # --- 3. Series.to-list 也要对（t/44 最后一条写着"等 Series 统一类型还原时改"）---

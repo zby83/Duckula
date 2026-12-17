@@ -753,10 +753,10 @@ class Duckula::Series does Iterable {
         Duckula::Rolling.new(
             window => $w,
             run    => -> Str $fn {
-                $s.apply-expr(
-                    col($s.name).rolling($fn, $w, :$center, :$min-periods)
-                );
-            },
+            $s.apply-expr(
+                col($s.name).rolling($fn, $w, :$center, :$min-periods)
+            );
+        },
         );
     }
 
@@ -765,8 +765,8 @@ class Duckula::Series does Iterable {
         my $s = self;
         Duckula::Expanding.new(
             run => -> Str $fn {
-                $s.apply-expr(col($s.name).expanding($fn, :$min-periods));
-            },
+            $s.apply-expr(col($s.name).expanding($fn, :$min-periods));
+        },
         );
     }
 
@@ -802,11 +802,11 @@ class Duckula::Series does Iterable {
             :$adjust,
             :$min-periods,
             write       => -> @vals {
-                my $f = $s!source-frame;
-                my Str $sql = replace-column-sql(
-                    $f.relation-sql, $s.name, @vals, $f.names);
-                $f.derived($sql).column($s.name);
-            },
+            my $f = $s!source-frame;
+            my Str $sql = replace-column-sql(
+                $f.relation-sql, $s.name, @vals, $f.names);
+            $f.derived($sql).column($s.name);
+        },
         );
     }
 

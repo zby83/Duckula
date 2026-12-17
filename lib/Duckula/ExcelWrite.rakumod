@@ -207,9 +207,9 @@ my constant $WORKBOOK-RELS =
 
 sub local-header($name, Int:D $crc, Int:D $size --> Buf) {
     my Buf $h = Buf.new(0x50, 0x4b, 0x03, 0x04);
-    $h.append(u16(20));            # version needed
-    $h.append(u16(0));             # flags
-    $h.append(u16(0));             # stored
+    $h.append(u16(20));  # version needed
+    $h.append(u16(0));   # flags
+    $h.append(u16(0));   # stored
     $h.append(u16($DOS-TIME));
     $h.append(u16($DOS-DATE));
     $h.append(u32($crc));
@@ -223,8 +223,8 @@ sub local-header($name, Int:D $crc, Int:D $size --> Buf) {
 
 sub central-header($name, Int:D $crc, Int:D $size, Int:D $offset --> Buf) {
     my Buf $h = Buf.new(0x50, 0x4b, 0x01, 0x02);
-    $h.append(u16(20));            # version made by
-    $h.append(u16(20));            # version needed
+    $h.append(u16(20));  # version made by
+    $h.append(u16(20));  # version needed
     $h.append(u16(0));
     $h.append(u16(0));
     $h.append(u16($DOS-TIME));
@@ -233,11 +233,11 @@ sub central-header($name, Int:D $crc, Int:D $size, Int:D $offset --> Buf) {
     $h.append(u32($size));
     $h.append(u32($size));
     $h.append(u16($name.elems));
-    $h.append(u16(0));             # extra
-    $h.append(u16(0));             # comment
-    $h.append(u16(0));             # disk
-    $h.append(u16(0));             # internal attrs
-    $h.append(u32(0));             # external attrs
+    $h.append(u16(0));  # extra
+    $h.append(u16(0));  # comment
+    $h.append(u16(0));  # disk
+    $h.append(u16(0));  # internal attrs
+    $h.append(u32(0));  # external attrs
     $h.append(u32($offset));
     $h.append($name);
     $h;
@@ -289,10 +289,10 @@ our sub write-xlsx(
     my Str $name = clean-sheet($sheet);
     my @files =
         '[Content_Types].xml', $CONTENT-TYPES,
-        '_rels/.rels',         $ROOT-RELS,
-        'xl/workbook.xml',     workbook-xml($name),
+        '_rels/.rels', $ROOT-RELS,
+        'xl/workbook.xml', workbook-xml($name),
         'xl/_rels/workbook.xml.rels', $WORKBOOK-RELS,
-        'xl/worksheets/sheet1.xml',   sheet-xml(@names, @rows),
+        'xl/worksheets/sheet1.xml', sheet-xml(@names, @rows),
     ;
 
     my @pairs;

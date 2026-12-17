@@ -9,9 +9,9 @@ use Duckula;
 
 sub has-pyarrow(--> Bool) {
     (try {
-        my $p = run('python', '-c', 'import pyarrow', :out, :err);
-        $p.exitcode == 0;
-    }) // False;
+            my $p = run('python', '-c', 'import pyarrow', :out, :err);
+            $p.exitcode == 0;
+        }) // False;
 }
 
 my $d = duckula;

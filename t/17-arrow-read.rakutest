@@ -191,9 +191,9 @@ ok dies({ read-arrow($s, $cut.Str) }), 'a truncated file dies instead of guessin
 # ---------- 用 pyarrow 写的文件（外部实现当裁判） ----------
 {
     my $has-pyarrow = (try {
-        my $p = run('python', '-c', 'import pyarrow', :out, :err);
-        $p.exitcode == 0;
-    }) // False;
+            my $p = run('python', '-c', 'import pyarrow', :out, :err);
+            $p.exitcode == 0;
+        }) // False;
 
     if $has-pyarrow {
         my Str $py-path = $dir.add('from-pyarrow.arrow').Str;

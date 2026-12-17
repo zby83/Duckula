@@ -659,7 +659,11 @@ class Duckula::Frame {
     # 语义细节见 Duckula::Index 与 ARCHITECTURE §8.19。
 
     #| 显式行号列（Polars 的 with_row_index）。0 基，同名列被覆盖。
-    method with-row-index(Str:D :$name = 'index', Int:D :$offset = 0 --> Duckula::Frame) {
+    method with-row-index(
+        Str:D :$name = 'index',
+        Int:D :$offset = 0,
+        --> Duckula::Frame
+    ) {
         my Bool $replace = $name ∈ self.names.Set;
         self.derived(with-row-index-sql(
             $!relation-sql, $name, :$replace, :$offset,
@@ -829,7 +833,11 @@ class Duckula::Frame {
     }
 
     #| 只摘掉一个 level（MultiIndex），列本身保留。
-    multi method reset-index(Mu $level, Bool :$drop = False --> Duckula::Frame) {
+    multi method reset-index(
+        Mu $level,
+        Bool :$drop = False,
+        --> Duckula::Frame
+    ) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'reset-index needs a key; call set-index first')
             unless @keys.elems;
@@ -846,7 +854,11 @@ class Duckula::Frame {
     #| 给定顺序原样输出；没有对应行的 key 留一行全 NULL（LEFT JOIN）。
     multi method reindex(Mu :$fill = Any --> Duckula::Frame) { self.head(0) }
 
-    multi method reindex(+@rows where { @rows ~~ Positional }, Mu :$fill = Any --> Duckula::Frame) {
+    multi method reindex(
+        +@rows where { @rows ~~ Positional },
+        Mu :$fill = Any,
+        --> Duckula::Frame
+    ) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(
             reason => 'reindex needs a key; call set-index first'
@@ -946,7 +958,11 @@ class Duckula::Frame {
     #|     整个 frame 当场塌成一行；
     #|   - 聚合混在算术里（`sum(x) / count(*)`）：补不了 OVER，因为 OVER 只能
     #|     跟在一个函数调用后面，所以直接报错并告诉用户怎么写。
-    multi method with-column(Duckula::Expr:D $e, Str :$name --> Duckula::Frame) {
+    multi method with-column(
+        Duckula::Expr:D $e,
+        Str :$name,
+        --> Duckula::Frame
+    ) {
         my $raw = $name // $e.as;
         die Duckula::X::Frame.new(
             reason => 'with-column needs an alias: '
@@ -1254,7 +1270,11 @@ class Duckula::Frame {
     }
 
     #| 按某列排序。列名过 quote-ident + 白名单。
-    multi method sort-values(Str:D $column, Bool :$desc = False --> Duckula::Frame) {
+    multi method sort-values(
+        Str:D $column,
+        Bool :$desc = False,
+        --> Duckula::Frame
+    ) {
         my Set $known = self.names.Set;
         die Duckula::X::Frame.new(
             reason => "no column named '$column'; available: {self.names.join(', ')}"
@@ -1774,7 +1794,11 @@ class Duckula::Frame {
 
     #| 相关矩阵。首列是行标签（真实列，声明为 key），其余列名是原数值列。
     #| pearson / spearman；:$columns 不给时用全部列。
-    method corr(Str:D :$method = 'pearson', Mu :$columns = Any --> Duckula::Frame) {
+    method corr(
+        Str:D :$method = 'pearson',
+        Mu :$columns = Any,
+        --> Duckula::Frame
+    ) {
         self!stats-matrix(:fn<corr>, :$method, :$columns);
     }
 

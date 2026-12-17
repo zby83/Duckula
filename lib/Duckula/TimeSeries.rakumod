@@ -161,7 +161,7 @@ class Duckula::Ewm {
             $seen++;
             if $!adjust {
                 $num = $!alpha * $x + (1e0 - $!alpha) * $num;
-                $den = $!alpha          + (1e0 - $!alpha) * $den;
+                $den = $!alpha + (1e0 - $!alpha) * $den;
                 @out.push: $seen >= $!min-periods ?? $num / $den !! Any;
             } else {
                 $last = $seen == 1 ?? $x !! $!alpha * $x + (1e0 - $!alpha) * $last;
@@ -243,16 +243,16 @@ our sub tz-offset-sql(Str:D $col, Str:D $tz --> Str) is export {
 
 #| Period 频率白名单。value 是 date_trunc 的 part；step 用于终点计算。
 my constant %PERIOD = (
-    y    => %(part => 'year',       step => 'INTERVAL 1 YEAR',   back => 'INTERVAL 1 SECOND', ordinal => 'year'),
-    a    => %(part => 'year',       step => 'INTERVAL 1 YEAR',   back => 'INTERVAL 1 SECOND', ordinal => 'year'),
-    q    => %(part => 'quarter',    step => 'INTERVAL 3 MONTH',  back => 'INTERVAL 1 SECOND', ordinal => 'quarter'),
-    m    => %(part => 'month',      step => 'INTERVAL 1 MONTH',  back => 'INTERVAL 1 SECOND', ordinal => 'month'),
-    w    => %(part => 'week',       step => 'INTERVAL 7 DAY',    back => 'INTERVAL 1 SECOND', ordinal => 'week'),
-    d    => %(part => 'day',        step => 'INTERVAL 1 DAY',    back => 'INTERVAL 1 SECOND', ordinal => 'dayofyear'),
-    h    => %(part => 'hour',       step => 'INTERVAL 1 HOUR',   back => 'INTERVAL 1 SECOND', ordinal => 'hour'),
-    't'  => %(part => 'minute',     step => 'INTERVAL 1 MINUTE', back => 'INTERVAL 1 SECOND', ordinal => 'minute'),
-    min  => %(part => 'minute',     step => 'INTERVAL 1 MINUTE', back => 'INTERVAL 1 SECOND', ordinal => 'minute'),
-    s    => %(part => 'second',     step => 'INTERVAL 1 SECOND', back => 'INTERVAL 1 MILLISECOND', ordinal => 'second'),
+    y    => %(part => 'year', step => 'INTERVAL 1 YEAR', back => 'INTERVAL 1 SECOND', ordinal => 'year'),
+    a    => %(part => 'year', step => 'INTERVAL 1 YEAR', back => 'INTERVAL 1 SECOND', ordinal => 'year'),
+    q    => %(part => 'quarter', step => 'INTERVAL 3 MONTH', back => 'INTERVAL 1 SECOND', ordinal => 'quarter'),
+    m    => %(part => 'month', step => 'INTERVAL 1 MONTH', back => 'INTERVAL 1 SECOND', ordinal => 'month'),
+    w    => %(part => 'week', step => 'INTERVAL 7 DAY', back => 'INTERVAL 1 SECOND', ordinal => 'week'),
+    d    => %(part => 'day', step => 'INTERVAL 1 DAY', back => 'INTERVAL 1 SECOND', ordinal => 'dayofyear'),
+    h    => %(part => 'hour', step => 'INTERVAL 1 HOUR', back => 'INTERVAL 1 SECOND', ordinal => 'hour'),
+    't'  => %(part => 'minute', step => 'INTERVAL 1 MINUTE', back => 'INTERVAL 1 SECOND', ordinal => 'minute'),
+    min  => %(part => 'minute', step => 'INTERVAL 1 MINUTE', back => 'INTERVAL 1 SECOND', ordinal => 'minute'),
+    s    => %(part => 'second', step => 'INTERVAL 1 SECOND', back => 'INTERVAL 1 MILLISECOND', ordinal => 'second'),
 );
 
 our sub check-period-freq(Str:D $freq --> Hash) is export {

@@ -93,7 +93,7 @@ class Duckula::RowsView does Positional does Iterable {
         $from = $from < 0 ?? $!n + $from !! $from;
         $to   = $to   < 0 ?? $!n + $to   !! $to;
         $from = max($from, 0);
-        $to   = min($to,   $!n - 1);
+        $to   = min($to, $!n - 1);
         return () if $from > $to;
         gather for $from..$to -> $i { take self!row($i) }
     }

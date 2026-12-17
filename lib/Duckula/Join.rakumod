@@ -200,8 +200,8 @@ sub join-layout(
     }
 
     # ---------------- 常规连接 ----------------
-    my %right-key-of = @pairs.map({ .[0] => .[1] }).Hash;   # 左键 -> 右键
-    my Set $right-keys = @pairs.map({ .[1] }).Set;          # 右键列不重复输出
+    my %right-key-of = @pairs.map({ .[0] => .[1] }).Hash;  # 左键 -> 右键
+    my Set $right-keys = @pairs.map({ .[1] }).Set;         # 右键列不重复输出
 
     # RIGHT / FULL 的外连接里，未匹配的那一侧键列是 NULL。
     # 用 coalesce 把两边的键合起来，这样键列永远不会因为方向而变成 NULL
@@ -300,7 +300,7 @@ sub join-frames(
     if %spec<validate>:exists && %spec<validate> ne '' {
         given %spec<validate> {
             when '1:1' { check-key-uniqueness($left, %spec<left-keys>.List, 'left');
-                         check-key-uniqueness($right, %spec<right-keys>.List, 'right') }
+                check-key-uniqueness($right, %spec<right-keys>.List, 'right') }
             when '1:m' { check-key-uniqueness($left, %spec<left-keys>.List, 'left') }
             when 'm:1' { check-key-uniqueness($right, %spec<right-keys>.List, 'right') }
         }

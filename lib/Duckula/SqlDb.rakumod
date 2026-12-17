@@ -125,7 +125,12 @@ our sub qualified-table(
 }
 
 #| 读一张外部库的表的 SQL。由调用方负责 ATTACH（read-sql-table 会做）。
-our sub read-sql-table-sql(Str:D $table, Str :$alias, Str :$schema --> Str) is export {
+our sub read-sql-table-sql(
+    Str:D $table,
+    Str :$alias,
+    Str :$schema,
+    --> Str
+) is export {
     'SELECT * FROM ' ~ qualified-table($table, :$alias, :$schema);
 }
 

@@ -71,8 +71,8 @@ my $parts = $dates.with-column(col('d').year.alias('y'))
                   .with-column(col('d').month.alias('m'))
                   .with-column(col('d').day.alias('dd'));
 is $parts.rows[0][1], 1990, 'year 取年份';
-is $parts.rows[0][2], 5,    'month 取月份';
-is $parts.rows[0][3], 10,   'day 取日';
+is $parts.rows[0][2], 5, 'month 取月份';
+is $parts.rows[0][3], 10, 'day 取日';
 is $parts.rows[1][1], 2000, 'year 第二行';
 my $aged = $dates.with-column(col('d').age(Date.new(2026, 12, 3)).alias('age'));
 is $aged.rows[0][1], 36, 'age 生日已到';

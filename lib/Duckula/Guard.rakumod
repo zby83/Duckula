@@ -161,7 +161,11 @@ our sub check-fragment(Str:D $sql, Int :$params = 0 --> Nil) is export {
 
 #| 给连接打开沙箱。切断 DuckDB 的文件读写、网络访问与扩展安装：
 #|   read_csv('/etc/passwd') / COPY ... TO / ATTACH 'http://...' / INSTALL ...
-our sub apply-sandbox(Mu $conn, Bool :$allow-external = False --> Nil) is export {
+our sub apply-sandbox(
+    Mu $conn,
+    Bool :$allow-external = False,
+    --> Nil
+) is export {
     return if $allow-external;
     $conn.execute('SET enable_external_access=false');
 }

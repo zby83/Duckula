@@ -24,9 +24,9 @@ my $df = $d.sql(q[select * from (values
 
 # ---------------------------------------------------------------- 属性
 my Hash $types = $df.dtypes;
-is $types<id>,      'INTEGER', 'dtypes: INTEGER';
-is $types<city>,    'VARCHAR', 'dtypes: VARCHAR';
-is $types<amount>,  'INTEGER', 'dtypes: second INTEGER';
+is $types<id>, 'INTEGER', 'dtypes: INTEGER';
+is $types<city>, 'VARCHAR', 'dtypes: VARCHAR';
+is $types<amount>, 'INTEGER', 'dtypes: second INTEGER';
 ok $types<opt>:exists, 'dtypes: NULL-only column still present';
 
 my Str $info = $df.info;

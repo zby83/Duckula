@@ -234,7 +234,13 @@ our sub equal-width-edges(Mu $min, Mu $max, Int:D $n --> List) is export {
 #| `qcut` 的分位边界：`$q` 等分就是 `$q + 1` 个分位点。
 #| 分位点可能重复（例如大量相同的值），这里做**相邻去重** —— 等价于 pandas
 #| 的 `duplicates='drop'`：重复的边合并成一箱，而不是报错。
-our sub qcut-edges(Mu $conn, Str:D $src, Str:D $col, Int:D $q --> List) is export {
+our sub qcut-edges(
+    Mu $conn,
+    Str:D $src,
+    Str:D $col,
+    Int:D $q,
+    --> List
+) is export {
     die Duckula::X::Frame.new(reason => 'qcut: :q must be at least 1')
         if $q < 1;
 
@@ -354,4 +360,3 @@ our sub values-sql(@names where { @names.all ~~ Any },
 
     'SELECT * FROM (VALUES ' ~ $tuples ~ ') AS __duckula_values(' ~ $shape ~ ')';
 }
-

@@ -40,9 +40,9 @@ LEAVE { $tmp.dir.grep(*.f).map(*.unlink); $tmp.rmdir if $tmp.e }
 {
     my $d = duckula;
     my $x = $d.sql('select * from (values (3),(6),(9)) as t(x)');
-    is-deeply $x.with-column((col('x') * (1/3)).alias('y')).rows.List,
+    is-deeply $x.with-column((col('x') * (1 / 3)).alias('y')).rows.List,
         (([3, 1e0], [6, 2e0], [9, 3e0])), '3 * (1/3) 等于 1';
-    is-deeply $x.filter(col('x') > (2/3)).rows.List, (([3], [6], [9])),
+    is-deeply $x.filter(col('x') > (2 / 3)).rows.List, (([3], [6], [9])),
         '1/3 与 2/3 作为阈值不丢精度';
 }
 
@@ -66,11 +66,11 @@ LEAVE { $tmp.dir.grep(*.f).map(*.unlink); $tmp.rmdir if $tmp.e }
 {
     my $d = duckula;
     my $dd = $d.sql(q{select * from (values (DATE '2024-01-01'),(DATE '2024-06-01')) as t(d)});
-    is-deeply $dd.filter(col('d') > Date.new(2024,3,1)).rows.List,
+    is-deeply $dd.filter(col('d') > Date.new(2024, 3, 1)).rows.List,
         ((["2024-06-01"],)), 'Date 作为 Expr 字面量';
-    is-deeply $d.sql('select cast(? as date) as d', Date.new(2024,3,1)).rows.List,
+    is-deeply $d.sql('select cast(? as date) as d', Date.new(2024, 3, 1)).rows.List,
         ((["2024-03-01"],)), 'Date 作为绑定参数';
-    is-deeply $d.sql('select cast(? as timestamp) as t', DateTime.new(2024,3,1,12,34,56)).rows.List,
+    is-deeply $d.sql('select cast(? as timestamp) as t', DateTime.new(2024, 3, 1, 12, 34, 56)).rows.List,
         ((["2024-03-01 12:34:56"],)), 'DateTime 作为绑定参数';
 }
 
@@ -78,7 +78,7 @@ LEAVE { $tmp.dir.grep(*.f).map(*.unlink); $tmp.rmdir if $tmp.e }
 {
     my $d = duckula;
     $d.sql('create table t_date(d date)', :unsafe);
-    lives-ok { $d.sql('insert into t_date values (?)', Date.new(2024,1,1), :unsafe) },
+    lives-ok { $d.sql('insert into t_date values (?)', Date.new(2024, 1, 1), :unsafe) },
         'Date 参数 insert 成功';
     is $d.sql('select count(*) as n from t_date').rows.List[0][0], 1,
         'insert 只提交一次（不会"报错但已写入"）';

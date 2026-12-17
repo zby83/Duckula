@@ -71,7 +71,12 @@ class Duckula::StrAccessor {
     }
 
     # 正则替换。:$global 决定第四参是不是 'g'；参数走 sql-literal。
-    method replace-regex(Str:D $pattern, Str:D $new, Bool :$global = True --> Any) {
+    method replace-regex(
+        Str:D $pattern,
+        Str:D $new,
+        Bool :$global = True,
+        --> Any
+    ) {
         $global
             ?? self!call('regexp_replace', $pattern, $new, 'g')
             !! self!call('regexp_replace', $pattern, $new);
@@ -105,7 +110,12 @@ class Duckula::StrAccessor {
     }
 
     # ---- 补位：lpad/rpad 的 pad 字符走 sql-literal
-    method pad(Int:D $width, Str:D :$char = ' ', Str:D :$side = 'left' --> Any) {
+    method pad(
+        Int:D $width,
+        Str:D :$char = ' ',
+        Str:D :$side = 'left',
+        --> Any
+    ) {
         die Duckula::X::Series.new(reason => "str.pad side must be 'left' or 'right', got '$side'")
             unless $side eq 'left' || $side eq 'right';
         die Duckula::X::Series.new(reason => "str.pad width must be >= 0, got $width")

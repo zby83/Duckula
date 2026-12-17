@@ -125,11 +125,11 @@ throws-like { $f.skew(columns => 'nope') }, Duckula::X::Frame,
 # ------------------------------------------------------------ Frame top-n
 
 my $ft = $d.sql(q{select * from (values (1,10,5),(2,20,5),(3,30,3),(4,40,8)) as t(id,a,v)});
-is-deeply rows($ft.nlargest(2, 'v')), [[4,40,8], [1,10,5]],
+is-deeply rows($ft.nlargest(2, 'v')), [[4, 40, 8], [1, 10, 5]],
     'nlargest 按列降序、first 破平局';
-is-deeply rows($ft.nsmallest(2, 'v')), [[3,30,3], [1,10,5]],
+is-deeply rows($ft.nsmallest(2, 'v')), [[3, 30, 3], [1, 10, 5]],
     'nsmallest 按列升序、first 破平局';
-is-deeply rows($ft.nlargest(2, 'v', keep => 'last')), [[4,40,8], [2,20,5]],
+is-deeply rows($ft.nlargest(2, 'v', keep => 'last')), [[4, 40, 8], [2, 20, 5]],
     'keep=last 取同值中扫描序靠后的行';
 is-deeply rows($ft.nlargest(3, 'v', keep => 'all')).elems, 3,
     'keep=all 保留并列';
@@ -137,9 +137,9 @@ is-deeply rows($ft.nlargest(0, 'v')), [], 'nlargest(0) 空结果';
 
 my $multi = $d.sql(q{select * from (values (1,'x',5),(2,'x',5),(3,'x',3),(4,'y',8)) as t(id,g,v)});
 is-deeply rows($multi.nlargest(3, <g v>)),
-    [[4,'y',8], [1,'x',5], [2,'x',5]],
+    [[4, 'y', 8], [1, 'x', 5], [2, 'x', 5]],
     '多列排序：先 g 后 v，同值按扫描序';
-is-deeply rows($ft.nlargest(2)), [[4,40,8], [3,30,3]],
+is-deeply rows($ft.nlargest(2)), [[4, 40, 8], [3, 30, 3]],
     '不给 columns 时按全部列排序';
 throws-like { $ft.nlargest(2, 'nope') }, Duckula::X::Frame,
     'nlargest 拒绝不存在的列';

@@ -336,7 +336,11 @@ class Duckula::LazyFrame {
     # 与 Frame 同语义：行号是一列显式投影，不藏元数据。能进 Plan 树的
     # with-row-index 走 plan-project；iloc 因为要重排/计数，包成 Source 节点。
 
-    method with-row-index(Str:D :$name = 'index', Int:D :$offset = 0 --> Duckula::LazyFrame) {
+    method with-row-index(
+        Str:D :$name = 'index',
+        Int:D :$offset = 0,
+        --> Duckula::LazyFrame
+    ) {
         my Bool $replace = $name ∈ self.names.Set;
         my Str $q = quote-ident($name);
         my Str $head = $replace ?? '* EXCLUDE (' ~ $q ~ ')' !! '*';
@@ -483,7 +487,11 @@ class Duckula::LazyFrame {
         $drop ?? $f.drop(@keys) !! $f;
     }
 
-    multi method reset-index(Mu $level, Bool :$drop = False --> Duckula::LazyFrame) {
+    multi method reset-index(
+        Mu $level,
+        Bool :$drop = False,
+        --> Duckula::LazyFrame
+    ) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(reason => 'reset-index needs a key; call set-index first')
             unless @keys.elems;
@@ -494,7 +502,11 @@ class Duckula::LazyFrame {
 
     multi method reindex(Mu :$fill = Any --> Duckula::LazyFrame) { self.head(0) }
 
-    multi method reindex(+@rows where { @rows ~~ Positional }, Mu :$fill = Any --> Duckula::LazyFrame) {
+    multi method reindex(
+        +@rows where { @rows ~~ Positional },
+        Mu :$fill = Any,
+        --> Duckula::LazyFrame
+    ) {
         my @keys = self.index-cols.List;
         die Duckula::X::Frame.new(
             reason => 'reindex needs a key; call set-index first'
@@ -538,7 +550,11 @@ class Duckula::LazyFrame {
 
     #| 新增（或覆盖）一列。规则和 `Frame.with-column` 完全一致：
     #| 裸聚合补 `OVER ()` 广播、窗口表达式锚定行号、覆盖同名列先 EXCLUDE。
-    multi method with-column(Duckula::Expr:D $e, Str :$name --> Duckula::LazyFrame) {
+    multi method with-column(
+        Duckula::Expr:D $e,
+        Str :$name,
+        --> Duckula::LazyFrame
+    ) {
         my $raw = $name // $e.as;
         die Duckula::X::Frame.new(
             reason => 'with-column needs an alias: '
@@ -727,7 +743,11 @@ class Duckula::LazyFrame {
         ));
     }
 
-    method sort-values(Str:D $column, Bool :$desc = False --> Duckula::LazyFrame) {
+    method sort-values(
+        Str:D $column,
+        Bool :$desc = False,
+        --> Duckula::LazyFrame
+    ) {
         die Duckula::X::Frame.new(
             reason => "no column named '$column'; available: {self.names.join(', ')}"
         ) unless $column ∈ self.names.Set;
@@ -1237,7 +1257,11 @@ class Duckula::LazyFrame {
     # 统计矩阵 / top-n 都是「整表重排 + 聚合」，不进 Plan 树，包成 Source；
     # :index-cols 让 collect() 把矩阵的行标签声明贴回 Frame（见 §8.20）。
 
-    method corr(Str:D :$method = 'pearson', Mu :$columns = Any --> Duckula::LazyFrame) {
+    method corr(
+        Str:D :$method = 'pearson',
+        Mu :$columns = Any,
+        --> Duckula::LazyFrame
+    ) {
         self!stats-source(:fn<corr>, :$method, :$columns);
     }
     method cov(Int:D :$ddof = 1, Mu :$columns = Any --> Duckula::LazyFrame) {

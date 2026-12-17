@@ -4679,6 +4679,15 @@ Reku fork 漏检：`plan-filter`/`plan-limit` 实际返回子类，标注收敛�
 原则：**数据规模的 slurpy 用容器级校验，元数据规模的 slurpy 才用元素级
 校验**。
 
+## 8.79 Reku 全量格式化与版本号同步（v2.8.2）
+
+用 Reku 1.6.0 的 `reku fmt . --write` 对 36 个 Raku 源文件（`lib/` 与 `t/`）
+做全量格式化：仅空白/缩进/换行调整，经格式化器 DEPARSE 等价 + 语义指纹
+双闸校验，行为不变；`reku check .` 通过（lint 硬错误=无、fmt=已格式化）。
+同时补齐 `lib/Duckula.rakumod` 的 `$VERSION`——2.8.1 只更新了 `META6.json`，
+模块内仍为 `2.8.0`，现与 `META6.json` 同步为 `2.8.2`。全量测试 68 文件
+2279 项 0 失败。
+
 ---
 
 ## 11. 参考索引

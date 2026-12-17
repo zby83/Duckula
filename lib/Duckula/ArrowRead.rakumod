@@ -188,8 +188,8 @@ my %DECODE-CACHE;
 my Lock $CACHE-LOCK .= new;
 my Int $CACHE-HITS = 0;
 my Int $CACHE-MISSES = 0;
-my @CACHE-ORDER;                 # FIFO 淘汰顺序
-my constant $CACHE-CAP = 8;      # 最多留几个文件的解码结果
+my @CACHE-ORDER;             # FIFO 淘汰顺序
+my constant $CACHE-CAP = 8;  # 最多留几个文件的解码结果
 
 #| 文件指纹：绝对路径 + 字节数 + mtime + ctime。
 #|

@@ -129,9 +129,9 @@ our sub asof-layout(
             direction => $dir,
             how      => $kind,
             items    => @items.List,
-        on-left-key => $lk,
-        order-by => (|$lk, |@by.map({ $_[0] })).List,
-        on-sql   => $on-sql,
+            on-left-key => $lk,
+            order-by => (|$lk, |@by.map({ $_[0] })).List,
+            on-sql   => $on-sql,
             diff-sql => $diff,
             tolerance-sql => $tol-sql,
             by-sql   => $by-sql,
@@ -176,8 +176,8 @@ our sub asof-sql(
              ~ quote-ident('__duckula_asof_rn')
              ~ ' ORDER BY ' ~ $spec<diff-sql> ~ ') = 1'
              ~ ' ORDER BY ' ~ $spec<order-by>.List.map({
-                   'l.' ~ quote-ident($_.Str)
-               }).join(', ');
+            'l.' ~ quote-ident($_.Str)
+        }).join(', ');
     }
 
     my Str $join = ($spec<how> eq 'left' ?? 'ASOF LEFT JOIN' !! 'ASOF JOIN');
@@ -185,6 +185,6 @@ our sub asof-sql(
     'SELECT ' ~ $items ~ ' FROM (' ~ $lsql ~ ') AS l ' ~ $join
         ~ ' (' ~ $rsql ~ ') AS r ON ' ~ $spec<on-sql>
         ~ ' ORDER BY ' ~ $spec<order-by>.List.map({
-              'l.' ~ quote-ident($_.Str)
-          }).join(', ');
+        'l.' ~ quote-ident($_.Str)
+    }).join(', ');
 }

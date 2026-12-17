@@ -28,13 +28,13 @@ my $right = $d.sql(q[
 
 # ---------------------------------------------------------------- merge_asof
 is-deeply rows($left.merge-asof($right, on => 'ts')),
-          [[1,10,100], [2,20,100], [4,40,400]],
+          [[1, 10, 100], [2, 20, 100], [4, 40, 400]],
           'backward asof picks the last right row not after the left key';
 is-deeply rows($left.merge-asof($right, on => 'ts', :direction<forward>)),
-          [[1,10,100], [2,20,300], [4,40,400]],
+          [[1, 10, 100], [2, 20, 300], [4, 40, 400]],
           'forward asof picks the first right row not before the left key';
 is-deeply rows($left.merge-asof($right, on => 'ts', :how<inner>)),
-          [[1,10,100], [2,20,100], [4,40,400]],
+          [[1, 10, 100], [2, 20, 100], [4, 40, 400]],
           'inner asof drops left rows with no preceding right row';
 is-deeply $left.merge-asof($right, on => 'ts', :direction<nearest>)
           .column('p').to-list.Array,
@@ -58,12 +58,12 @@ my $br = $d.sql(q[
   select * from (values (1,'a',100),(3,'a',300),(1,'b',500)) t(ts,sym,p)
 ]);
 is-deeply rows($bl.merge-asof($br, on => 'ts', by => 'sym')),
-          [[1,'a',10,100], [1,'b',30,500], [2,'a',20,100]],
+          [[1, 'a', 10, 100], [1, 'b', 30, 500], [2, 'a', 20, 100]],
           'asof with by groups matches inside each group';
 
 my $renamed = $d.sql(q[select * from (values (1,7)) t(t2,q)]);
 is-deeply rows($left.merge-asof($renamed, on => ('ts' => 't2')).head(1)),
-          [[1,10,7],], 'renamed on key via Pair';
+          [[1, 10, 7],], 'renamed on key via Pair';
 
 is-deeply rows($left.lazy.merge-asof($right.lazy, on => 'ts').collect),
           rows($left.merge-asof($right, on => 'ts')),
@@ -75,9 +75,9 @@ is-deeply rows($left.lazy.merge-asof($right, on => 'ts', :direction<nearest>)
 
 # ---------------------------------------------------------------- pipe
 is-deeply rows($left.pipe(-> $f, $n { $f.head($n) }, 2)),
-          [[1,10], [2,20]], 'Frame.pipe forwards extra args';
+          [[1, 10], [2, 20]], 'Frame.pipe forwards extra args';
 is-deeply rows($left.lazy.pipe(-> $f { $f.filter('v > ?', 10) }).collect),
-          [[2,20], [4,40]], 'LazyFrame.pipe works';
+          [[2, 20], [4, 40]], 'LazyFrame.pipe works';
 is $left{'v'}.pipe(-> $s { $s.sum }), 70, 'Series.pipe works';
 is $left.group-by(col('v').alias('v')).pipe(-> $g { $g.count }).rows.elems,
    3, 'GroupBy.pipe works';
@@ -87,7 +87,7 @@ my $a = $d.sql(q[select * from (values (1,10),(2,NULL)) t(id,v)]).set-index('id'
 my $b = $d.sql(q[select * from (values (1,NULL),(2,20)) t(id,v)]).set-index('id');
 is-deeply $a{'v'}.combine-first($b{'v'}).to-list.Array, [10, 20],
           'Series.combine_first fills NULLs by key';
-is-deeply $a.combine-first($b).rows.Array, [[1,10], [2,20]],
+is-deeply $a.combine-first($b).rows.Array, [[1, 10], [2, 20]],
           'Frame.combine_first fills NULLs column-wise';
 is-deeply $a.lazy.combine-first($b.lazy).collect.rows.Array,
           $a.combine-first($b).rows.Array, 'lazy combine_first matches eager';
@@ -99,8 +99,8 @@ ok dies({ $left{'v'}.combine-first($right{'p'}) }),
 
 # ---------------------------------------------------------------- applymap
 is-deeply rows($left.applymap(-> $v { $v * 2 })),
-          [[2,20], [4,40], [8,80]], 'applymap maps every cell';
-is-deeply $left{'v'}.map(-> $v { $v + 1 }).to-list.Array, [11,21,41],
+          [[2, 20], [4, 40], [8, 80]], 'applymap maps every cell';
+is-deeply $left{'v'}.map(-> $v { $v + 1 }).to-list.Array, [11, 21, 41],
           'Series.map unchanged';
 
 # ---------------------------------------------------------------- verify_integrity
@@ -112,11 +112,11 @@ ok dies({ $dup.lazy.verify_integrity }), 'lazy duplicate labels raise';
 ok dies({ $left.verify_integrity }), 'verify_integrity needs a key';
 
 # ---------------------------------------------------------------- reindex(:fill)
-is-deeply rows($a.reindex(1, 9, :fill(-1))), [[1,10], [Any,-1]],
+is-deeply rows($a.reindex(1, 9, :fill(-1))), [[1, 10], [Any, -1]],
           'reindex(:fill) fills missing rows, key keeps old semantics';
 is-deeply rows($a.lazy.reindex(1, 9, :fill(-1)).collect),
           rows($a.reindex(1, 9, :fill(-1))), 'lazy reindex(:fill) matches eager';
-is-deeply rows($a.reindex(1, 9)), [[1,10], [Any,Any]],
+is-deeply rows($a.reindex(1, 9)), [[1, 10], [Any, Any]],
           'default reindex without fill unchanged';
 
 # dtype 元数据在纯元数据算子后仍保留（v0.30 修复）

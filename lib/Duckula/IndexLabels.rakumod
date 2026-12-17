@@ -29,7 +29,11 @@ our sub label-values(Mu $label, Int:D $nlevels --> List) is export {
 }
 
 #| level 可以是位置（Int，负数从末尾算）或列名。
-our sub level-index(@levels where { @levels.all ~~ Any }, Mu $level --> Int) is export {
+our sub level-index(
+    @levels where { @levels.all ~~ Any },
+    Mu $level,
+    --> Int
+) is export {
     my Int $i = -1;
     if $level ~~ Int:D {
         $i = $level < 0 ?? $level + @levels.elems !! $level;
@@ -47,7 +51,11 @@ our sub level-index(@levels where { @levels.all ~~ Any }, Mu $level --> Int) is 
 }
 
 #| 摘掉一个 level，返回剩下的列名清单。
-our sub remove-level(@levels where { @levels.all ~~ Any }, Mu $level --> List) is export {
+our sub remove-level(
+    @levels where { @levels.all ~~ Any },
+    Mu $level,
+    --> List
+) is export {
     my Int $i = level-index(@levels, $level);
     my @out;
     for @levels.kv -> $k, $n { @out.push($n) unless $k == $i }
@@ -55,7 +63,12 @@ our sub remove-level(@levels where { @levels.all ~~ Any }, Mu $level --> List) i
 }
 
 #| 交换两个 level 的位置，返回新的列名清单（纯元数据）。
-our sub swap-levels(@levels where { @levels.all ~~ Any }, Mu $a, Mu $b --> List) is export {
+our sub swap-levels(
+    @levels where { @levels.all ~~ Any },
+    Mu $a,
+    Mu $b,
+    --> List
+) is export {
     my Int $i = level-index(@levels, $a);
     my Int $j = level-index(@levels, $b);
     my @out = @levels.List;
@@ -65,7 +78,11 @@ our sub swap-levels(@levels where { @levels.all ~~ Any }, Mu $a, Mu $b --> List)
 }
 
 #| 把完整标签编译成过滤表达式；列名过 quote-ident，值走 sql-literal。
-our sub index-loc-expr(@levels where { @levels.all ~~ Any }, Mu $label --> Duckula::Expr) is export {
+our sub index-loc-expr(
+    @levels where { @levels.all ~~ Any },
+    Mu $label,
+    --> Duckula::Expr
+) is export {
     my @vals = label-values($label, @levels.elems);
     my @pred = @levels.kv.map(-> $i, $n { col($n) == @vals[$i] });
     @pred.elems == 1 ?? @pred[0] !! @pred.reduce({ $^a & $^b });

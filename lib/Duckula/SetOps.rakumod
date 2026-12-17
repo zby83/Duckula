@@ -49,7 +49,12 @@ sub membership-sql(Duckula::Expr:D $e, @vals --> Str) {
 #| 所以只写 `(Expr, Positional)` 会在 `col('x') ∈ (1..3)` 上 X::Multi::Ambiguous。
 #| 拆到具体类（Range/List/Array/Seq/Set/...）后，每个候选都在第二个参数上
 #| 比核心的 role 候选更具体，派发稳定。
-sub membership-expr(Duckula::Expr:D $e, $vals, Bool:D $negate --> Duckula::Expr) {
+sub membership-expr(
+    Duckula::Expr:D $e,
+    $vals,
+    Bool:D $negate,
+    --> Duckula::Expr
+) {
     my Str $sql = membership-sql($e, flatten-values($vals));
     Duckula::Expr.new(
         sql     => $negate ?? 'NOT (' ~ $sql ~ ')' !! $sql,
@@ -57,31 +62,127 @@ sub membership-expr(Duckula::Expr:D $e, $vals, Bool:D $negate --> Duckula::Expr)
     );
 }
 
-multi sub infix:<∈>(Duckula::Expr:D $e, Range:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
-multi sub infix:<∈>(Duckula::Expr:D $e, List:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
-multi sub infix:<∈>(Duckula::Expr:D $e, Array:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
-multi sub infix:<∈>(Duckula::Expr:D $e, Seq:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
-multi sub infix:<∈>(Duckula::Expr:D $e, Set:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
-multi sub infix:<∈>(Duckula::Expr:D $e, SetHash:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
-multi sub infix:<∈>(Duckula::Expr:D $e, Bag:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
-multi sub infix:<∈>(Duckula::Expr:D $e, BagHash:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
-multi sub infix:<∈>(Duckula::Expr:D $e, Mix:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
-multi sub infix:<∈>(Duckula::Expr:D $e, MixHash:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
-multi sub infix:<∈>(Duckula::Expr:D $e, Map:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
-multi sub infix:<∈>(Duckula::Expr:D $e, Any:D $v --> Duckula::Expr) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    Range:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    List:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    Array:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    Seq:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    Set:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    SetHash:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    Bag:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    BagHash:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    Mix:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    MixHash:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    Map:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    Any:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, False) }
 
-multi sub infix:<∉>(Duckula::Expr:D $e, Range:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
-multi sub infix:<∉>(Duckula::Expr:D $e, List:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
-multi sub infix:<∉>(Duckula::Expr:D $e, Array:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
-multi sub infix:<∉>(Duckula::Expr:D $e, Seq:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
-multi sub infix:<∉>(Duckula::Expr:D $e, Set:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
-multi sub infix:<∉>(Duckula::Expr:D $e, SetHash:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
-multi sub infix:<∉>(Duckula::Expr:D $e, Bag:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
-multi sub infix:<∉>(Duckula::Expr:D $e, BagHash:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
-multi sub infix:<∉>(Duckula::Expr:D $e, Mix:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
-multi sub infix:<∉>(Duckula::Expr:D $e, MixHash:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
-multi sub infix:<∉>(Duckula::Expr:D $e, Map:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
-multi sub infix:<∉>(Duckula::Expr:D $e, Any:D $v --> Duckula::Expr) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    Range:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    List:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    Array:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    Seq:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    Set:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    SetHash:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    Bag:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    BagHash:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    Mix:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    MixHash:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    Map:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    Any:D $v,
+    --> Duckula::Expr
+) is export { membership-expr($e, $v, True) }
 
 #| Series 当 RHS：`col('id') ∈ $orders.column('id')` → `IN (SELECT ...)`。
 sub series-subquery(Duckula::Series:D $s, Str:D $alias --> Str) {
@@ -102,7 +203,11 @@ sub series-null-exists(Duckula::Series:D $s --> Str) {
     ~ quote-ident($s.name) ~ ' IS NULL)';
 }
 
-multi sub infix:<∈>(Duckula::Expr:D $e, Duckula::Series:D $s --> Duckula::Expr) is export {
+multi sub infix:<∈>(
+    Duckula::Expr:D $e,
+    Duckula::Series:D $s,
+    --> Duckula::Expr
+) is export {
     my Str $lhs = '(' ~ $e.render ~ ')';
     Duckula::Expr.new(
         sql     => '(' ~ $lhs ~ ' IS NULL AND ' ~ series-null-exists($s) ~ ') OR coalesce('
@@ -111,7 +216,11 @@ multi sub infix:<∈>(Duckula::Expr:D $e, Duckula::Series:D $s --> Duckula::Expr
     );
 }
 
-multi sub infix:<∉>(Duckula::Expr:D $e, Duckula::Series:D $s --> Duckula::Expr) is export {
+multi sub infix:<∉>(
+    Duckula::Expr:D $e,
+    Duckula::Series:D $s,
+    --> Duckula::Expr
+) is export {
     my Str $lhs = '(' ~ $e.render ~ ')';
     Duckula::Expr.new(
         sql     => 'NOT ((' ~ $lhs ~ ' IS NULL AND ' ~ series-null-exists($s) ~ ') OR coalesce('
@@ -136,7 +245,12 @@ sub same-shape(Duckula::Frame:D $a, Duckula::Frame:D $b, Str:D $op --> List) {
 }
 
 #| 两个 Frame 的列名集合必须一致；顺序按左表，类型交给 DuckDB。
-sub frame-setop(Duckula::Frame:D $a, Duckula::Frame:D $b, Str:D $op --> Duckula::Frame) {
+sub frame-setop(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    Str:D $op,
+    --> Duckula::Frame
+) {
     my @an = same-shape($a, $b, $op);
 
     my Str $left  = 'SELECT ' ~ @an.map({ quote-ident($_) }).join(', ')
@@ -146,23 +260,43 @@ sub frame-setop(Duckula::Frame:D $a, Duckula::Frame:D $b, Str:D $op --> Duckula:
     $a.session.sql($left ~ ' ' ~ $op ~ ' ' ~ $right);
 }
 
-multi sub infix:<∪>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Duckula::Frame) is export {
+multi sub infix:<∪>(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    --> Duckula::Frame
+) is export {
     frame-setop($a, $b, 'UNION');
 }
 
-multi sub infix:<⊎>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Duckula::Frame) is export {
+multi sub infix:<⊎>(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    --> Duckula::Frame
+) is export {
     frame-setop($a, $b, 'UNION ALL');
 }
 
-multi sub infix:<∩>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Duckula::Frame) is export {
+multi sub infix:<∩>(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    --> Duckula::Frame
+) is export {
     frame-setop($a, $b, 'INTERSECT');
 }
 
-multi sub infix:<∖>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Duckula::Frame) is export {
+multi sub infix:<∖>(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    --> Duckula::Frame
+) is export {
     frame-setop($a, $b, 'EXCEPT');
 }
 
-multi sub infix:<⊍>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Duckula::Frame) is export {
+multi sub infix:<⊍>(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    --> Duckula::Frame
+) is export {
     frame-setop($a, $b, 'EXCEPT') ∪ frame-setop($b, $a, 'EXCEPT');
 }
 
@@ -187,7 +321,12 @@ sub subset-sql(Duckula::Frame:D $a, Duckula::Frame:D $b, @names --> Str) {
     ~ ') AS __duckula_sub) AS ok';
 }
 
-sub proper-subset-sql(Duckula::Frame:D $a, Duckula::Frame:D $b, @names --> Str) {
+sub proper-subset-sql(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    @names,
+    --> Str
+) {
     'SELECT (NOT EXISTS (SELECT 1 FROM ('
     ~ set-diff-sql($a, $b, @names)
     ~ ') AS __duckula_sub_ab)) AND (EXISTS (SELECT 1 FROM ('
@@ -200,27 +339,51 @@ sub run-bool-sql(Duckula::Frame:D $a, Str:D $sql --> Bool) {
 }
 
 #| A 的每一行（集合语义）都在 B 里。空表恒真。
-multi sub infix:<⊆>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+multi sub infix:<⊆>(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    --> Bool
+) is export {
     run-bool-sql($a, subset-sql($a, $b, same-shape($a, $b, '⊆')));
 }
 
 #| 真包含：A ⊆ B 且 A ≠ B（集合意义）。相等时恒假。
-multi sub infix:<⊂>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+multi sub infix:<⊂>(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    --> Bool
+) is export {
     run-bool-sql($a, proper-subset-sql($a, $b, same-shape($a, $b, '⊂')));
 }
 
-multi sub infix:<⊇>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+multi sub infix:<⊇>(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    --> Bool
+) is export {
     $b ⊆ $a;
 }
 
-multi sub infix:<⊃>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+multi sub infix:<⊃>(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    --> Bool
+) is export {
     $b ⊂ $a;
 }
 
-multi sub infix:<⊄>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+multi sub infix:<⊄>(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    --> Bool
+) is export {
     !($a ⊆ $b);
 }
 
-multi sub infix:<⊅>(Duckula::Frame:D $a, Duckula::Frame:D $b --> Bool) is export {
+multi sub infix:<⊅>(
+    Duckula::Frame:D $a,
+    Duckula::Frame:D $b,
+    --> Bool
+) is export {
     !($a ⊇ $b);
 }

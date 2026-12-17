@@ -229,7 +229,7 @@ multi sub plan-query(Duckula::Plan::Project $p --> Duckula::Plan::Query) {
             !! 'SELECT * EXCLUDE (' ~ $p.exclude ~ '), ';
 
         return Duckula::Plan::Query.new(
-            from   => '(' ~ $head ~ $items
+            from => '(' ~ $head ~ $items
                     ~ ' FROM (SELECT *, row_number() OVER () AS ' ~ $rn
                     ~ ' FROM (' ~ $q.render ~ ') AS __duckula_win_src) AS __duckula_win'
                     ~ ') AS __duckula_win_out',
@@ -396,7 +396,12 @@ sub plan-project(
     );
 }
 
-sub plan-aggregate(Duckula::Plan:D $p, List :$items!, List :$group = () --> Duckula::Plan) is export {
+sub plan-aggregate(
+    Duckula::Plan:D $p,
+    List :$items!,
+    List :$group = (),
+    --> Duckula::Plan
+) is export {
     Duckula::Plan::Aggregate.new(:input($p), :$items, :$group);
 }
 
